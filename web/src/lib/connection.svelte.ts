@@ -25,6 +25,14 @@ export const connection = $state({
 /** Whether the page can send to Kelpy now. */
 export const usable = () => connection.reachable && !connection.expired;
 
+/** Checks the connection now, while it is watched. */
+let recheck: (() => void) | null = null;
+
+/** Checks at once whether Kelpy can be reached, such as when a stream dropped: it may have dropped alone. */
+export function checkConnection() {
+  recheck?.();
+}
+
 /** Starts checking the connection; returns the function that stops it. */
 export function watchConnection(): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,8 +74,10 @@ export function watchConnection(): () => void {
   document.addEventListener('visibilitychange', checkNow);
   window.addEventListener('online', checkNow);
   void check();
+  recheck = () => void check();
   return () => {
     stopped = true;
+    recheck = null;
     clearTimeout(timer);
     document.removeEventListener('visibilitychange', checkNow);
     window.removeEventListener('online', checkNow);

@@ -8,7 +8,7 @@
 
 use kelpy_storage::{Action, Message, Session};
 
-use crate::agent::ContextUse;
+use crate::agent::{ContextUse, QueuedMessage};
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,14 @@ pub enum Event {
         summarised_through: Option<i64>,
         /// What the answer's last request took of the model's context window, if it got as far as a request.
         context: Option<ContextUse>,
+    },
+    /// The messages waiting for the answer being written in a conversation changed: `queued` are those waiting now,
+    /// oldest first; `returned` went back to the administrator unsent, as the answer stopped or failed, or they were
+    /// taken back. Those the answer took show in its stream, as the administrator's messages.
+    QueueChanged {
+        session_id: i64,
+        queued: Vec<QueuedMessage>,
+        returned: Vec<QueuedMessage>,
     },
     /// The administrator's likely next message in a conversation, written by the model after the answer `after`.
     /// Shown until the administrator writes or sends; a new answer replaces it.
@@ -91,6 +99,7 @@ impl Event {
             Self::SessionDeleted { .. } => "session_deleted",
             Self::AnswerStarted { .. } => "answer_started",
             Self::AnswerEnded { .. } => "answer_ended",
+            Self::QueueChanged { .. } => "queue_changed",
             Self::Suggestion { .. } => "suggestion",
             Self::SuggestionsChanged { .. } => "suggestions_changed",
             Self::ActionChanged { .. } => "action_changed",

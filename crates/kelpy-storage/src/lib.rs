@@ -1195,6 +1195,71 @@ impl Store {
         })
     }
 
+    /// Goes on with a turn after the administrator's messages `texts`, sent while its answer was being written: in one
+    /// transaction, ends that `answer` (its id, its content so far and the status it ends with), stores each message
+    /// after it, and adds an empty answer that `model` is about to write, going on with the work.
+    pub fn continue_turn(
+        &mut self,
+        session_id: i64,
+        answer: (i64, &str, Status),
+        texts: &[&str],
+        model: &str,
+    ) -> Result<Continued> {
+        let now = unix_now();
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE sessions SET updated_at = ?2, revision = revision + 1 WHERE id = ?1",
+            params![session_id, now],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::SessionNotFound(session_id));
+        }
+        let (id, content, status) = answer;
+        let ended = transaction.execute(
+            "UPDATE messages SET content = ?3, status = ?4 WHERE id = ?1 AND session_id = ?2",
+            params![id, session_id, content, status.as_str()],
+        )?;
+        if ended == 0 {
+            return Err(StoreError::MessageNotFound(id));
+        }
+        let users = texts
+            .iter()
+            .map(|text| {
+                insert_message(
+                    &transaction,
+                    NewMessage {
+                        session_id,
+                        role: Role::User,
+                        content: text,
+                        status: Status::Complete,
+                        model: None,
+                        now,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let administrator = query_administrator_actions(&transaction, session_id)?;
+        let session = query_session(&transaction, session_id)?;
+        let answer = insert_message(
+            &transaction,
+            NewMessage {
+                session_id,
+                role: Role::Assistant,
+                content: "",
+                status: Status::Streaming,
+                model: Some(model),
+                now,
+            },
+        )?;
+        transaction.commit()?;
+        Ok(Continued {
+            users,
+            administrator,
+            answer,
+            session,
+        })
+    }
+
     /// Replaces the content and status of a message, for example when an answer finishes. Fails if the message is
     /// gone, so that a write that changed nothing is never taken for a saved one.
     pub fn update_message(&self, id: i64, content: &str, status: Status) -> Result<()> {
@@ -1361,6 +1426,19 @@ pub struct Turn {
     /// The empty answer, `streaming`.
     pub answer: Message,
     /// The conversation, titled and touched by the turn.
+    pub session: Session,
+}
+
+/// A turn gone on after the administrator's messages sent while its answer was being written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Continued {
+    /// The administrator's messages, as stored.
+    pub users: Vec<Message>,
+    /// The operations the administrator asked for in the conversation, oldest first.
+    pub administrator: Vec<Action>,
+    /// The new answer, empty, `streaming`.
+    pub answer: Message,
+    /// The conversation, touched by the turn.
     pub session: Session,
 }
 
@@ -1718,6 +1796,52 @@ mod tests {
         assert_eq!(messages[1].model.as_deref(), Some("m"));
         // Only the first message names an untitled conversation.
         assert_eq!(store.session(session.id).unwrap().title, "Greeting");
+    }
+
+    #[test]
+    fn a_turn_goes_on_after_the_messages_sent_while_its_answer_was_written() {
+        let mut store = Store::in_memory().unwrap();
+        let session = store.create_session(UNTITLED, Modes::default()).unwrap();
+        let turn = store.start_turn(session.id, "Look", "Look", "m").unwrap();
+        let continued = store
+            .continue_turn(
+                session.id,
+                (turn.answer.id, "Looking.", Status::Complete),
+                &["Also the logs", "And the disk"],
+                "m",
+            )
+            .unwrap();
+        assert_eq!(continued.answer.status, Status::Streaming);
+        assert!(continued.session.revision > turn.session.revision);
+        let messages = store.messages(session.id).unwrap();
+        let shown: Vec<(&str, Status)> = messages
+            .iter()
+            .map(|message| (message.content.as_str(), message.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Look", Status::Complete),
+                ("Looking.", Status::Complete),
+                ("Also the logs", Status::Complete),
+                ("And the disk", Status::Complete),
+                ("", Status::Streaming),
+            ]
+        );
+        assert_eq!(continued.users, messages[2..4]);
+        // The answer must be the conversation's own: nothing is stored otherwise.
+        let other = store.create_session(UNTITLED, Modes::default()).unwrap();
+        assert!(matches!(
+            store.continue_turn(
+                other.id,
+                (continued.answer.id, "", Status::Complete),
+                &["x"],
+                "m"
+            ),
+            Err(StoreError::MessageNotFound(_))
+        ));
+        assert_eq!(store.messages(session.id).unwrap().len(), 5);
+        assert!(store.messages(other.id).unwrap().is_empty());
     }
 
     #[test]

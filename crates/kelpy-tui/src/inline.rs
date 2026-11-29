@@ -18,7 +18,7 @@ use crate::model::{ActionState, Message, Role, Status};
 use crate::setup::Para;
 use crate::setup_ui;
 use crate::theme::Theme;
-use crate::transcript::{action_lines, fact_lines, note, stamp, text_lines, wrap};
+use crate::transcript::{action_lines, fact_lines, note, queued_lines, stamp, text_lines, wrap};
 use crate::ui::{kelpy_name, start_facts};
 
 /// What of the open conversation was written into the terminal's history.
@@ -135,6 +135,7 @@ impl Scrollback {
         if app.running() && lines.is_empty() {
             lines.push(Line::from("  Kelpy is answering…").fg(theme.dim()).italic());
         }
+        lines.extend(queued_lines(app, width, theme));
         lines
     }
 }

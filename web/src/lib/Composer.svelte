@@ -49,7 +49,7 @@
     onAccess: (access: Access) => void;
     approval: Approval;
     onApproval: (approval: Approval) => void;
-    /** An answer is being written: the send button becomes a stop button. */
+    /** An answer is being written: a stop button shows, and a message sent waits for the answer's next step. */
     running?: boolean;
     onSend: () => void;
     onStop?: () => void;
@@ -195,7 +195,7 @@
     }
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      if (!running && usable() && sendable) {
+      if (usable() && sendable) {
         onSend();
       }
     } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && field) {
@@ -341,7 +341,7 @@
       if (suggestion) dismissed = suggestion.after;
     }}
     rows="1"
-    placeholder={suggested ?? 'Write a message'}
+    placeholder={suggested ?? (running ? 'Write a message: Kelpy reads it at its next step' : 'Write a message')}
     title={suggested === null ? undefined : 'Tab: use the suggestion'}
     aria-label="Message"
     class="placeholder:text-muted-foreground block field-sizing-content max-h-48 min-h-7 w-full resize-none bg-transparent py-0.5 leading-relaxed outline-none"
@@ -421,6 +421,25 @@
         {/if}
       </div>
     </div>
+    <!-- While an answer is written, Send shows once there is something to send, before Stop. -->
+    {#if !running || sendable}
+      <button
+        type="button"
+        onclick={onSend}
+        disabled={!sendable || !usable()}
+        aria-label="Send"
+        title={!usable()
+          ? 'Kelpy cannot be used from this page now'
+          : busy
+            ? 'Wait for the files to upload'
+            : running
+              ? 'Send: Kelpy reads it at its next step'
+              : 'Send'}
+        class="bg-foreground text-background inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-opacity disabled:opacity-30"
+      >
+        <ArrowUpIcon class="size-[18px]" />
+      </button>
+    {/if}
     {#if running}
       <button
         type="button"
@@ -430,17 +449,6 @@
         class="bg-foreground text-background inline-flex size-9 shrink-0 items-center justify-center rounded-full"
       >
         <SquareIcon class="size-3.5 fill-current" />
-      </button>
-    {:else}
-      <button
-        type="button"
-        onclick={onSend}
-        disabled={!sendable || !usable()}
-        aria-label="Send"
-        title={!usable() ? 'Kelpy cannot be used from this page now' : busy ? 'Wait for the files to upload' : 'Send'}
-        class="bg-foreground text-background inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-opacity disabled:opacity-30"
-      >
-        <ArrowUpIcon class="size-[18px]" />
       </button>
     {/if}
   </div>

@@ -50,7 +50,7 @@ pub use server::{
     AgentKeyView, DifferenceView, GeneratedSecret, Operated, SecretsView, SharedSecret,
 };
 use turns::Turns;
-pub use turns::{AnswerEvents, ChatEvent};
+pub use turns::{AnswerEvents, ChatEvent, QueuedMessage, Sent};
 
 /// How long deleting a conversation waits for its answer to stop. Stopping takes one database write.
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -61,7 +61,8 @@ pub enum AgentError {
     NotConfigured,
     #[error(transparent)]
     Provider(#[from] ProviderError),
-    #[error("an answer is already being written in this conversation")]
+    /// An answer is being written in the conversation, and did not stop in time for what was asked.
+    #[error("the answer being written did not stop in time: try again")]
     Busy,
     #[error("Kelpy is stopping: nothing new can start")]
     Stopping,
@@ -76,6 +77,9 @@ pub enum AgentError {
     NotWaiting,
     #[error("this action is not running")]
     NotRunning,
+    /// The message taken back was answered already, or went back to the administrator.
+    #[error("this message is no longer waiting")]
+    NotQueued,
     /// The task that owns the answer ended before reporting its start: only a panic can do that.
     #[error("the answer could not start")]
     NotStarted,
@@ -564,20 +568,33 @@ impl Agent {
         tokio::time::timeout_at(deadline, ended).await.is_ok()
     }
 
-    /// Follows the answer being written in a conversation, from where it is now. `None` when there is none.
+    /// Follows the answer being written in a conversation, from where it is now, and the answers going on after it.
+    /// `None` when there is none.
     pub fn follow(&self, session_id: i64) -> Option<AnswerEvents> {
         self.turns.follow(session_id)
     }
 
-    /// Stores `text` as the user's message and starts the answer. `guard` is kept alive until the answer ends,
-    /// for example to keep the runtime from stopping for inactivity. A ChatGPT session is renewed first if needed,
-    /// so that an ended one is reported before anything is stored.
+    /// The messages waiting for the answer being written in a conversation, oldest first.
+    pub fn queued(&self, session_id: i64) -> Vec<QueuedMessage> {
+        self.turns.queued(session_id)
+    }
+
+    /// Takes back message `id`, waiting for the answer being written in a conversation: it is not sent. Returns it,
+    /// for the administrator to have it back.
+    pub fn unqueue(&self, session_id: i64, id: u64) -> Result<QueuedMessage, AgentError> {
+        self.turns.unqueue(session_id, id)
+    }
+
+    /// Sends `text` as the user's message: it is stored and starts the answer, or, while an answer is being
+    /// written, waits for its next step. `guard` is kept alive until the answer to it ends, for example to keep
+    /// the runtime from stopping for inactivity. A ChatGPT session is renewed first if needed, so that an ended one is
+    /// reported before anything is stored.
     pub async fn send(
         &self,
         session_id: i64,
         text: &str,
         guard: impl Send + 'static,
-    ) -> Result<AnswerEvents, AgentError> {
+    ) -> Result<Sent, AgentError> {
         self.send_with_images(session_id, text, &[], guard).await
     }
 
@@ -585,15 +602,15 @@ impl Agent {
     /// by OCR. The conversation stores the message's text alone, each image's line with the text read from it;
     /// the images are kept for the model while Kelpy runs. The text may be empty when there are images.
     ///
-    /// The images are read once the conversation is busy with the answer, so stopping it, or deleting the
-    /// conversation, stops the reading too: the message is then not sent, [`AgentError::Stopped`].
+    /// Starting an answer, the images are read once the conversation is busy with it, so stopping it, or deleting
+    /// the conversation, stops the reading too: the message is then not sent, [`AgentError::Stopped`].
     pub async fn send_with_images(
         &self,
         session_id: i64,
         text: &str,
         images: &[String],
         guard: impl Send + 'static,
-    ) -> Result<AnswerEvents, AgentError> {
+    ) -> Result<Sent, AgentError> {
         let typed = if images.is_empty() {
             turns::message(text)?
         } else {
@@ -609,9 +626,7 @@ impl Agent {
                 .map_err(AgentError::Invalid)?;
             Self::outgoing(&typed, &attached)
         };
-        self.turns
-            .start(session_id, outgoing, settings, guard)
-            .await
+        self.turns.send(session_id, outgoing, settings, guard).await
     }
 
     /// The message of the administrator, `typed`, with the images `attached`.
@@ -688,7 +703,8 @@ mod tests {
             agent
                 .send(session.id, "Install nginx please", ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
 
@@ -741,7 +757,14 @@ mod tests {
             Some(Event::SessionChanged { session: explained })
         );
 
-        let answer = collect(agent.send(session.id, "Install nginx", ()).await.unwrap()).await;
+        let answer = collect(
+            agent
+                .send(session.id, "Install nginx", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let Some(ChatEvent::Done { message: done, .. }) = answer.last() else {
             panic!("no end in {answer:?}");
         };
@@ -814,7 +837,8 @@ mod tests {
             agent
                 .send(session.id, "The shop returns 502", ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         let (done, _) = done(&answer);
@@ -859,7 +883,14 @@ mod tests {
             Some(Event::SuggestionsChanged { enabled: false })
         ));
         let before = server.requests().len();
-        collect(agent.send(session.id, "Thanks", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Thanks", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let after = server.requests();
         assert!(after.len() > before);
@@ -882,11 +913,12 @@ mod tests {
             .create_session(Some("Stop test"), Modes::default())
             .await
             .unwrap();
-        let mut answer = agent.send(session.id, "Count", ()).await.unwrap();
-        assert!(matches!(
-            agent.send(session.id, "Again", ()).await,
-            Err(AgentError::Busy)
-        ));
+        let mut answer = agent.send(session.id, "Count", ()).await.unwrap().started();
+        let Ok(Sent::Queued(again)) = agent.send(session.id, "Again", ()).await else {
+            panic!("a message sent meanwhile waits for the answer");
+        };
+        assert_eq!(again.content, "Again");
+        assert_eq!(agent.queued(session.id), [again]);
 
         while let Some(event) = answer.next().await {
             if matches!(event, ChatEvent::Delta { .. }) {
@@ -897,7 +929,10 @@ mod tests {
         let rest = collect(answer).await;
         assert!(matches!(rest.last(), Some(ChatEvent::Done { message, .. })
             if message.status == Status::Interrupted && message.content == "one "));
-        assert_eq!(agent.messages(session.id).await.unwrap()[1].content, "one ");
+        let messages = agent.messages(session.id).await.unwrap();
+        assert_eq!(messages.len(), 2, "the message waiting is not sent");
+        assert_eq!(messages[1].content, "one ");
+        assert!(agent.queued(session.id).is_empty());
         assert_eq!(agent.sessions().await.unwrap()[0].title, "Stop test");
     }
 
@@ -1167,7 +1202,7 @@ mod tests {
         );
         let session = agent.create_session(None, Modes::default()).await.unwrap();
         assert!(agent.follow(session.id).is_none());
-        let mut answer = agent.send(session.id, "Count", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "Count", ()).await.unwrap().started();
         first_delta(&mut answer).await;
 
         let followed = collect(agent.follow(session.id).unwrap()).await;
@@ -1194,7 +1229,14 @@ mod tests {
         let pieces: &'static [&'static str] = Box::leak(vec![piece; 3].into_boxed_slice());
         let agent = agent(&dir, chat_completions(pieces, Duration::ZERO).await);
         let session = agent.create_session(None, Modes::default()).await.unwrap();
-        let events = collect(agent.send(session.id, "Write a lot", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "Write a lot", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let (message, error) = done(&events);
         assert_eq!(message.status, Status::Interrupted);
         assert_eq!(message.content.len(), MAX_ANSWER / 2 + 1);
@@ -1277,7 +1319,8 @@ mod tests {
         let mut answer = agent
             .send(session.id, "What is in the folder?", ())
             .await
-            .unwrap();
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert_eq!(waiting.summary, format!("List {}", folder.path().display()));
         assert_eq!(waiting.reason, "To see the files");
@@ -1314,6 +1357,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_sent_while_the_model_works_is_read_at_its_next_step() {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = model("The folder holds nginx.conf; the logs are clean.").await;
+        let listing = json!({ "reason": "To see the files", "path": folder.path() });
+        server.respond_once(CHAT, "200 OK", calling("list_directory", &listing));
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let session = agent.create_session(None, Modes::default()).await.unwrap();
+        let mut events = agent.subscribe();
+
+        let mut answer = agent
+            .send(session.id, "What is in the folder?", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        let Ok(Sent::Queued(queued)) = agent.send(session.id, "Check the logs too", ()).await
+        else {
+            panic!("a message sent meanwhile waits for the answer");
+        };
+        agent
+            .decide(session.id, waiting.id, true, None)
+            .await
+            .unwrap();
+        let rest = collect(answer).await;
+
+        // The answer ends where the message was taken, and a new one goes on after it, in the same stream.
+        let shown: Vec<String> = rest
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::User { message } => Some(format!("user {}", message.content)),
+                ChatEvent::Started { message } => Some(format!("started {}", message.id)),
+                ChatEvent::Done { message, .. } => {
+                    Some(format!("done {} {:?}", message.id, message.status))
+                }
+                _ => None,
+            })
+            .collect();
+        let stored = agent.messages(session.id).await.unwrap();
+        let ids: Vec<i64> = stored.iter().map(|message| message.id).collect();
+        assert_eq!(
+            shown,
+            [
+                format!("done {} Complete", ids[1]),
+                "user Check the logs too".to_owned(),
+                format!("started {}", ids[3]),
+                format!("done {} Complete", ids[3]),
+            ]
+        );
+        assert_eq!(stored[1].actions.len(), 1);
+        assert_eq!(stored[2].content, "Check the logs too");
+        assert_eq!(
+            stored[3].content,
+            "The folder holds nginx.conf; the logs are clean."
+        );
+        assert!(stored[3].actions.is_empty());
+        assert!(!agent.is_running(session.id) && agent.queued(session.id).is_empty());
+
+        // The model read what the action gave, then the message, in the request after the action.
+        let requests = chat_requests(&server);
+        assert_eq!(requests.len(), 2);
+        let (result, message) = (
+            requests[1].find("\"tool_call_id\":\"call_1\"").unwrap(),
+            requests[1].find("Check the logs too").unwrap(),
+        );
+        assert!(result < message, "{}", requests[1]);
+
+        // The interfaces saw the message wait, then go, and one answer start and end.
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(100), events.next()).await
+        {
+            match event {
+                Event::QueueChanged {
+                    queued: waiting,
+                    returned,
+                    ..
+                } => seen.push(format!("queue {} {}", waiting.len(), returned.len())),
+                Event::AnswerStarted { .. } => seen.push("started".into()),
+                Event::AnswerEnded { .. } => seen.push("ended".into()),
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["started", "queue 1 0", "queue 0 0", "ended"]);
+        assert_eq!(queued.content, "Check the logs too");
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_the_model_answers_is_answered_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let pieces: &'static [&'static str] = &["one ", "two ", "three"];
+        let agent = agent(
+            &dir,
+            chat_completions(pieces, Duration::from_millis(100)).await,
+        );
+        let session = agent.create_session(None, Modes::default()).await.unwrap();
+        let mut answer = agent.send(session.id, "Count", ()).await.unwrap().started();
+        first_delta(&mut answer).await;
+        assert!(matches!(
+            agent.send(session.id, "Again", ()).await,
+            Ok(Sent::Queued(_))
+        ));
+        let events = collect(answer).await;
+        let ends: Vec<Status> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Done { message, .. } => Some(message.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [Status::Complete, Status::Complete]);
+        let stored: Vec<String> = agent
+            .messages(session.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(stored, ["Count", "one two three", "Again", "one two three"]);
+        assert!(!agent.is_running(session.id));
+    }
+
+    #[tokio::test]
+    async fn a_message_taken_back_is_not_sent_and_returns_to_the_administrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let pieces: &'static [&'static str] = &["one ", "two ", "three"];
+        let agent = agent(
+            &dir,
+            chat_completions(pieces, Duration::from_millis(100)).await,
+        );
+        let session = agent.create_session(None, Modes::default()).await.unwrap();
+        let mut answer = agent.send(session.id, "Count", ()).await.unwrap().started();
+        first_delta(&mut answer).await;
+        let Ok(Sent::Queued(queued)) = agent.send(session.id, "Again", ()).await else {
+            panic!("a message sent meanwhile waits for the answer");
+        };
+        let mut events = agent.subscribe();
+        assert_eq!(agent.unqueue(session.id, queued.id).unwrap(), queued);
+        assert!(matches!(
+            agent.unqueue(session.id, queued.id),
+            Err(AgentError::NotQueued)
+        ));
+        assert!(
+            matches!(events.next().await, Some(Event::QueueChanged { queued: waiting, returned, .. })
+            if waiting.is_empty() && returned == [queued.clone()])
+        );
+        collect(answer).await;
+        assert_eq!(agent.messages(session.id).await.unwrap().len(), 2);
+        // There are at most so many.
+        let mut answer = agent.send(session.id, "Count", ()).await.unwrap().started();
+        first_delta(&mut answer).await;
+        for _ in 0..turns::MAX_QUEUED {
+            assert!(matches!(
+                agent.send(session.id, "More", ()).await,
+                Ok(Sent::Queued(_))
+            ));
+        }
+        assert!(matches!(
+            agent.send(session.id, "More", ()).await,
+            Err(AgentError::Invalid(_))
+        ));
+        assert!(agent.cancel(session.id));
+        collect(answer).await;
+        assert!(agent.queued(session.id).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_denied_action_is_reported_and_switching_to_auto_stops_the_questions() {
         let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let server = model("Looked again.").await;
@@ -1333,7 +1542,7 @@ mod tests {
         let agent = agent(&dir, format!("{}/v1", server.url));
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Look", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "Look", ()).await.unwrap().started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         agent
             .decide(session.id, waiting.id, false, None)
@@ -1343,7 +1552,11 @@ mod tests {
         collect(answer).await;
         assert!(chat_requests(&server)[1].contains("The administrator denied this action."));
 
-        let mut answer = agent.send(session.id, "Look now", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Look now", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         // Switching to Auto from the question approves it, and the next looks do not ask.
         agent
@@ -1354,7 +1567,7 @@ mod tests {
         collect(answer).await;
         assert_eq!(agent.sessions().await.unwrap()[0].approval, Approval::Auto);
 
-        let events = collect(agent.send(session.id, "Again", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Again", ()).await.unwrap().started()).await;
         let states: Vec<ActionState> = events
             .iter()
             .filter_map(|event| match event {
@@ -1386,7 +1599,8 @@ mod tests {
             agent
                 .send(session.id, "Turn debugging off", ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         let actions: Vec<&Action> = events
@@ -1432,7 +1646,11 @@ mod tests {
         };
         let session = agent.create_session(None, modes).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Create it", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Create it", ())
+            .await
+            .unwrap()
+            .started();
         let denied = until(&mut answer, ActionState::Denied).await;
         assert!(
             denied
@@ -1465,7 +1683,11 @@ mod tests {
         };
         let session = agent.create_session(None, modes).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Change it", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Change it", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert!(
             waiting
@@ -1510,7 +1732,11 @@ mod tests {
         // Full and Auto: an ordinary command runs without asking.
         let full = session(Access::Full).await.unwrap();
         call("echo hello");
-        let mut answer = agent.send(full.id, "Say hello", ()).await.unwrap();
+        let mut answer = agent
+            .send(full.id, "Say hello", ())
+            .await
+            .unwrap()
+            .started();
         let done = until(&mut answer, ActionState::Done).await;
         assert_eq!(
             (done.summary, done.command.as_deref()),
@@ -1531,7 +1757,8 @@ mod tests {
         let mut answer = agent
             .send(full.id, "Remove the old site", ())
             .await
-            .unwrap();
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert!(
             waiting
@@ -1550,7 +1777,11 @@ mod tests {
         // Read-only and Auto: a command asks, whatever it looks like.
         let read_only = session(Access::ReadOnly).await.unwrap();
         call("echo hello");
-        let mut answer = agent.send(read_only.id, "Say hello", ()).await.unwrap();
+        let mut answer = agent
+            .send(read_only.id, "Say hello", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         agent
             .decide(read_only.id, waiting.id, false, None)
@@ -1575,7 +1806,11 @@ mod tests {
         let agent = agent(&dir, format!("{}/v1", server.url));
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Back it up", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Back it up", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert!(matches!(
             agent.stop_action(session.id, waiting.id),
@@ -1616,7 +1851,14 @@ mod tests {
             ..Modes::default()
         };
         let session = agent.create_session(None, modes).await.unwrap();
-        collect(agent.send(session.id, "Disks?", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Disks?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let request = &chat_requests(&server)[0];
         assert!(!request.contains("\"tools\""));
         assert!(request.contains("has not let you look at the system"));
@@ -1631,7 +1873,7 @@ mod tests {
         let agent = agent(&dir, format!("{}/v1", server.url));
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Look", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "Look", ()).await.unwrap().started();
         until(&mut answer, ActionState::Waiting).await;
         assert!(agent.cancel(session.id));
         let rest = collect(answer).await;
@@ -1653,7 +1895,11 @@ mod tests {
         let agent = agent(&dir, format!("{}/v1", server.url));
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Read it", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Read it", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         agent.set_access(session.id, Access::None).await.unwrap();
         // A tab that still shows the question.
@@ -1680,7 +1926,11 @@ mod tests {
         let agent = agent(&dir, format!("{}/v1", server.url));
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Read it", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Read it", ())
+            .await
+            .unwrap()
+            .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         // Access changed while the approval was on its way: what is stored decides.
         let id = session.id;
@@ -1740,7 +1990,7 @@ mod tests {
             .unwrap();
         let session = agent.create_session(None, Modes::default()).await.unwrap();
 
-        let mut answer = agent.send(session.id, "Look", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "Look", ()).await.unwrap().started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert!(matches!(
             agent
@@ -1786,7 +2036,7 @@ mod tests {
         };
         let session = agent.create_session(None, modes).await.unwrap();
 
-        let events = collect(agent.send(session.id, "Look", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Look", ()).await.unwrap().started()).await;
         let (message, error) = done(&events);
         assert_eq!(message.status, Status::Failed);
         assert!(
@@ -1912,7 +2162,8 @@ mod tests {
             agent
                 .send_with_images(session.id, "", &images, ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         // The conversation stores the text alone, the image's line first, and is named after the image.
@@ -1932,7 +2183,14 @@ mod tests {
         assert_eq!(agent.sessions().await.unwrap()[0].title, "Image: shot.png");
         // The model sees the image, with the image's line and not the text read from it; and again later, while
         // Kelpy runs.
-        collect(agent.send(session.id, "And now?", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "And now?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         for request in chat_requests(&server) {
             assert_eq!(
                 request.matches("data:image/png;base64,").count(),
@@ -1958,7 +2216,8 @@ mod tests {
             agent
                 .send_with_images(session.id, "Why?", &images, ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         let request = &chat_requests(&server)[0];
@@ -1990,7 +2249,8 @@ mod tests {
             agent
                 .send_with_images(session.id, "Why?", &images, ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         let request = &chat_requests(&server)[0];
@@ -2039,7 +2299,7 @@ mod tests {
                     let _dropped = Dropped(Some(dropped));
                     std::future::pending::<Result<turns::Outgoing, AgentError>>().await
                 };
-                agent.turns.start(session.id, never, settings, ()).await
+                agent.turns.send(session.id, never, settings, ()).await
             });
             (sending, ended)
         };
@@ -2055,12 +2315,22 @@ mod tests {
 
         let (sending, ended) = preparing(&agent);
         busy(Arc::clone(&agent)).await;
+        // A message sent meanwhile waits, and goes back when the first one is stopped.
+        let mut events = agent.subscribe();
         assert!(matches!(
             agent.send(session.id, "Again", ()).await,
-            Err(AgentError::Busy)
+            Ok(Sent::Queued(_))
         ));
         assert!(agent.cancel(session.id));
         assert!(matches!(sending.await.unwrap(), Err(AgentError::Stopped)));
+        let returned = loop {
+            if let Some(Event::QueueChanged { returned, .. }) = events.next().await
+                && !returned.is_empty()
+            {
+                break returned;
+            }
+        };
+        assert_eq!(returned[0].content, "Again");
         ended.await.unwrap();
         assert!(!agent.is_running(session.id));
         assert!(agent.messages(session.id).await.unwrap().is_empty());
@@ -2086,7 +2356,14 @@ mod tests {
             server.respond_once(CHAT, "200 OK", stream(&summary, None));
         }
 
-        let events = collect(agent.send(session.id, "What next?", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "What next?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         assert_eq!(
             done(&events),
             (&agent.messages(session.id).await.unwrap()[7], None)
@@ -2144,7 +2421,14 @@ mod tests {
         );
 
         // The next answer reads the same summary, without writing it again.
-        let events = collect(agent.send(session.id, "And then?", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "And then?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         assert_eq!(done(&events).0.status, Status::Complete);
         let requests = chat_requests(&server);
         assert_eq!(requests.len(), 6);
@@ -2160,7 +2444,14 @@ mod tests {
         long_conversation(&agent, session.id).await;
         server.respond_once(CHAT, "500 Internal Server Error", "{}".to_owned());
 
-        let events = collect(agent.send(session.id, "What next?", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "What next?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         assert_eq!(done(&events).0.content, "Answered");
         let answering = &chat_requests(&server)[1];
         assert!(answering.contains("were left out"));
@@ -2185,7 +2476,7 @@ mod tests {
         for _ in 0..2 {
             server.respond_once(CHAT, "400 Bad Request", too_long.clone());
         }
-        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap().started()).await;
         assert_eq!(
             done(&events),
             (&agent.messages(session.id).await.unwrap()[1], None)
@@ -2196,7 +2487,7 @@ mod tests {
         assert_eq!(agent.turns.window(&settings).await, 44_444);
 
         server.respond(CHAT, "400 Bad Request", too_long);
-        let events = collect(agent.send(session.id, "Again", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Again", ()).await.unwrap().started()).await;
         let (message, error) = done(&events);
         assert_eq!(message.status, Status::Failed);
         assert!(error.is_some_and(|error| error.contains("maximum context length")));
@@ -2284,7 +2575,7 @@ mod tests {
             chat_completions(pieces, Duration::from_millis(300)).await,
         );
         let running = agent.create_session(None, Modes::default()).await.unwrap();
-        let mut answer = agent.send(running.id, "Count", ()).await.unwrap();
+        let mut answer = agent.send(running.id, "Count", ()).await.unwrap().started();
         first_delta(&mut answer).await;
 
         // Refusing starts when `stop_all` is called, before its future runs.
@@ -2312,7 +2603,7 @@ mod tests {
             chat_completions(pieces, Duration::from_millis(200)).await,
         );
         let first = agent.create_session(None, Modes::default()).await.unwrap();
-        let mut answer = agent.send(first.id, "A", ()).await.unwrap();
+        let mut answer = agent.send(first.id, "A", ()).await.unwrap().started();
         first_delta(&mut answer).await;
         agent.delete_session(first.id).await.unwrap();
         assert!(!agent.is_running(first.id));
@@ -2320,7 +2611,7 @@ mod tests {
         assert_eq!(done(&rest).0.status, Status::Interrupted);
 
         let second = agent.create_session(None, Modes::default()).await.unwrap();
-        let events = collect(agent.send(second.id, "B", ()).await.unwrap()).await;
+        let events = collect(agent.send(second.id, "B", ()).await.unwrap().started()).await;
         let (message, error) = done(&events);
         assert_eq!((message.status, error), (Status::Complete, None));
         let stored = agent.messages(second.id).await.unwrap();
@@ -2347,7 +2638,7 @@ mod tests {
             chat_completions(pieces, Duration::from_millis(200)).await,
         );
         let session = agent.create_session(None, Modes::default()).await.unwrap();
-        let mut answer = agent.send(session.id, "A", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "A", ()).await.unwrap().started();
         first_delta(&mut answer).await;
         let answer_end = lock(&agent.turns.answers).running[&session.id].done.clone();
 
@@ -2383,7 +2674,7 @@ mod tests {
             chat_completions(pieces, Duration::from_millis(200)).await,
         );
         let session = agent.create_session(None, Modes::default()).await.unwrap();
-        let mut answer = agent.send(session.id, "A", ()).await.unwrap();
+        let mut answer = agent.send(session.id, "A", ()).await.unwrap().started();
         first_delta(&mut answer).await;
 
         let mut deletion = Box::pin(agent.delete_session(session.id));
@@ -2391,7 +2682,7 @@ mod tests {
         drop(deletion);
         assert_eq!(done(&collect(answer).await).0.status, Status::Interrupted);
 
-        let events = collect(agent.send(session.id, "B", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "B", ()).await.unwrap().started()).await;
         assert_eq!(done(&events).0.status, Status::Complete);
         assert_eq!(agent.messages(session.id).await.unwrap().len(), 4);
     }
@@ -2436,7 +2727,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(agent.provider_info().needs, None);
-        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap().started()).await;
         assert_eq!(done(&events).0.content, "Done");
         let inference = server
             .requests()
@@ -2480,7 +2771,7 @@ mod tests {
             .unwrap();
 
         let session = agent.create_session(None, Modes::default()).await.unwrap();
-        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap()).await;
+        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap().started()).await;
         let (message, error) = done(&events);
         assert_eq!(message.status, Status::Failed);
         assert!(error.is_some_and(|error| error.contains("could not be saved")));
@@ -2726,7 +3017,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut answer = agent.send(session.id, "Set it up", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Set it up", ())
+            .await
+            .unwrap()
+            .started();
         let proposed = until(&mut answer, ActionState::Waiting).await;
         assert_eq!(proposed.tool, "propose_plan");
         let shown = proposed.plan.as_ref().unwrap();
@@ -2793,7 +3088,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(first.id, "Set it up", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(first.id, "Set it up", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let written = fs::read_to_string(&log).unwrap();
         let value = written.trim().strip_prefix("password ").unwrap();
         assert_eq!(value.len(), 32, "{written}");
@@ -2814,7 +3116,8 @@ mod tests {
             agent
                 .send(second.id, "What is in the log?", ())
                 .await
-                .unwrap(),
+                .unwrap()
+                .started(),
         )
         .await;
         let last = chat_requests(&server).pop().unwrap();
@@ -2864,7 +3167,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(before.send(session.id, "A password", ()).await.unwrap()).await;
+        collect(
+            before
+                .send(session.id, "A password", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let generated = before.secret_value(Some(session.id), "wp_db").unwrap();
 
         let state = serde_json::to_string(&before.handed_over()).unwrap();
@@ -2977,7 +3287,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        let events = collect(agent.send(session.id, "Configure", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "Configure", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let actions = actions_of(&events);
         // Once, on a Windows runner, the file was not there: say what each action did and how the answer ended.
         let written = fs::read_to_string(&config).unwrap_or_else(|error| {
@@ -3037,7 +3354,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut answer = agent.send(session.id, "Move the host", ()).await.unwrap();
+        let mut answer = agent
+            .send(session.id, "Move the host", ())
+            .await
+            .unwrap()
+            .started();
         // In Auto too, each asks: the administrator sees each text looked for.
         let waiting = until(&mut answer, ActionState::Waiting).await;
         let change = waiting.change.as_ref().unwrap();
@@ -3113,7 +3434,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(session.id, "Configure mail", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Configure mail", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
             "password = the-smtp-password\n"
@@ -3161,7 +3489,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        let events = collect(agent.send(session.id, "Turn it off", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "Turn it off", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let edited = actions_of(&events).pop().unwrap();
         assert!(edited.change.as_ref().unwrap().backup.is_some());
 
@@ -3224,7 +3559,14 @@ mod tests {
             [*action]
         );
         // Told to the model with the next message.
-        collect(agent.send(session.id, "Is it on?", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Is it on?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let last = chat_requests(&server).pop().unwrap();
         assert!(
             last.contains("the administrator did this through Kelpy:\\n- Put back"),
@@ -3245,7 +3587,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        let events = collect(agent.send(session.id, "Turn it off", ()).await.unwrap()).await;
+        let events = collect(
+            agent
+                .send(session.id, "Turn it off", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let edited = actions_of(&events).pop().unwrap();
         let Operated::Preview { fingerprint, .. } =
             agent.restore(session.id, edited.id, None).await.unwrap()
@@ -3273,7 +3622,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(session.id, "Write it", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Write it", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         agent.check_server().await.unwrap();
         assert!(agent.differences().await.unwrap().is_empty());
 
@@ -3288,7 +3644,14 @@ mod tests {
         agent.check_server().await.unwrap();
         assert_eq!(agent.differences().await.unwrap()[0].id, differences[0].id);
 
-        collect(agent.send(session.id, "Anything new?", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Anything new?", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let last = chat_requests(&server).pop().unwrap();
         assert!(last.contains("Changes made outside Kelpy"), "{last}");
         assert!(last.contains("+listen 8080;"));
@@ -3331,7 +3694,7 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(session.id, "Greet", ()).await.unwrap()).await;
+        collect(agent.send(session.id, "Greet", ()).await.unwrap().started()).await;
         let export = agent.export(session.id).await.unwrap();
         let operations = export["operations"].as_array().unwrap();
         assert_eq!(operations.len(), 1);
@@ -3367,7 +3730,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(session.id, "Set it up", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Set it up", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let actions = agent.messages(session.id).await.unwrap()[1].actions.clone();
         assert!(
             actions
@@ -3436,7 +3806,14 @@ mod tests {
             .create_session(None, full(Approval::Auto))
             .await
             .unwrap();
-        collect(agent.send(session.id, "Configure", ()).await.unwrap()).await;
+        collect(
+            agent
+                .send(session.id, "Configure", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
         let actions = agent.messages(session.id).await.unwrap()[1].actions.clone();
         let read = actions.last().unwrap();
         assert_eq!(read.state, ActionState::Failed, "{read:?}");

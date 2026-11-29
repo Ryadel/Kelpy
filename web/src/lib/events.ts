@@ -1,8 +1,6 @@
-import { openEvents, readEvents, Unauthorized, Unreachable, type RuntimeEvent } from './api';
+import { openEvents, readEvents, SILENCE, Unauthorized, Unreachable, type RuntimeEvent } from './api';
 import { loadSession } from './session';
 
-/** Kelpy sends a keep-alive every 15 seconds: a longer silence is a dropped connection. */
-const SILENCE = 45_000;
 /** How soon a dropped subscription is opened again. */
 const RETRY = 2_000;
 /**
@@ -201,7 +199,7 @@ function watchStream({ onEvent, onResumed, onEnded }: EventHandlers, pauseWhenHi
     if ((last as RuntimeEvent | null)?.type === 'stopping') {
       stop();
     } else if (!stopped && !mine.signal.aborted) {
-      // Dropped, or Kelpy cannot be reached for now: the page already says so meanwhile.
+      // Dropped, or Kelpy cannot be reached for now: the connection check says which.
       retry = setTimeout(() => void open(), RETRY);
     }
   }

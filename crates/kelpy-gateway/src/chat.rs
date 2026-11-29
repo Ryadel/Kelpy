@@ -8,9 +8,10 @@
 //! | `GET /api/sessions`, `POST /api/sessions` | list (each with whether an answer is being written), create |
 //! | `PATCH /api/sessions/{id}`, `DELETE /api/sessions/{id}` | change the title, explanations, access or approval mode; delete |
 //! | `GET /api/sessions/{id}/messages` | the messages with their actions, and whether an answer is being written |
-//! | `POST /api/sessions/{id}/messages` | send a message; the answer streams back as SSE |
-//! | `GET /api/sessions/{id}/answer` | follow the answer being written, from where it is, as SSE |
-//! | `POST /api/sessions/{id}/cancel` | stop the answer being written |
+//! | `POST /api/sessions/{id}/messages` | send a message; the answer streams back as SSE, or, while one is being written, the message waits for it: a single `queued` event |
+//! | `GET /api/sessions/{id}/answer` | follow the answer being written, from where it is, and those going on after it, as SSE |
+//! | `DELETE /api/sessions/{id}/queue/{queued}` | take back a message waiting for the answer: returns it |
+//! | `POST /api/sessions/{id}/cancel` | stop the answer being written; the messages waiting for it go back |
 //! | `POST /api/sessions/{id}/actions/{action}` | approve or deny an action waiting for a decision |
 //! | `POST /api/sessions/{id}/actions/{action}/stop` | stop an action running; the answer goes on |
 //! | `POST /api/sessions/{id}/actions/{action}/restore` | put a file back from the backup of a change: `preview` shows it, `fingerprint` runs what was shown |
@@ -32,7 +33,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use kelpy_core::agent::{
     Access, Action, Agent, AgentError, AnswerEvents, Approval, ChatEvent, ContextUse, ModelQuery,
-    Modes, ProviderUpdate,
+    Modes, ProviderUpdate, QueuedMessage, Sent,
 };
 use kelpy_core::providers::ProviderError;
 use kelpy_core::storage::{Message, Session, StoreError};
@@ -62,6 +63,10 @@ pub fn routes() -> Router<ChatState> {
             get(messages).post(send_message),
         )
         .route("/api/sessions/{id}/answer", get(follow_answer))
+        .route(
+            "/api/sessions/{id}/queue/{queued}",
+            axum::routing::delete(unqueue),
+        )
         .route("/api/sessions/{id}/cancel", post(cancel))
         .route("/api/sessions/{id}/actions/{action}", post(decide))
         .route(
@@ -259,6 +264,8 @@ struct Conversation {
     administrator_actions: Vec<Action>,
     /// An answer is being written: its latest saved text is in `messages`, and it will complete on its own.
     running: bool,
+    /// The messages waiting for the answer being written, oldest first.
+    queued: Vec<QueuedMessage>,
     /// The last message the summary given to the model covers, if the older messages are summarised.
     summarised_through: Option<i64>,
     /// What the latest answer took of the model's context window.
@@ -273,6 +280,7 @@ async fn messages(State(state): State<ChatState>, Path(id): Path<i64>) -> Respon
             messages,
             administrator_actions: state.agent.administrator_actions(id).await?,
             running: state.agent.is_running(id),
+            queued: state.agent.queued(id),
             summarised_through: state.agent.summarised_through(id).await?,
         })
     };
@@ -290,7 +298,8 @@ struct Send {
     images: Vec<String>,
 }
 
-/// Starts the answer and streams its events. Closing the stream does not stop the answer: it is saved anyway.
+/// Starts the answer and streams its events, or queues the message for the answer being written and says so in a
+/// single `queued` event. Closing the stream does not stop the answer: it is saved anyway.
 async fn send_message(
     State(state): State<ChatState>,
     Path(id): Path<i64>,
@@ -301,7 +310,27 @@ async fn send_message(
         .send_with_images(id, &request.content, &request.images, state.activity.busy())
         .await
     {
-        Ok(answer) => stream_answer(answer),
+        Ok(Sent::Started(answer)) => stream_answer(answer),
+        Ok(Sent::Queued(message)) => queued(message),
+        Err(error) => failure(&error),
+    }
+}
+
+/// What a message queued is told: `{"type": "queued", "message": {...}}`, alone in its stream.
+fn queued(message: QueuedMessage) -> Response {
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename = "queued")]
+    struct Queued {
+        message: QueuedMessage,
+    }
+    let data = serde_json::to_string(&Queued { message }).unwrap_or_default();
+    let event = Event::default().event("queued").data(data);
+    Sse::new(stream::iter([Ok::<_, Infallible>(event)])).into_response()
+}
+
+async fn unqueue(State(state): State<ChatState>, Path((id, queued)): Path<(i64, u64)>) -> Response {
+    match state.agent.unqueue(id, queued) {
+        Ok(message) => Json(message).into_response(),
         Err(error) => failure(&error),
     }
 }
@@ -488,7 +517,8 @@ async fn accept_difference(State(state): State<ChatState>, Path(id): Path<i64>) 
 #[derive(Serialize)]
 struct ErrorBody {
     /// Stable, for the interfaces: `not_configured`, `missing_key`, `missing_base_url`, `busy`, `stopping`,
-    /// `deleting`, `not_found`, `not_running`, `not_waiting`, `invalid`, `internal`, and those of [`chatgpt_failure`].
+    /// `deleting`, `not_found`, `not_running`, `not_waiting`, `not_queued`, `invalid`, `internal`, and those of
+    /// [`chatgpt_failure`].
     code: &'static str,
     error: String,
 }
@@ -508,6 +538,7 @@ fn failure(failure: &AgentError) -> Response {
         AgentError::Deleting => (StatusCode::CONFLICT, "deleting"),
         AgentError::NotWaiting => (StatusCode::CONFLICT, "not_waiting"),
         AgentError::NotRunning => (StatusCode::CONFLICT, "not_running"),
+        AgentError::NotQueued => (StatusCode::CONFLICT, "not_queued"),
         AgentError::EmptyMessage | AgentError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
         AgentError::Store(
             StoreError::SessionNotFound(_)

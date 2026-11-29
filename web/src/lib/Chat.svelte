@@ -1,6 +1,8 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
   import ArrowDownIcon from '@lucide/svelte/icons/arrow-down';
+  import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
   import CheckIcon from '@lucide/svelte/icons/check';
   import CopyIcon from '@lucide/svelte/icons/copy';
   import * as Alert from '$lib/components/ui/alert';
@@ -18,7 +20,7 @@
   import Welcome from './Welcome.svelte';
   import { connection, usable } from './connection.svelte';
   import { loadDraft, saveDraft } from './drafts';
-  import { commandLog, mergeOperations, pending, segments, stepStates } from './actions';
+  import { Refusal, commandLog, decisionOutcome, mergeOperations, pending, segments, stepStates } from './actions';
   import { copyText } from './clipboard';
   import { hasCallouts } from './explanations';
   import { sentMessages } from './history';
@@ -36,6 +38,7 @@
     followAnswer,
     sendMessage,
     setModes,
+    unqueueMessage,
     Unreachable,
     type Action,
     type AnswerEvent,
@@ -44,6 +47,7 @@
     type Difference,
     type Message,
     type Modes,
+    type QueuedMessage,
     type Session,
   } from './api';
 
@@ -72,6 +76,8 @@
   let loaded = $state(false);
   /** An answer is being written, by this page or by an earlier one. */
   let running = $state(false);
+  /** The messages waiting for the answer being written, oldest first: Kelpy reads them at its next step. */
+  let queued = $state<QueuedMessage[]>([]);
   let draft = $state('');
   /** Follow the conversation, and are set at once when the user changes them. */
   let explanations = $derived(session.explanations);
@@ -101,6 +107,9 @@
   let listening: AbortController | null = null;
   /** Counts the loads, so that only the latest one shows. */
   let loads = 0;
+  /** How soon the stream of an answer that dropped before its end is followed again. */
+  const RESUME_AFTER = 2_000;
+  let resuming: ReturnType<typeof setTimeout> | undefined;
 
   /** The images to show with the next message, uploaded already. */
   let images = $state<ComposerImage[]>([]);
@@ -109,6 +118,25 @@
   const sent = $derived(
     sentMessages(messages.map((message) => ({ role: message.role, content: splitImages(message.content).text }))),
   );
+
+  /** The administrator's messages, numbered from 1, with what the bar and the rail show of each. */
+  const yours = $derived(
+    messages
+      .filter((message) => message.role === 'user')
+      .map((message, index) => ({ id: message.id, number: index + 1, text: sentText(message) })),
+  );
+  const lastSent = $derived(yours.at(-1));
+
+  /** Where each of the administrator's messages is in the conversation, from 0 (top) to 1 (end), for the rail. */
+  let marks = $state<{ id: number; at: number }[]>([]);
+  /** The administrator's message whose turn is at the top of the view. */
+  let here = $state<number | null>(null);
+  /** Whether the last message sent is above the view: the bar shows it. */
+  let lastAbove = $state(false);
+  /** Whether the conversation is taller than its view: the rail shows only then. */
+  let scrolls = $state(false);
+  /** The rail's mark under the pointer or the focus, whose message shows beside it. */
+  let pointed = $state<number | null>(null);
 
   /** Before its first message a conversation shows the welcome, with the message box in the middle. */
   const empty = $derived(loaded && messages.length === 0 && !running);
@@ -148,6 +176,7 @@
     administrator = [];
     summarisedThrough = null;
     suggestion = null;
+    queued = [];
     endings = {};
     error = null;
     loaded = false;
@@ -157,6 +186,7 @@
     void load(id);
     return () => {
       listening?.abort();
+      clearTimeout(resuming);
       stopRevealing();
     };
   });
@@ -187,7 +217,9 @@
       messages = conversation.messages;
       administrator = mergeOperations(conversation.administrator_actions, administrator);
       summarisedThrough = conversation.summarised_through;
-      running = conversation.running;
+      // An answer this page follows is under way, whatever the copy read before it started says.
+      running = listening !== null || conversation.running;
+      queued = conversation.queued;
       loaded = true;
       void refreshDifferences();
       if (start !== null && messages.length === 0 && !running) {
@@ -244,6 +276,48 @@
     }
   }
 
+  /**
+   * The messages waiting for the answer in some conversation changed: this conversation's show, and those that went
+   * back to the administrator unsent, as the answer stopped or failed, are put back in the message box.
+   */
+  export function receiveQueue(event: { session_id: number; queued: QueuedMessage[]; returned: QueuedMessage[] }) {
+    if (event.session_id !== session.id) {
+      return;
+    }
+    queued = event.queued;
+    for (const message of event.returned) {
+      giveBack(message.content);
+    }
+  }
+
+  /** Shows a message waiting, unless it shows already: the reply to sending it and its event may come in any order. */
+  function keepQueued(message: QueuedMessage) {
+    if (!queued.some((other) => other.id === message.id)) {
+      queued.push(message);
+    }
+  }
+
+  /** Puts a message not sent back in the box, after what is written there, with its images. */
+  function giveBack(content: string) {
+    const written = splitImages(content);
+    if (written.text !== '') {
+      draft = draft.trim() === '' ? written.text : `${draft.trimEnd()}\n\n${written.text}`;
+    }
+    const names = new Set(images.map((image) => image.name));
+    images = [...images, ...written.images.filter((image) => !names.has(image.name)).map(({ name }) => ({ name }))];
+  }
+
+  /** Takes back a message waiting: it comes back in the box through Kelpy's event, unless the answer took it. */
+  async function takeBack(message: QueuedMessage) {
+    try {
+      await unqueueMessage(session.id, message.id);
+    } catch (reason: unknown) {
+      if (!(reason instanceof ApiError && reason.code === 'not_queued')) {
+        report(reason);
+      }
+    }
+  }
+
   /** Suggestions were turned off: the one shown goes, and Tab no longer takes it. */
   export function dropSuggestion() {
     suggestion = null;
@@ -288,6 +362,59 @@
     }
   }
 
+  /** What a message sent shows in one line: its text, or its images when it has no text. */
+  function sentText(message: Message): string {
+    const written = splitImages(message.content);
+    if (written.text !== '') {
+      return written.text;
+    }
+    return written.images.length === 1 ? 'An image' : `${written.images.length} images`;
+  }
+
+  /** The bubbles of the administrator's messages, in order. */
+  function bubbles(): HTMLElement[] {
+    return content ? [...content.querySelectorAll<HTMLElement>('[data-sent]')] : [];
+  }
+
+  /** Where the view is among the administrator's messages: the one of the turn at the top, the last one's place. */
+  function locate() {
+    if (!scroller) {
+      return;
+    }
+    const top = scroller.getBoundingClientRect().top;
+    const all = bubbles();
+    const above = all.filter((bubble) => bubble.getBoundingClientRect().top - top <= 40);
+    const turn = above.at(-1) ?? all.at(0);
+    here = turn ? Number(turn.dataset.sent) : null;
+    const last = all.at(-1);
+    lastAbove = last !== undefined && last.getBoundingClientRect().bottom - top < 8;
+    scrolls = scroller.scrollHeight > scroller.clientHeight;
+  }
+
+  /** Each of the administrator's messages placed on the rail, as tall as the conversation. */
+  function measure() {
+    if (!content) {
+      return;
+    }
+    const page = content.getBoundingClientRect();
+    marks = bubbles().map((bubble) => ({
+      id: Number(bubble.dataset.sent),
+      at: (bubble.getBoundingClientRect().top - page.top) / page.height,
+    }));
+    locate();
+  }
+
+  /** Brings the administrator's message `id` to the top of the view; the view stops following the end. */
+  function goTo(id: number) {
+    const bubble = content?.querySelector<HTMLElement>(`[data-sent="${id}"]`);
+    if (!scroller || !bubble) {
+      return;
+    }
+    following = false;
+    const offset = bubble.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.scrollTo({ top: scroller.scrollTop + offset - 12 });
+  }
+
   /** Shows the end of the conversation if the view follows it; `always` makes it follow again. */
   async function scrollToEnd(always = false) {
     if (always) {
@@ -317,6 +444,7 @@
       following = false;
     }
     lastTop = scroller.scrollTop;
+    locate();
   }
 
   // Whatever makes the conversation taller, or its view shorter: text, an action card, an output opened, the message
@@ -330,6 +458,7 @@
       if (following) {
         view.scrollTop = view.scrollHeight;
       }
+      measure();
     });
     observer.observe(content);
     observer.observe(view);
@@ -385,29 +514,57 @@
   async function send() {
     const content = draft.trim();
     const shown = images;
-    if ((!content && shown.length === 0) || running) {
+    if (!content && shown.length === 0) {
       return;
     }
     error = null;
     draft = '';
     images = [];
     const id = session.id;
-    // Once Kelpy has stored the message, it is in the conversation: giving it back to the box would send it twice.
+    const names = shown.map((image) => image.name);
+    // Once Kelpy has stored the message, or queued it, it is Kelpy's: giving it back to the box would send it twice.
     let stored = false;
+    const sending = new AbortController();
     try {
-      await listen((signal) =>
-        sendMessage(
+      if (running) {
+        // The message waits for the answer this page follows already.
+        await sendMessage(
           id,
           content,
-          shown.map((image) => image.name),
+          names,
           (event) => {
-            stored ||= event.type === 'user';
+            stored = true;
+            if (event.type === 'queued') {
+              keepQueued(event.message);
+              return;
+            }
+            // The answer ended meanwhile, and the message started the next one: followed as any other.
             apply(event);
+            sending.abort();
+            if (id === session.id && !listening) {
+              follow(id).catch(report);
+            }
           },
-          signal,
-        ),
-      );
+          sending.signal,
+        );
+      } else {
+        await listen((signal) =>
+          sendMessage(
+            id,
+            content,
+            names,
+            (event) => {
+              stored ||= event.type === 'user';
+              apply(event);
+            },
+            signal,
+          ),
+        );
+      }
     } catch (reason: unknown) {
+      if (sending.signal.aborted) {
+        return;
+      }
       if (!stored && id === session.id) {
         draft = content;
         images = shown;
@@ -423,19 +580,23 @@
   }
 
   /**
-   * Runs `stream`, the events of one answer, while this page shows the conversation. Leaving the conversation aborts
-   * it: the answer goes on, on the server. Returns whether the stream ran to the answer's end.
+   * Runs `stream`, the events of one answer and of those going on after it, while this page shows the conversation.
+   * Leaving the conversation aborts it: the answer goes on, on the server. A stream that drops before the answer's
+   * end, such as when the network changes, is followed again. Returns whether the stream ran to its end.
    */
   async function listen(stream: (signal: AbortSignal) => Promise<void>): Promise<boolean> {
     const controller = new AbortController();
+    const id = session.id;
     listening = controller;
     running = true;
+    let ended = false;
     try {
       await stream(controller.signal);
       return true;
     } catch (reason: unknown) {
       // Leaving the conversation, or the answer ending just before following started, are not errors.
-      if (controller.signal.aborted || (reason instanceof ApiError && reason.code === 'not_running')) {
+      ended = reason instanceof ApiError && reason.code === 'not_running';
+      if (controller.signal.aborted || ended) {
         return false;
       }
       throw reason;
@@ -443,8 +604,23 @@
       if (listening === controller) {
         listening = null;
         running = false;
+        if (!controller.signal.aborted && !ended && messages.at(-1)?.status === 'streaming') {
+          resume(id);
+        }
       }
     }
+  }
+
+  /** Follows again, soon, the answer whose stream dropped before its end, unless something else follows it by then. */
+  function resume(id: number) {
+    clearTimeout(resuming);
+    running = true;
+    resuming = setTimeout(() => {
+      if (id === session.id && !listening) {
+        running = false;
+        follow(id).catch(report);
+      }
+    }, RESUME_AFTER);
   }
 
   async function stop() {
@@ -478,7 +654,7 @@
         approval = switchTo;
       }
     } catch (reason: unknown) {
-      report(reason);
+      throw await refused(reason, action.id, 'not_waiting');
     }
   }
 
@@ -487,7 +663,29 @@
     try {
       await stopAction(session.id, action.id);
     } catch (reason: unknown) {
-      report(reason);
+      throw await refused(reason, action.id, 'not_running');
+    }
+  }
+
+  /**
+   * What the card of the action `id` shows when Kelpy refused a decision or a stop on it. Refused as `code`, the page
+   * was behind Kelpy (its answer stream dropped, a request sent twice): what became of the action is read from Kelpy,
+   * and the conversation is read again.
+   */
+  async function refused(reason: unknown, id: number, code: string): Promise<Refusal> {
+    if (!(reason instanceof ApiError && reason.code === code)) {
+      return new Refusal(
+        reason instanceof Unreachable ? 'Kelpy cannot be reached: try again once it can.' : describe(reason),
+      );
+    }
+    const conversationId = session.id;
+    try {
+      const conversation = await fetchConversation(conversationId);
+      void load(conversationId);
+      const action = conversation.messages.flatMap((message) => message.actions).find((other) => other.id === id);
+      return action ? decisionOutcome(action, conversation.running) : new Refusal(describe(reason));
+    } catch {
+      return new Refusal(describe(reason));
     }
   }
 
@@ -609,9 +807,24 @@
     {#if empty}
       <Welcome onSuggest={suggest}>{@render messageBox()}</Welcome>
     {:else}
+      {#if lastSent && lastAbove}
+        <button
+          type="button"
+          class="hover:bg-muted/50 flex h-10 w-full shrink-0 items-center gap-3 border-b px-5 text-left text-sm"
+          title="Go to your last message"
+          onclick={() => goTo(lastSent.id)}
+          transition:slide={{ duration: 150 }}
+        >
+          <span class="text-primary shrink-0 text-xs font-semibold tracking-wide uppercase">Your last message</span>
+          <span class="min-w-0 truncate">{lastSent.text}</span>
+          <span class="text-muted-foreground ml-auto flex shrink-0 items-center gap-1 text-xs">
+            <ArrowUpIcon class="size-3.5" /> Go to it
+          </span>
+        </button>
+      {/if}
       <div class="relative flex min-h-0 flex-1 flex-col">
       <div class="min-h-0 flex-1 overflow-y-auto" bind:this={scroller} onscroll={scrolled}>
-        <div class="mx-auto flex max-w-conversation flex-col gap-8 px-5 pt-4 pb-10" bind:this={content}>
+        <div class="mx-auto flex max-w-conversation flex-col gap-8 px-5 pt-4 pb-10 md:pr-9" bind:this={content}>
           {#each messages as message (message.id)}
             {#if message.id === firstUnsummarised}
               <div class="text-muted-foreground flex items-center gap-3 text-xs" role="separator">
@@ -622,7 +835,7 @@
             {/if}
             {#if message.role === 'user'}
               {@const written = splitImages(message.content)}
-              <div class="group ml-auto flex max-w-[78%] flex-col items-end gap-1">
+              <div class="group ml-auto flex max-w-[78%] flex-col items-end gap-1" data-sent={message.id}>
                 {#if written.images.length > 0}
                   <MessageImages images={written.images} />
                 {/if}
@@ -644,7 +857,7 @@
                         <PlanCard
                           {action}
                           steps={stepStates(action, actions)}
-                          canDecide={usable() && message.status === 'streaming'}
+                          canDecide={usable() && running && message.status === 'streaming'}
                           onDecide={(decision) => decide(action, decision)}
                         />
                       {:else}
@@ -652,7 +865,7 @@
                           {action}
                           {approval}
                           {access}
-                          canDecide={usable() && message.status === 'streaming'}
+                          canDecide={usable() && running && message.status === 'streaming'}
                           onDecide={(decision, switchTo) => decide(action, decision, switchTo)}
                           onStop={() => stopOne(action)}
                         />
@@ -690,8 +903,69 @@
               </div>
             {/if}
           {/each}
+          {#each queued as message (message.id)}
+            {@const written = splitImages(message.content)}
+            <div class="ml-auto flex max-w-[78%] flex-col items-end gap-1">
+              <div class="flex flex-col items-end gap-1 opacity-60">
+                {#if written.images.length > 0}
+                  <MessageImages images={written.images} />
+                {/if}
+                {#if written.text !== ''}
+                  <div class="bg-bubble rounded-3xl px-5 py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    {written.text}
+                  </div>
+                {/if}
+              </div>
+              <div class="text-muted-foreground flex items-center gap-1 text-xs">
+                Waiting: Kelpy reads it at its next step
+                <button
+                  type="button"
+                  class="hover:bg-muted hover:text-foreground rounded-md px-2 py-1"
+                  title="Takes the message back into the message box: it is not sent"
+                  onclick={() => takeBack(message)}
+                >
+                  Take back
+                </button>
+              </div>
+            </div>
+          {/each}
         </div>
       </div>
+      {#if scrolls && marks.length > 1}
+        {@const shown = yours.find((message) => message.id === pointed)}
+        {@const at = marks.find((mark) => mark.id === pointed)?.at ?? 0}
+        <nav class="pointer-events-none absolute top-3 right-3 bottom-3 hidden w-4 md:block" aria-label="Your messages">
+          {#each marks as mark (mark.id)}
+            {@const number = yours.find((message) => message.id === mark.id)?.number}
+            <button
+              type="button"
+              class="group/mark pointer-events-auto absolute right-0 flex h-2.5 w-4 -translate-y-1/2 items-center justify-end"
+              style:top="{mark.at * 100}%"
+              aria-label="Go to your message {number}"
+              onclick={() => goTo(mark.id)}
+              onmouseenter={() => (pointed = mark.id)}
+              onmouseleave={() => (pointed = null)}
+              onfocus={() => (pointed = mark.id)}
+              onblur={() => (pointed = null)}
+            >
+              <span
+                class="group-hover/mark:bg-foreground h-[3px] rounded-full {mark.id === here
+                  ? 'bg-primary w-4'
+                  : 'bg-muted-foreground/40 w-3'}"
+              ></span>
+            </button>
+          {/each}
+          {#if shown}
+            <div
+              class="bg-popover text-popover-foreground pointer-events-none absolute right-6 w-72 -translate-y-1/2 rounded-lg border px-3 py-2 text-sm shadow-lg"
+              style:top="{Math.min(Math.max(at, 0.1), 0.9) * 100}%"
+            >
+              <small class="text-muted-foreground block text-xs">Your message {shown.number}</small>
+              <span class="line-clamp-4 whitespace-pre-wrap [overflow-wrap:anywhere]">{shown.text}</span>
+            </div>
+          {/if}
+        </nav>
+      {/if}
       {#if !following}
         <Button
           variant={waitingApproval ? 'default' : 'outline'}

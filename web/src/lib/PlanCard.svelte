@@ -9,7 +9,7 @@
   import XIcon from '@lucide/svelte/icons/x';
   import { Button } from '$lib/components/ui/button';
   import { cn } from '$lib/utils';
-  import { diffLine, stateLabels, type StepState } from './actions';
+  import { Refusal, diffLine, stateLabels, type StepState } from './actions';
   import type { Action } from './api';
 
   interface Props {
@@ -18,6 +18,7 @@
     /** Where each step is, from the actions that carried them out. */
     steps: StepState[];
     canDecide: boolean;
+    /** Rejected with what the card shows when the decision is refused. */
     onDecide: (decision: 'approve' | 'deny') => Promise<void>;
   }
 
@@ -28,10 +29,16 @@
   const plan = $derived(action.plan!);
   const done = $derived(steps.filter((state) => state === 'done').length);
 
+  /** The last decision on this plan Kelpy refused, and why, shown on the card. */
+  let problem = $state<Refusal | null>(null);
+
   async function decide(decision: 'approve' | 'deny') {
     deciding = true;
+    problem = null;
     try {
       await onDecide(decision);
+    } catch (reason: unknown) {
+      problem = reason instanceof Refusal ? reason : new Refusal(reason instanceof Error ? reason.message : String(reason));
     } finally {
       deciding = false;
     }
@@ -107,5 +114,13 @@
       <Button size="sm" disabled={!canDecide || deciding} onclick={() => decide('approve')}>Approve</Button>
       <Button size="sm" variant="outline" disabled={!canDecide || deciding} onclick={() => decide('deny')}>Deny</Button>
     </div>
+  {/if}
+  {#if problem}
+    <p
+      class="mt-2 text-xs {problem.settled ? 'text-muted-foreground' : 'text-destructive'}"
+      role={problem.settled ? 'status' : 'alert'}
+    >
+      {problem.message}
+    </p>
   {/if}
 </div>

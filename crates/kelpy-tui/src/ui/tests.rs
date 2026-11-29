@@ -231,7 +231,7 @@ fn the_web_ui_link_says_how_it_opens_and_is_a_link_where_the_terminal_shows_link
     let link = "\x1b]8;;http://127.0.0.1:4321\x1b\\http://127.0.0.1:4321\x1b]8;;\x1b\\";
     assert!(screen.contains(&format!("Web UI  {link}")), "{screen}");
     assert!(
-        screen.contains(&format!("        {click} opens it · Ctrl+O too")),
+        screen.contains(&format!("        {click} or Ctrl+O to open it")),
         "{screen}"
     );
 }
@@ -499,6 +499,29 @@ fn ctrl_r_lists_the_conversations_over_the_screen() {
             "Disk space on /var",
             "Esc back",
         ],
+    );
+}
+
+#[test]
+fn the_last_message_sent_stays_as_the_first_row_once_it_scrolls_out() {
+    let mut app = working();
+    let long = (0..60)
+        .map(|line| format!("Line {line}."))
+        .collect::<Vec<_>>();
+    app.messages[1].content = long.join("\n");
+    app.messages[1].actions.clear();
+    shows(
+        &drawn(&app, (100, 30), DARK),
+        &["┃ ↑ Disable password login for SSH and reload it."],
+    );
+    // Scrolled back to it, the message itself shows, once.
+    app.scroll = 1_000;
+    let screen = text(&drawn(&app, (100, 30), DARK));
+    assert!(!screen.contains('↑'), "{screen}");
+    assert_eq!(
+        screen.matches("Disable password login").count(),
+        1,
+        "{screen}"
     );
 }
 

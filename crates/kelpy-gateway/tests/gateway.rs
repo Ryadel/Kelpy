@@ -879,6 +879,90 @@ async fn a_conversation_streams_its_answer_and_keeps_it() {
 }
 
 #[tokio::test]
+async fn a_message_sent_while_an_answer_is_written_waits_and_can_be_taken_back() {
+    let auth = auth();
+    let app = kelpy_gateway::router(
+        status(),
+        PORT,
+        Arc::new(Activity::new()),
+        Arc::clone(&auth),
+        agent(),
+        Arc::new(StopRequest::new()),
+        no_elevation(),
+    );
+    let provider = serde_json::json!({
+        "kind": "ollama", "model": "test",
+        "base_url": chat_completions(&["one ", "two"], Duration::from_millis(300)).await,
+    });
+    let response = call(
+        &app,
+        json_request(Method::PUT, "/api/provider", &auth),
+        Body::from(provider.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call(
+        &app,
+        json_request(Method::POST, "/api/sessions", &auth),
+        Body::empty(),
+    )
+    .await;
+    let id = json_body(response).await["id"].as_i64().unwrap();
+    let path = format!("/api/sessions/{id}/messages");
+
+    let answer = call(
+        &app,
+        json_request(Method::POST, &path, &auth),
+        Body::from(r#"{"content":"Count"}"#),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let response = call(
+        &app,
+        json_request(Method::POST, &path, &auth),
+        Body::from(r#"{"content":"Again"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let events = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        events.contains("event: queued") && events.contains(r#""type":"queued""#),
+        "{events}"
+    );
+    let response = call(&app, json_request(Method::GET, &path, &auth), Body::empty()).await;
+    let queued = json_body(response).await["queued"].clone();
+    assert_eq!(queued[0]["content"], "Again");
+
+    let taken = format!("/api/sessions/{id}/queue/{}", queued[0]["id"]);
+    let response = call(
+        &app,
+        json_request(Method::DELETE, &taken, &auth),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(json_body(response).await["content"], "Again");
+    let response = call(
+        &app,
+        json_request(Method::DELETE, &taken, &auth),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(json_body(response).await["code"], "not_queued");
+
+    axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response = call(&app, json_request(Method::GET, &path, &auth), Body::empty()).await;
+    let conversation = json_body(response).await;
+    assert_eq!(conversation["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(conversation["queued"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn a_conversation_can_be_created_with_explanations() {
     let auth = auth();
     let app = kelpy_gateway::router(

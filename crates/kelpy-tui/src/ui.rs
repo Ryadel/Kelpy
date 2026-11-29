@@ -20,7 +20,7 @@ use crate::mark::{Kelpie, Mark, Wordmark};
 use crate::model::{Action, ContextUse};
 use crate::setup_ui;
 use crate::theme::Theme;
-use crate::transcript::{Fact, Transcript, fact_lines, facts, tail, unquoted, wrap};
+use crate::transcript::{Fact, Transcript, fact_lines, facts, sent_line, tail, unquoted, wrap};
 
 /// From this many columns the side panel shows beside the conversation; below, Ctrl+B opens it over it. As in
 /// OpenCode, whose users know it.
@@ -487,7 +487,7 @@ fn link_hint(links: bool, opens: bool) -> Option<String> {
         "Ctrl+click"
     };
     match (links, opens) {
-        (true, true) => Some(format!("{click} opens it · Ctrl+O too")),
+        (true, true) => Some(format!("{click} or Ctrl+O to open it")),
         (true, false) => Some(format!("{click} opens it")),
         (false, true) => Some("Ctrl+O opens it in the browser".into()),
         (false, false) => None,
@@ -598,13 +598,21 @@ fn work(
     };
     let width = usize::from(conversation.width);
     let visible = usize::from(conversation.height);
-    let lines = tail(app, transcript, theme, width, visible + app.scroll);
+    let tail = tail(app, transcript, theme, width, visible + app.scroll);
+    let lines = &tail.lines;
     // The end shows, unless scrolled up; never past the first line.
     let end = lines
         .len()
         .saturating_sub(app.scroll.min(lines.len().saturating_sub(visible)));
     let start = end.saturating_sub(visible);
-    frame.render_widget(Paragraph::new(lines[start..end].to_vec()), conversation);
+    let mut shown = lines[start..end].to_vec();
+    // The administrator's last message scrolled out of the top stays in sight as the first row.
+    if let (Some(first), Some(row)) = (tail.sent_above(start), shown.first_mut())
+        && visible > 3
+    {
+        *row = sent_line(first, width, theme);
+    }
+    frame.render_widget(Paragraph::new(shown), conversation);
     if beside {
         let panel = Rect {
             x: main.right() + 1,
@@ -877,7 +885,7 @@ fn message_box(
         ..inner
     };
     let right = if app.running() {
-        "Esc stop the answer".to_owned()
+        "Enter send · Esc stop the answer".to_owned()
     } else if app.waiting().is_some() {
         "A decision waits".to_owned()
     } else if app.suggested().is_some() {

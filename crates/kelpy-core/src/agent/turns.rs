@@ -7,6 +7,11 @@
 //! An answer is written in steps: the model writes, may call tools to look at the system, reads what they gave and
 //! goes on, until it answers without calling any (see [`actions`]). Before each step the conversation is fitted to
 //! the model's context window (see [`context`]): when it is too long, its older part is summarised first.
+//!
+//! Messages the administrator sends while an answer is written wait in its conversation's queue. Between two steps,
+//! and when the answer ends, the answer takes them: it ends there, they are stored after it, and a new answer goes on
+//! with the work, so the model reads them at its next step. Whoever follows the answer goes on with the next one.
+//! Messages still waiting when the answer stops or fails go back to the administrator.
 
 mod actions;
 mod fitting;
@@ -14,7 +19,7 @@ mod interface;
 mod seen;
 mod suggestion;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -27,7 +32,7 @@ use kelpy_storage::{
     Access, Action, Approval, Message, Modes, PartialSave, Session, Status, Storage, Summary,
 };
 use kelpy_tools::{Account, Executor, ToolKind, Tools};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{oneshot, watch};
@@ -56,6 +61,8 @@ const OVERFLOW_RETRIES: usize = 3;
 pub(super) const MAX_MEMORY_INDEX: usize = 64 << 10;
 /// How many steps with tool calls one answer may take; the next one answers with what was found.
 pub(super) const MAX_STEPS: u32 = 20;
+/// How many messages may wait for the answer being written in a conversation: more than anyone types meanwhile.
+pub(super) const MAX_QUEUED: usize = 8;
 
 const INSTRUCTIONS: &str =
     "You are Kelpy, an AI assistant for system administrators. You run on the server you \
@@ -198,14 +205,70 @@ struct AnswerState {
     summarised_through: Option<i64>,
     /// What the answer's last request took of the model's context window, once known.
     context: Option<ContextUse>,
+    /// Once the answer has ended: the answer going on after the administrator's messages sent meanwhile, if any.
+    next: Option<Arc<Next>>,
 }
 
-/// The events of one answer for one interface, from where the answer is when following starts to its end.
+/// The answer going on after one that ended for the administrator's messages sent meanwhile.
+#[derive(Debug)]
+struct Next {
+    /// The administrator's messages, as stored.
+    users: Vec<Message>,
+    answer: watch::Receiver<AnswerState>,
+}
+
+/// A message of the administrator waiting for the answer being written in its conversation, as the interfaces show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    /// Its number among the messages that waited since Kelpy started.
+    pub id: u64,
+    /// Its text, as it will be stored: with a line for each image.
+    pub content: String,
+}
+
+/// What became of a message sent.
+pub enum Sent {
+    /// It started an answer: its events, from the message as stored.
+    Started(AnswerEvents),
+    /// An answer is being written: the message waits for it, and is read at its next step.
+    Queued(QueuedMessage),
+}
+
+#[cfg(test)]
+impl Sent {
+    /// The events of the answer the message started; panics if it was queued.
+    pub(crate) fn started(self) -> AnswerEvents {
+        match self {
+            Self::Started(answer) => answer,
+            Self::Queued(message) => panic!("queued, not started: {message:?}"),
+        }
+    }
+}
+
+/// A message waiting for the answer being written, prepared already; `guard` is kept until the answer takes it.
+struct Queued {
+    id: u64,
+    outgoing: Outgoing,
+    _guard: Box<dyn Send>,
+}
+
+impl Queued {
+    fn shown(&self) -> QueuedMessage {
+        QueuedMessage {
+            id: self.id,
+            content: self.outgoing.text.clone(),
+        }
+    }
+}
+
+/// The events of one answer for one interface, from where the answer is when following starts to its end, and on
+/// through the answers that go on after the administrator's messages sent meanwhile.
 ///
 /// Followers read the shared state of the answer instead of a queue of their own, so memory stays bounded by the
 /// answer itself and a slow interface simply receives larger pieces of text.
 pub struct AnswerEvents {
-    user: Option<Message>,
+    /// The administrator's messages before the answer, to send first.
+    users: VecDeque<Message>,
     answer: watch::Receiver<AnswerState>,
     sent: usize,
     /// The actions as last sent.
@@ -215,9 +278,9 @@ pub struct AnswerEvents {
 }
 
 impl AnswerEvents {
-    fn new(user: Option<Message>, answer: watch::Receiver<AnswerState>) -> Self {
+    fn new(users: Vec<Message>, answer: watch::Receiver<AnswerState>) -> Self {
         Self {
-            user,
+            users: users.into(),
             answer,
             sent: 0,
             seen: Vec::new(),
@@ -226,12 +289,12 @@ impl AnswerEvents {
         }
     }
 
-    /// The next event, or `None` after [`ChatEvent::Done`].
+    /// The next event, or `None` after the [`ChatEvent::Done`] of the last answer.
     pub async fn next(&mut self) -> Option<ChatEvent> {
-        if let Some(message) = self.user.take() {
-            return Some(ChatEvent::User { message });
-        }
         loop {
+            if let Some(message) = self.users.pop_front() {
+                return Some(ChatEvent::User { message });
+            }
             if self.done {
                 return None;
             }
@@ -268,13 +331,25 @@ impl AnswerEvents {
                     });
                 }
                 if state.message.status != Status::Streaming {
-                    self.done = true;
-                    return Some(ChatEvent::Done {
+                    let done = ChatEvent::Done {
                         message: state.message.clone(),
                         error: state.error.clone(),
                         summarised_through: state.summarised_through,
                         context: state.context,
-                    });
+                    };
+                    // Set with the end, never after: the answer goes on, or this was the last one.
+                    let next = state.next.clone();
+                    drop(state);
+                    match next {
+                        Some(next) => {
+                            self.users = next.users.iter().cloned().collect();
+                            self.answer = next.answer.clone();
+                            (self.sent, self.started) = (0, false);
+                            self.seen.clear();
+                        }
+                        None => self.done = true,
+                    }
+                    return Some(done);
                 }
             }
             if self.answer.changed().await.is_err() {
@@ -348,18 +423,24 @@ pub(super) struct Answers {
     /// their end.
     operations: HashMap<u64, (i64, CancellationToken)>,
     last_operation: u64,
+    /// The number of the last answer registered, and of the last message queued.
+    last_answer: u64,
+    last_queued: u64,
 }
 
-/// An answer being written: `stop` asks it to end, `done` fires once it has ended and been saved, `answer` is its
-/// current state, once the turn is stored, `questions` are its actions waiting for a decision, and `halts` stop its
-/// actions running.
+/// An answer being written, with those going on after it: `number` tells it from the next one registered in its
+/// conversation, `stop` asks it to end, `done` fires once it has ended and been saved, `answer` is its current state,
+/// once the turn is stored, `questions` are its actions waiting for a decision, `halts` stop its actions running, and
+/// `queue` holds the messages sent meanwhile, oldest first.
 #[derive(Default)]
 pub(super) struct Running {
+    number: u64,
     stop: CancellationToken,
     pub(super) done: CancellationToken,
     answer: Option<watch::Receiver<AnswerState>>,
     questions: HashMap<i64, Question>,
     halts: HashMap<i64, CancellationToken>,
+    queue: VecDeque<Queued>,
 }
 
 impl Running {
@@ -371,18 +452,51 @@ impl Running {
 }
 
 /// An answer registered in its conversation. Dropping it (once the answer has ended, or when its start failed or
-/// its task panicked) unregisters the answer and signals its end, so the conversation is never left busy.
+/// its task panicked) unregisters the answer, unless [`Turns::finish`] did already, and signals its end, so the
+/// conversation is never left busy.
 struct Registered {
     turns: Arc<Turns>,
     session_id: i64,
+    number: u64,
     done: CancellationToken,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        lock(&self.turns.answers).running.remove(&self.session_id);
+        let mut answers = lock(&self.turns.answers);
+        // Not the next answer, registered once this one was finished.
+        if answers
+            .running
+            .get(&self.session_id)
+            .is_some_and(|running| running.number == self.number)
+        {
+            answers.running.remove(&self.session_id);
+        }
+        drop(answers);
         self.done.cancel();
     }
+}
+
+/// What follows an answer that ended.
+enum Then {
+    /// The messages sent meanwhile: a new answer goes on after them.
+    Continue(Vec<Queued>),
+    /// Nothing: the answer is unregistered, and the messages that waited go back to the administrator.
+    End(Vec<Queued>),
+}
+
+/// How an answer ends: its status, why it did not complete, and what its last request took (the tokens Kelpy
+/// estimated, and those the provider counted).
+struct Ending {
+    status: Status,
+    error: Option<String>,
+    usage: Option<(u64, Option<u64>)>,
+}
+
+/// How the last answer of a turn ended, and the messages left waiting, which go back to the administrator.
+struct Ended {
+    state: AnswerState,
+    returned: Vec<QueuedMessage>,
 }
 
 /// An operation of the administrator admitted in its conversation. Dropping it, once the operation has ended,
@@ -498,7 +612,83 @@ impl Turns {
     pub(super) fn follow(&self, session_id: i64) -> Option<AnswerEvents> {
         let answers = lock(&self.answers);
         let answer = answers.running.get(&session_id)?.answer.clone()?;
-        Some(AnswerEvents::new(None, answer))
+        Some(AnswerEvents::new(Vec::new(), answer))
+    }
+
+    /// The messages waiting for the answer being written in a conversation, oldest first.
+    pub(super) fn queued(&self, session_id: i64) -> Vec<QueuedMessage> {
+        lock(&self.answers)
+            .running
+            .get(&session_id)
+            .map_or_else(Vec::new, |running| {
+                running.queue.iter().map(Queued::shown).collect()
+            })
+    }
+
+    /// Takes back message `id`, waiting in a conversation: it is not sent. Returns it, to give back to the
+    /// administrator.
+    pub(super) fn unqueue(&self, session_id: i64, id: u64) -> Result<QueuedMessage, AgentError> {
+        let (taken, queued) = {
+            let mut answers = lock(&self.answers);
+            let queue = &mut answers
+                .running
+                .get_mut(&session_id)
+                .ok_or(AgentError::NotQueued)?
+                .queue;
+            let index = queue
+                .iter()
+                .position(|queued| queued.id == id)
+                .ok_or(AgentError::NotQueued)?;
+            let taken = queue.remove(index).ok_or(AgentError::NotQueued)?;
+            (taken.shown(), queue.iter().map(Queued::shown).collect())
+        };
+        self.queue_changed(session_id, queued, vec![taken.clone()]);
+        Ok(taken)
+    }
+
+    /// Tells the interfaces which messages wait in a conversation now, and which were `returned` to the administrator.
+    fn queue_changed(
+        &self,
+        session_id: i64,
+        queued: Vec<QueuedMessage>,
+        returned: Vec<QueuedMessage>,
+    ) {
+        self.events.publish(Event::QueueChanged {
+            session_id,
+            queued,
+            returned,
+        });
+    }
+
+    /// The messages sent since answer `number` of a conversation last took them.
+    fn take_queued(&self, session_id: i64, number: u64) -> Vec<Queued> {
+        lock(&self.answers)
+            .running
+            .get_mut(&session_id)
+            .filter(|running| running.number == number)
+            .map_or_else(Vec::new, |running| running.queue.drain(..).collect())
+    }
+
+    /// Answer `number` of a conversation ended, `answered` if the model finished it: the messages sent meanwhile go
+    /// on after it, if it was. Otherwise it is unregistered at once, in the same critical section that would queue a
+    /// message, so that none waits for an answer that will not take it.
+    fn finish(&self, session_id: i64, number: u64, answered: bool) -> Then {
+        let mut answers = lock(&self.answers);
+        let Some(running) = answers
+            .running
+            .get_mut(&session_id)
+            .filter(|running| running.number == number)
+        else {
+            return Then::End(Vec::new());
+        };
+        let queue: Vec<Queued> = running.queue.drain(..).collect();
+        if answered && !queue.is_empty() {
+            return Then::Continue(queue);
+        }
+        if let Some(running) = answers.running.remove(&session_id) {
+            running.done.cancel();
+        }
+        Then::End(queue)
     }
 
     /// Marks a conversation as being deleted and stops its answer, in one critical section. Returns the mark and the
@@ -556,18 +746,82 @@ impl Turns {
         })
     }
 
-    /// Prepares the message, `outgoing`, stores it and starts its answer with `settings`, keeping its images for the
-    /// model. The conversation is busy from the start of the preparation, which stops as the answer does: then
-    /// nothing is stored. `guard` is kept alive until the answer ends.
-    pub(super) async fn start(
+    /// Sends the message `outgoing` with `settings`: it starts an answer, or waits for the one being written. `guard`
+    /// is kept alive until the answer to the message ends, or until the message goes back to the administrator.
+    ///
+    /// Starting an answer, the conversation is busy from the start of the message's preparation, which stops as the
+    /// answer does: then nothing is stored. While an answer is written, the message is prepared at once, then queued.
+    pub(super) async fn send(
         self: &Arc<Self>,
         session_id: i64,
         outgoing: impl Future<Output = Result<Outgoing, AgentError>> + Send + 'static,
         settings: Settings,
         guard: impl Send + 'static,
-    ) -> Result<AnswerEvents, AgentError> {
-        let (stop, registered) = self.register(session_id)?;
+    ) -> Result<Sent, AgentError> {
+        let registered = self.register(&mut lock(&self.answers), session_id);
+        match registered {
+            Ok(registered) => {
+                return self
+                    .start(registered, outgoing, settings, guard)
+                    .await
+                    .map(Sent::Started);
+            }
+            Err(AgentError::Busy) => {}
+            Err(error) => return Err(error),
+        }
+        let outgoing = outgoing.await?;
+        let guard: Box<dyn Send> = Box::new(guard);
+        let registered = {
+            let mut answers = lock(&self.answers);
+            match self.register(&mut answers, session_id) {
+                Err(AgentError::Busy) => {
+                    answers.last_queued += 1;
+                    let id = answers.last_queued;
+                    let queue = &mut answers
+                        .running
+                        .get_mut(&session_id)
+                        .ok_or(AgentError::NotStarted)?
+                        .queue;
+                    if queue.len() >= MAX_QUEUED {
+                        return Err(AgentError::Invalid(format!(
+                            "{MAX_QUEUED} messages are already waiting for this answer"
+                        )));
+                    }
+                    queue.push_back(Queued {
+                        id,
+                        outgoing,
+                        _guard: guard,
+                    });
+                    let queued: Vec<QueuedMessage> = queue.iter().map(Queued::shown).collect();
+                    drop(answers);
+                    let shown = queued[queued.len() - 1].clone();
+                    self.queue_changed(session_id, queued, Vec::new());
+                    return Ok(Sent::Queued(shown));
+                }
+                registered => registered?,
+            }
+        };
+        // The answer ended while the message was prepared: the message starts the next one.
+        self.start(
+            registered,
+            std::future::ready(Ok(outgoing)),
+            settings,
+            guard,
+        )
+        .await
+        .map(Sent::Started)
+    }
 
+    /// Prepares the message, `outgoing`, stores it and starts its answer, `registered` already, with `settings`,
+    /// keeping its images for the model. `guard` is kept alive until the answer ends.
+    async fn start(
+        self: &Arc<Self>,
+        (stop, registered): (CancellationToken, Registered),
+        outgoing: impl Future<Output = Result<Outgoing, AgentError>> + Send + 'static,
+        settings: Settings,
+        guard: impl Send + 'static,
+    ) -> Result<AnswerEvents, AgentError> {
+        let session_id = registered.session_id;
         // From here the answer has one owner, a task of its own: a caller that stops waiting cancels nothing, the
         // turn is stored and answered all the same, and the conversation is freed however the task ends.
         let (started, start) = oneshot::channel();
@@ -578,9 +832,19 @@ impl Turns {
                 () = stop.cancelled() => Err(turns.why_stopped(session_id)),
                 prepared = outgoing => prepared,
             };
+            // Not started: the messages sent meanwhile go back to the administrator.
+            let give_back = || {
+                if let Then::End(queued) = turns.finish(session_id, registered.number, false)
+                    && !queued.is_empty()
+                {
+                    let returned = queued.iter().map(Queued::shown).collect();
+                    turns.queue_changed(session_id, Vec::new(), returned);
+                }
+            };
             let outgoing = match prepared {
                 Ok(outgoing) => outgoing,
                 Err(error) => {
+                    give_back();
                     let _ = started.send(Err(error));
                     return;
                 }
@@ -599,6 +863,7 @@ impl Turns {
             {
                 Ok(turn) => turn,
                 Err(error) => {
+                    give_back();
                     let _ = started.send(Err(error.into()));
                     return;
                 }
@@ -611,6 +876,7 @@ impl Turns {
                 error: None,
                 summarised_through: turn.summary.as_ref().map(|summary| summary.through),
                 context: None,
+                next: None,
             });
             if let Some(running) = lock(&turns.answers).running.get_mut(&session_id) {
                 running.answer = Some(follower.clone());
@@ -624,29 +890,33 @@ impl Turns {
                 answer: follower.borrow().message.clone(),
             });
             // The caller may have stopped waiting: the answer can still be followed with `follow`.
-            let _ = started.send(Ok(AnswerEvents::new(Some(turn.user), follower)));
-            turns
+            let _ = started.send(Ok(AnswerEvents::new(vec![turn.user], follower)));
+            let Ended { state, returned } = turns
                 .write_answer(
                     settings,
                     turn.session,
                     turn.history,
                     turn.administrator,
                     turn.summary,
-                    &answer,
+                    answer,
                     stop,
+                    &registered,
                 )
                 .await;
-            // Freed first: an interface told that the answer ended may send the next message at once.
+            // Unregistered already, before the end was shown: an interface told that the answer ended may send the
+            // next message at once.
             drop(registered);
-            let ended = answer.borrow().clone();
-            let (after, completed) = (ended.message.id, ended.error.is_none());
+            let (after, completed) = (state.message.id, state.error.is_none());
             turns.events.publish(Event::AnswerEnded {
                 session_id,
-                message: ended.message,
-                error: ended.error,
-                summarised_through: ended.summarised_through,
-                context: ended.context,
+                message: state.message,
+                error: state.error,
+                summarised_through: state.summarised_through,
+                context: state.context,
             });
+            if !returned.is_empty() {
+                turns.queue_changed(session_id, Vec::new(), returned);
+            }
             // Only after an answer that completed: one stopped or failed is followed by the administrator's own call.
             // The answer is over for whoever waits on `guard`, such as the idle stop: the suggestion is not work.
             drop(guard);
@@ -670,13 +940,13 @@ impl Turns {
         }
     }
 
-    /// Registers a new answer for a conversation, unless Kelpy is stopping, the conversation is being deleted or an
-    /// answer is already being written in it.
+    /// Registers a new answer for a conversation in `answers`, locked, unless Kelpy is stopping, the conversation is
+    /// being deleted or an answer is already being written in it ([`AgentError::Busy`]).
     fn register(
         self: &Arc<Self>,
+        answers: &mut Answers,
         session_id: i64,
     ) -> Result<(CancellationToken, Registered), AgentError> {
-        let mut answers = lock(&self.answers);
         if answers.stopping {
             return Err(AgentError::Stopping);
         }
@@ -687,10 +957,15 @@ impl Turns {
             return Err(AgentError::Busy);
         }
         self.stop_suggesting(session_id);
-        let running = Running::default();
+        answers.last_answer += 1;
+        let running = Running {
+            number: answers.last_answer,
+            ..Running::default()
+        };
         let registered = Registered {
             turns: Arc::clone(self),
             session_id,
+            number: running.number,
             done: running.done.clone(),
         };
         let stop = running.stop.clone();
@@ -703,26 +978,29 @@ impl Turns {
     /// administrator may change them meanwhile. The answer as it is so far joins `history` for each step, in place of
     /// the previous step's copy: the rest is never copied again. The operations the `administrator` asked for are
     /// told to the model with the messages that follow them.
+    ///
+    /// Before each step after the first, and once the model has answered, the messages sent meanwhile are taken: the
+    /// answer ends there and a new one goes on after them, as [`Turns::steer`] says. Returns how the last answer
+    /// ended, `registered` unregistered already, and the messages left waiting, which go back to the administrator.
     #[allow(clippy::too_many_arguments)]
     async fn write_answer(
         &self,
         settings: Settings,
         mut session: Session,
         mut history: Vec<Message>,
-        administrator: Vec<Action>,
+        mut administrator: Vec<Action>,
         mut summary: Option<Summary>,
-        answer: &watch::Sender<AnswerState>,
+        mut answer: watch::Sender<AnswerState>,
         stop: CancellationToken,
-    ) {
-        let id = answer.borrow().message.id;
-        let text = || answer.borrow().message.content.clone();
-
-        let partial = PartialSave::new(&self.store, id);
+        registered: &Registered,
+    ) -> Ended {
+        let session_id = session.id;
+        let mut partial = PartialSave::new(&self.store, answer.borrow().message.id);
         let mut saved_at = Instant::now();
         // Cancelled by the first piece that would take the answer past its limit; that piece is left out.
         let full = CancellationToken::new();
         // Whether the model sees images is asked only when there are images to show it.
-        let with_images = lock(&self.seen).has(session.id);
+        let with_images = lock(&self.seen).has(session_id);
         // Stopped meanwhile, neither matters: the loop below ends at once.
         let (window, mut tools_supported, mut sees_images) = tokio::select! {
             known = async {
@@ -735,7 +1013,7 @@ impl Turns {
             () = stop.cancelled() => (0, false, false),
         };
         let mut budget = Budget::new(window, context::correction(&history, &settings.model));
-        let asked = history.len();
+        let mut asked = history.len();
         let memory = self.memory().await;
         // What changed on the server outside Kelpy, checked again if it was not lately.
         if session.access != Access::None {
@@ -773,46 +1051,83 @@ impl Turns {
                 })
                 .sum::<u64>()
         };
-        // What the model wrote besides text with the calls of each step, to give back with them.
-        let mut replays: HashMap<u32, Vec<Value>> = HashMap::new();
+        // What the model wrote besides text with the calls of each step, by answer and step, to give back with them.
+        let mut replays: HashMap<(i64, u32), Vec<Value>> = HashMap::new();
         let mut replays_size = 0;
         let (mut step, mut retries) = (0, 0);
-        // How the steps ended, and the estimated tokens of the last request.
-        let (end, estimate) = 'steps: loop {
-            // Its modes may have changed. Unread, they are not assumed: the answer ends.
-            let id = session.id;
-            session = match self.store.call(move |store| store.session(id)).await {
-                Ok(session) => session,
-                Err(error) => {
-                    let problem = format!("the conversation could not be read: {error}");
-                    break (End::Failed(problem), 0);
+        // Messages taken that could not be stored: they go back to the administrator.
+        let mut unsent = Vec::new();
+        loop {
+            // How the steps ended, and the estimated tokens of the last request.
+            let (end, estimate) = 'steps: loop {
+                // The messages sent since the last step: the answer ends here, and the next one reads them.
+                if step > 0 && !stop.is_cancelled() {
+                    let queued = self.take_queued(session_id, registered.number);
+                    if !queued.is_empty() {
+                        let ending = Ending {
+                            status: Status::Complete,
+                            error: None,
+                            usage: None,
+                        };
+                        let thread = (&mut history, &mut asked, &mut administrator);
+                        if let Err((problem, queued)) = self
+                            .steer(
+                                &mut answer,
+                                &ending,
+                                queued,
+                                &settings,
+                                thread,
+                                summary.as_ref(),
+                                budget,
+                            )
+                            .await
+                        {
+                            unsent = queued;
+                            break (End::Failed(problem), 0);
+                        }
+                        partial = PartialSave::new(&self.store, answer.borrow().message.id);
+                        (step, retries) = (0, 0);
+                        sees_images =
+                            sees_images || self.sees_new_images(session_id, &settings).await;
+                    }
                 }
-            };
-            let looking = if session.access == Access::None {
-                Looking::NotAllowed
-            } else if !tools_supported {
-                Looking::Unsupported
-            } else if step >= MAX_STEPS {
-                Looking::Exhausted
-            } else {
-                Looking::Yes
-            };
-            let offered: &[ToolSpec] = match (looking, session.access, session.approval) {
-                (Looking::Yes, Access::Full, Approval::Plan) => &planning,
-                (Looking::Yes, Access::Full, _) => &every,
-                (Looking::Yes, _, _) => &reading,
-                _ => &[],
-            };
-            let modes = Modes {
-                explanations: session.explanations,
-                access: session.access,
-                approval: session.approval,
-            };
-            let mut instructions =
-                instructions(modes, looking, self.executor.account(), memory.as_deref());
-            instructions.push_str("\n\n");
-            instructions.push_str(&secrets);
-            instructions.push_str(&format!(
+                // Its modes may have changed. Unread, they are not assumed: the answer ends.
+                session = match self
+                    .store
+                    .call(move |store| store.session(session_id))
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let problem = format!("the conversation could not be read: {error}");
+                        break (End::Failed(problem), 0);
+                    }
+                };
+                let looking = if session.access == Access::None {
+                    Looking::NotAllowed
+                } else if !tools_supported {
+                    Looking::Unsupported
+                } else if step >= MAX_STEPS {
+                    Looking::Exhausted
+                } else {
+                    Looking::Yes
+                };
+                let offered: &[ToolSpec] = match (looking, session.access, session.approval) {
+                    (Looking::Yes, Access::Full, Approval::Plan) => &planning,
+                    (Looking::Yes, Access::Full, _) => &every,
+                    (Looking::Yes, _, _) => &reading,
+                    _ => &[],
+                };
+                let modes = Modes {
+                    explanations: session.explanations,
+                    access: session.access,
+                    approval: session.approval,
+                };
+                let mut instructions =
+                    instructions(modes, looking, self.executor.account(), memory.as_deref());
+                instructions.push_str("\n\n");
+                instructions.push_str(&secrets);
+                instructions.push_str(&format!(
                 "\n\n## Files\n\nThe files the administrator uploads are in {}, readable by Kelpy's account only: \
                  their paths appear in the administrator's messages, and Files in the top bar lists them. Read them \
                  where they are; copy one where a service needs it. An image the administrator attaches shows in \
@@ -822,110 +1137,251 @@ impl Turns {
                  file.",
                 self.uploads.display()
             ));
-            if let Some(differences) = differences.as_deref() {
-                instructions.push_str("\n\n");
-                instructions.push_str(differences);
-            }
-            history.truncate(asked);
-            let current = answer.borrow().message.clone();
-            if !current.content.is_empty() || !current.actions.is_empty() {
-                history.push(current);
-            }
-            // The images kept for the model, if it sees them: the latest, within half its window.
-            let (shown, images_size) = if sees_images {
-                lock(&self.seen).of(session.id, budget.window / 2)
-            } else {
-                (HashMap::new(), 0)
-            };
-            // The tools offered, what goes back with the calls of this answer and the images, beside its messages.
-            let reserved = size(offered) + replays_size + images_size;
-            let fitted = tokio::select! {
-                biased;
-                () = stop.cancelled() => break (End::Stopped, 0),
-                fitted = self.fit(&settings, &instructions, reserved, &mut summary, &history, budget) => fitted,
-            };
-            let messages = chat_messages(fitted.messages, id, &replays, &administrator, &shown);
-            let request = ChatRequest {
-                system: &fitted.system,
-                messages: &messages,
-                tools: offered,
-            };
-            // Text after actions starts a paragraph of its own.
-            let step_start = answer.borrow().message.content.len();
-            let mut separated = step_start == 0;
-            let on_text = |piece: &str| {
-                let separator = if separated { "" } else { "\n\n" };
-                if full.is_cancelled()
-                    || answer.borrow().message.content.len() + separator.len() + piece.len()
-                        > MAX_ANSWER
-                {
-                    full.cancel();
-                    return;
+                if let Some(differences) = differences.as_deref() {
+                    instructions.push_str("\n\n");
+                    instructions.push_str(differences);
                 }
-                answer.send_modify(|state| {
-                    state.message.content.push_str(separator);
-                    state.message.content.push_str(piece);
-                });
-                separated = true;
-                if saved_at.elapsed() >= SAVE_EVERY {
-                    // Best effort, against a crash: the final save below, sent after it, is the one that counts.
-                    partial.save(text());
-                    saved_at = Instant::now();
+                history.truncate(asked);
+                let current = answer.borrow().message.clone();
+                if !current.content.is_empty() || !current.actions.is_empty() {
+                    history.push(current);
+                }
+                // The images kept for the model, if it sees them: the latest, within half its window.
+                let (shown, images_size) = if sees_images {
+                    lock(&self.seen).of(session.id, budget.window / 2)
+                } else {
+                    (HashMap::new(), 0)
+                };
+                // The tools offered, what goes back with the calls of this answer and the images, beside its messages.
+                let reserved = size(offered) + replays_size + images_size;
+                let fitted = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break (End::Stopped, 0),
+                    fitted = self.fit(&settings, &instructions, reserved, &mut summary, &history, budget) => fitted,
+                };
+                let messages = chat_messages(fitted.messages, &replays, &administrator, &shown);
+                let request = ChatRequest {
+                    system: &fitted.system,
+                    messages: &messages,
+                    tools: offered,
+                };
+                // Text after actions starts a paragraph of its own.
+                let step_start = answer.borrow().message.content.len();
+                let mut separated = step_start == 0;
+                let on_text = |piece: &str| {
+                    let separator = if separated { "" } else { "\n\n" };
+                    if full.is_cancelled()
+                        || answer.borrow().message.content.len() + separator.len() + piece.len()
+                            > MAX_ANSWER
+                    {
+                        full.cancel();
+                        return;
+                    }
+                    answer.send_modify(|state| {
+                        state.message.content.push_str(separator);
+                        state.message.content.push_str(piece);
+                    });
+                    separated = true;
+                    if saved_at.elapsed() >= SAVE_EVERY {
+                        // Best effort, against a crash: the final save below, sent after it, is the one that counts.
+                        partial.save(answer.borrow().message.content.clone());
+                        saved_at = Instant::now();
+                    }
+                };
+                let result = tokio::select! {
+                    result = self.client.stream(&settings, &request, on_text) => Some(result),
+                    () = stop.cancelled() => None,
+                    () = full.cancelled() => None,
+                };
+                match result {
+                    None => break (End::Stopped, fitted.estimate),
+                    // The window was smaller than Kelpy knew: it is remembered smaller, and the conversation fitted again.
+                    Some(Err(error))
+                        if error.is_context_overflow()
+                            && retries < OVERFLOW_RETRIES
+                            && answer.borrow().message.content.len() == step_start =>
+                    {
+                        retries += 1;
+                        budget = budget.shrunk();
+                        lock(&self.windows).insert(window_key(&settings), budget.window);
+                    }
+                    Some(Err(error)) => break (End::Failed(error.to_string()), fitted.estimate),
+                    Some(Ok(outcome)) => {
+                        if outcome.tools_refused {
+                            tools_supported = false;
+                            lock(&self.tool_support).insert(window_key(&settings), false);
+                        }
+                        if outcome.images_refused {
+                            sees_images = false;
+                            lock(&self.vision).insert(window_key(&settings), false);
+                        }
+                        if outcome.calls.is_empty() || offered.is_empty() {
+                            break (End::Answered(outcome), fitted.estimate);
+                        }
+                        let (id, position) = {
+                            let current = answer.borrow();
+                            (current.message.id, current.message.content.len())
+                        };
+                        for call in &outcome.calls {
+                            if let Err(end) = self
+                                .act(call, step, position, session_id, &answer, &stop)
+                                .await
+                            {
+                                break 'steps (end, fitted.estimate);
+                            }
+                        }
+                        replays_size += outcome
+                            .replay
+                            .iter()
+                            .map(|block| context::estimate(&block.to_string()))
+                            .sum::<u64>();
+                        replays.insert((id, step), outcome.replay);
+                        step += 1;
+                        retries = 0;
+                    }
                 }
             };
-            let result = tokio::select! {
-                result = self.client.stream(&settings, &request, on_text) => Some(result),
-                () = stop.cancelled() => None,
-                () = full.cancelled() => None,
-            };
-            match result {
-                None => break (End::Stopped, fitted.estimate),
-                // The window was smaller than Kelpy knew: it is remembered smaller, and the conversation fitted again.
-                Some(Err(error))
-                    if error.is_context_overflow()
-                        && retries < OVERFLOW_RETRIES
-                        && answer.borrow().message.content.len() == step_start =>
-                {
-                    retries += 1;
-                    budget = budget.shrunk();
-                    lock(&self.windows).insert(window_key(&settings), budget.window);
-                }
-                Some(Err(error)) => break (End::Failed(error.to_string()), fitted.estimate),
-                Some(Ok(outcome)) => {
-                    if outcome.tools_refused {
-                        tools_supported = false;
-                        lock(&self.tool_support).insert(window_key(&settings), false);
-                    }
-                    if outcome.images_refused {
-                        sees_images = false;
-                        lock(&self.vision).insert(window_key(&settings), false);
-                    }
-                    if outcome.calls.is_empty() || offered.is_empty() {
-                        break (End::Answered(outcome), fitted.estimate);
-                    }
-                    let position = answer.borrow().message.content.len();
-                    for call in &outcome.calls {
-                        if let Err(end) = self
-                            .act(call, step, position, session.id, answer, &stop)
-                            .await
-                        {
-                            break 'steps (end, fitted.estimate);
+            let mut ending = self
+                .save_end(&answer, &end, estimate, full.is_cancelled())
+                .await;
+            let answered = matches!(end, End::Answered(_))
+                && ending.status != Status::Failed
+                && !stop.is_cancelled();
+            let mut returned = std::mem::take(&mut unsent);
+            match self.finish(session_id, registered.number, answered) {
+                Then::Continue(queued) => {
+                    let thread = (&mut history, &mut asked, &mut administrator);
+                    match self
+                        .steer(
+                            &mut answer,
+                            &ending,
+                            queued,
+                            &settings,
+                            thread,
+                            summary.as_ref(),
+                            budget,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            partial = PartialSave::new(&self.store, answer.borrow().message.id);
+                            (step, retries) = (0, 0);
+                            sees_images =
+                                sees_images || self.sees_new_images(session_id, &settings).await;
+                            continue;
+                        }
+                        Err((problem, queued)) => {
+                            ending.error.get_or_insert(problem);
+                            returned.extend(queued);
+                            if let Then::End(rest) =
+                                self.finish(session_id, registered.number, false)
+                            {
+                                returned.extend(rest);
+                            }
                         }
                     }
-                    replays_size += outcome
-                        .replay
-                        .iter()
-                        .map(|block| context::estimate(&block.to_string()))
-                        .sum::<u64>();
-                    replays.insert(step, outcome.replay);
-                    step += 1;
-                    retries = 0;
                 }
+                Then::End(rest) => returned.extend(rest),
+            }
+            Self::close(&answer, &ending, summary.as_ref(), budget, None);
+            let state = answer.borrow().clone();
+            return Ended {
+                state,
+                returned: returned.iter().map(Queued::shown).collect(),
+            };
+        }
+    }
+
+    /// Whether the model sees the images of messages taken after the answer began, when it had none to show then.
+    async fn sees_new_images(&self, session_id: i64, settings: &Settings) -> bool {
+        lock(&self.seen).has(session_id) && self.sees_images(settings).await
+    }
+
+    /// Ends `answer` as `ending` says, and goes on with a new answer after the `queued` messages, with `settings`:
+    /// in one transaction, the answer is saved as far as it got, the messages after it and the new answer, empty.
+    /// The messages' images are kept for the model; whoever follows the answer goes on with the new one. The
+    /// model's `thread` (the conversation, how much of it was asked before the answer, the administrator's
+    /// operations) goes on after the messages. Fails with the problem, and the messages, if they could not be stored:
+    /// then nothing changed.
+    #[allow(clippy::too_many_arguments)]
+    async fn steer(
+        &self,
+        answer: &mut watch::Sender<AnswerState>,
+        ending: &Ending,
+        queued: Vec<Queued>,
+        settings: &Settings,
+        (history, asked, administrator): (&mut Vec<Message>, &mut usize, &mut Vec<Action>),
+        summary: Option<&Summary>,
+        budget: Budget,
+    ) -> Result<(), (String, Vec<Queued>)> {
+        let (session_id, id, content) = {
+            let current = answer.borrow();
+            let message = &current.message;
+            (message.session_id, message.id, message.content.clone())
+        };
+        let texts: Vec<String> = queued
+            .iter()
+            .map(|queued| queued.outgoing.text.clone())
+            .collect();
+        let (status, model) = (ending.status, settings.model.clone());
+        let continued = self
+            .store
+            .call(move |store| {
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                store.continue_turn(session_id, (id, &content, status), &texts, &model)
+            })
+            .await;
+        let continued = match continued {
+            Ok(continued) => continued,
+            Err(error) => {
+                let problem = format!("the messages sent meanwhile could not be stored: {error}");
+                return Err((problem, queued));
             }
         };
+        for (queued, user) in queued.into_iter().zip(&continued.users) {
+            if let Some((images, tokens)) = queued.outgoing.images {
+                lock(&self.seen).keep(session_id, user.id, images, tokens);
+            }
+        }
+        let (next, follower) = watch::channel(AnswerState {
+            message: continued.answer,
+            error: None,
+            summarised_through: summary.map(|summary| summary.through),
+            context: None,
+            next: None,
+        });
+        if let Some(running) = lock(&self.answers).running.get_mut(&session_id) {
+            running.answer = Some(follower.clone());
+        }
+        let then = Next {
+            users: continued.users.clone(),
+            answer: follower,
+        };
+        Self::close(answer, ending, summary, budget, Some(Arc::new(then)));
+        history.truncate(*asked);
+        history.push(answer.borrow().message.clone());
+        history.extend(continued.users);
+        *asked = history.len();
+        *administrator = continued.administrator;
+        *answer = next;
+        self.events.publish(Event::SessionChanged {
+            session: continued.session,
+        });
+        self.queue_changed(session_id, self.queued(session_id), Vec::new());
+        Ok(())
+    }
 
-        let (status, error) = match &end {
-            End::Stopped if full.is_cancelled() => (
+    /// Saves the answer as the steps `end`ed, its last request estimated at `estimate` tokens, `full` if it reached
+    /// its limit. What the interfaces are told is what was stored: a failed save is reported, never hidden.
+    async fn save_end(
+        &self,
+        answer: &watch::Sender<AnswerState>,
+        end: &End,
+        estimate: u64,
+        full: bool,
+    ) -> Ending {
+        let (status, error) = match end {
+            End::Stopped if full => (
                 Status::Interrupted,
                 Some(format!(
                     "the answer reached Kelpy's limit of {} MiB",
@@ -951,11 +1407,13 @@ impl Turns {
             },
         };
         let input_tokens = match end {
-            End::Answered(Outcome { input_tokens, .. }) => input_tokens,
+            End::Answered(Outcome { input_tokens, .. }) => *input_tokens,
             _ => None,
         };
-        // What the interfaces are told is what was stored: a failed save is reported, never hidden.
-        let content = text();
+        let (id, content) = {
+            let current = answer.borrow();
+            (current.message.id, current.message.content.clone())
+        };
         let saved = self
             .store
             .call(move |store| {
@@ -966,19 +1424,32 @@ impl Turns {
                 Ok(())
             })
             .await;
-        let usage = (estimate > 0).then_some((estimate, input_tokens));
-        let (status, error, usage) = match saved {
-            Ok(()) => (status, error, usage),
-            Err(save) => (
-                Status::Failed,
-                Some(format!("the answer could not be saved: {save}")),
-                None,
-            ),
-        };
+        match saved {
+            Ok(()) => Ending {
+                status,
+                error,
+                usage: (estimate > 0).then_some((estimate, input_tokens)),
+            },
+            Err(save) => Ending {
+                status: Status::Failed,
+                error: Some(format!("the answer could not be saved: {save}")),
+                usage: None,
+            },
+        }
+    }
+
+    /// Shows `answer` ended as `ending` says, to whoever follows it, with the `next` answer going on after it.
+    fn close(
+        answer: &watch::Sender<AnswerState>,
+        ending: &Ending,
+        summary: Option<&Summary>,
+        budget: Budget,
+        next: Option<Arc<Next>>,
+    ) {
         answer.send_modify(|state| {
-            state.message.status = status;
-            state.summarised_through = summary.as_ref().map(|summary| summary.through);
-            if let Some((estimate, input_tokens)) = usage {
+            state.message.status = ending.status;
+            state.summarised_through = summary.map(|summary| summary.through);
+            if let Some((estimate, input_tokens)) = ending.usage {
                 state.message.context_estimate = Some(estimate);
                 state.message.input_tokens = input_tokens;
                 state.context = Some(ContextUse {
@@ -986,7 +1457,8 @@ impl Turns {
                     window: budget.window,
                 });
             }
-            state.error = error;
+            state.error.clone_from(&ending.error);
+            state.next = next;
         });
     }
 

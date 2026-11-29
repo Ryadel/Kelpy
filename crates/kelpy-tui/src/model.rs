@@ -3,15 +3,18 @@
 //! an action to approve. The envelopes of the streams are the terminal UI's, as it follows only some events.
 
 pub use kelpy_client::setup::ProviderInfo;
+pub use kelpy_core::agent::QueuedMessage;
 pub use kelpy_core::storage::{Action, ActionState, Message, Role, Session, Status};
 use serde::Deserialize;
 
-/// A conversation's messages, whether an answer is being written, and what the latest answer took of the model's
-/// context window.
+/// A conversation's messages, whether an answer is being written, the messages waiting for it, and what the latest
+/// answer took of the model's context window.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Conversation {
     pub messages: Vec<Message>,
     pub running: bool,
+    #[serde(default)]
+    pub queued: Vec<QueuedMessage>,
     #[serde(default)]
     pub context: Option<ContextUse>,
 }
@@ -23,10 +26,13 @@ pub struct ContextUse {
     pub window: u64,
 }
 
-/// What an answer's stream carries.
+/// What an answer's stream carries; a message sent while an answer is written gets only `Queued`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
+    Queued {
+        message: QueuedMessage,
+    },
     User {
         message: Message,
     },
@@ -67,6 +73,12 @@ pub enum RuntimeEvent {
         session_id: i64,
         #[serde(default)]
         context: Option<ContextUse>,
+    },
+    /// The messages waiting for the answer in a conversation: those waiting now, and those back to the administrator.
+    QueueChanged {
+        session_id: i64,
+        queued: Vec<QueuedMessage>,
+        returned: Vec<QueuedMessage>,
     },
     /// The administrator's likely next message, written after the answer `after`.
     Suggestion {

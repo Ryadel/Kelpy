@@ -3,6 +3,37 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.2 (2026-11-29)
+
+Messages you send while Kelpy works reach it at its next step, answers no longer stop on the page when its
+connection drops, and your last message stays in sight.
+
+- **Writing while Kelpy works**: a message sent during an answer no longer fails with "an answer is already being
+  written in this conversation". It waits under the answer, marked *Waiting*, and Kelpy reads it at its next step:
+  after the results of the actions it is running, or once it answers. The answer ends there and goes on after your
+  message, so a correction or an addition changes what Kelpy does next. *Take back* puts a waiting message back in
+  the message box; *Stop* puts back every message still waiting. In the terminal UI, Enter sends while Kelpy
+  answers too, and the waiting messages show under the answer.
+- **Answers followed again when the connection drops**: when the page lost the stream of an answer, it took the
+  answer as ended: the text stopped mid-sentence, the message box came back, a sent message was refused and an
+  approval asked meanwhile did not show until the page was reloaded. The page now follows the answer again by
+  itself, 2 seconds after the stream drops or after 45 seconds without anything from Kelpy, and a stream that
+  fails runs the connection check instead of showing "Kelpy cannot be reached" at once. A connection that died
+  without closing no longer leaves the page waiting on "Connecting…".
+- **Decisions on the action's card**: when Kelpy refuses an *Approve*, *Deny* or *Stop*, the reason shows on the
+  card of that action, no longer above the message box, where it stayed until the next message. When the action
+  was already decided, as when the page had fallen behind, the card says so, "Already approved." or "Already
+  denied.", and the conversation is read again.
+- **Your last message in sight**: in the Web UI, once your last message scrolls out of sight, a bar at the top
+  shows it, *Your last message*; select it to go back to it. On the right edge, a mark for each of your messages
+  shows where it is in the conversation: point at one to read it, select it to go to it. In the full-screen
+  terminal UI, the first line of your last message stays at the top of the conversation, marked ↑.
+- **Reasoning kept between steps**: with models that reason, the reasoning of the earlier steps of an answer was not
+  sent back to the model at its next step. It now is.
+
+Updating from 0.6.1: Kelpy offers the update at its next start, or run `kelpy update`. The shared records are not
+upgraded.
+
 ## 0.6.1 (2026-11-23)
 
 The sign-in's QR code in white and black on light terminals too.

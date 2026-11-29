@@ -6,6 +6,42 @@ export type Segment = { kind: 'text'; text: string } | { kind: 'actions'; action
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/**
+ * A decision or a stop Kelpy refused, as its card shows it: `settled` when the action was decided already, which the
+ * card's own state then shows, rather than something that went wrong.
+ */
+export class Refusal extends Error {
+  constructor(
+    message: string,
+    readonly settled = false,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * What became of `action`, refused a decision because it no longer waited: the page was behind Kelpy. `answering` is
+ * whether its answer is still being written.
+ */
+export function decisionOutcome(action: Action, answering: boolean): Refusal {
+  switch (action.state) {
+    case 'running':
+    case 'done':
+    case 'uncertain':
+      return new Refusal('Already approved.', true);
+    case 'failed':
+      return action.started_at === null
+        ? new Refusal(action.error ? `It did not run: ${action.error.replace(/\.$/, '')}.` : 'It did not run.')
+        : new Refusal('Already approved.', true);
+    case 'denied':
+      return new Refusal('Already denied.', true);
+    case 'waiting':
+      return new Refusal(
+        answering ? 'Kelpy did not take the decision: try again.' : 'The answer has ended: this action did not run.',
+      );
+  }
+}
+
 /** An answer's text with its actions where the model asked for them. Their positions count UTF-8 bytes. */
 export function segments(message: Message): Segment[] {
   if (message.actions.length === 0) {

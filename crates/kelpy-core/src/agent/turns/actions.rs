@@ -571,14 +571,13 @@ fn show(answer: &watch::Sender<AnswerState>, action: &Action) {
 }
 
 /// The conversation as the model reads it. An answer with actions becomes its steps: the text before each step's
-/// calls, the calls, their results, and the text after the last step. The answer being written, `current`, carries
-/// back what the model wrote besides text in each step, from `replays`. The operations the `administrator` asked
-/// for come before the user's message that follows them. A user's message with images in `shown` shows them, with
-/// the text that goes with them.
+/// calls, the calls, their results, and the text after the last step. The answers being written carry back what the
+/// model wrote besides text in each step, from `replays`, by answer and step. The operations the `administrator`
+/// asked for come before the user's message that follows them. A user's message with images in `shown` shows them,
+/// with the text that goes with them.
 pub(super) fn chat_messages(
     messages: &[Message],
-    current: i64,
-    replays: &HashMap<u32, Vec<Value>>,
+    replays: &HashMap<(i64, u32), Vec<Value>>,
     administrator: &[Action],
     shown: &HashMap<i64, Images>,
 ) -> Vec<ChatMessage> {
@@ -625,9 +624,9 @@ pub(super) fn chat_messages(
                     .chunk_by(|one, other| one.step == other.step)
                 {
                     let to = step[0].position.clamp(from, content.len());
-                    let replay = (message.id == current)
-                        .then(|| replays.get(&step[0].step).cloned())
-                        .flatten()
+                    let replay = replays
+                        .get(&(message.id, step[0].step))
+                        .cloned()
                         .unwrap_or_default();
                     chat.push(ChatMessage::Assistant {
                         text: content.get(from..to).unwrap_or_default().trim().to_owned(),
@@ -723,8 +722,8 @@ mod tests {
             ),
         ];
         let thinking = serde_json::json!({ "type": "thinking" });
-        let replays = HashMap::from([(1, vec![thinking.clone()])]);
-        let chat = chat_messages(&messages, 2, &replays, &[], &HashMap::new());
+        let replays = HashMap::from([((2, 1), vec![thinking.clone()])]);
+        let chat = chat_messages(&messages, &replays, &[], &HashMap::new());
         assert_eq!(chat.len(), 7);
         assert_eq!(chat[0], ChatMessage::user("Disks?"));
         assert!(
@@ -741,9 +740,10 @@ mod tests {
             if text.is_empty() && calls[0].id == "call_3" && replay == std::slice::from_ref(&thinking))
         );
         assert_eq!(chat[6], ChatMessage::assistant("The disk is 40% full."));
-        // Only the answer being written carries back its blocks.
+        // Only the answers being written carry back their blocks, each its own.
+        let other = HashMap::from([((9, 1), vec![thinking.clone()])]);
         assert!(
-            matches!(&chat_messages(&messages, 9, &replays, &[], &HashMap::new())[4],
+            matches!(&chat_messages(&messages, &other, &[], &HashMap::new())[4],
             ChatMessage::Assistant { replay, .. } if replay.is_empty())
         );
 
@@ -753,7 +753,7 @@ mod tests {
         let mut restore = action(9, 0, 0, ActionState::Done);
         (restore.message_id, restore.after_message) = (None, Some(2));
         restore.summary = "Put back /etc/hosts as it was before this change".into();
-        let chat = chat_messages(&later, 2, &replays, &[restore], &HashMap::new());
+        let chat = chat_messages(&later, &replays, &[restore], &HashMap::new());
         let ChatMessage::User { text, .. } = chat.last().unwrap() else {
             panic!("{chat:?}");
         };

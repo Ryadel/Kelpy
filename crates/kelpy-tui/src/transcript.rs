@@ -167,6 +167,27 @@ where
     at.format(format).to_string()
 }
 
+/// The last lines of the open conversation, and where the administrator's last message ends among them.
+pub struct Tail {
+    pub lines: Vec<Line<'static>>,
+    /// The first line of the administrator's last message, if any.
+    sent: Option<String>,
+    /// The line after that message's band, its stamp included, if the band is among `lines`.
+    sent_end: Option<usize>,
+}
+
+impl Tail {
+    /// The first line of the administrator's last message when the view starts at line `top` and none of the message
+    /// shows: it is above.
+    pub fn sent_above(&self, top: usize) -> Option<&str> {
+        let sent = self.sent.as_deref()?;
+        match self.sent_end {
+            Some(end) if end > top => None,
+            _ => Some(sent),
+        }
+    }
+}
+
 /// The last `needed` lines of the open conversation, `width` columns wide, or all of it if shorter: from the end, so
 /// that drawing costs what shows and the scroll, not the whole conversation.
 pub fn tail(
@@ -175,26 +196,40 @@ pub fn tail(
     theme: Theme,
     width: usize,
     needed: usize,
-) -> Vec<Line<'static>> {
+) -> Tail {
     if (transcript.selected, transcript.width, transcript.theme) != (app.selected, width, theme) {
         transcript.messages.clear();
         (transcript.selected, transcript.width, transcript.theme) = (app.selected, width, theme);
     }
-    if app.messages.is_empty() && !app.running() {
+    if app.messages.is_empty() && !app.running() && waiting(app).is_empty() {
         let empty = if app.loading {
             "  Loading…"
         } else {
             "  No messages yet."
         };
-        return vec![Line::from(empty).fg(theme.dim())];
+        return Tail {
+            lines: vec![Line::from(empty).fg(theme.dim())],
+            sent: None,
+            sent_end: None,
+        };
     }
+    let last_sent = app
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    // Counted from the end, as `lines` until turned.
+    let mut sent_from = None;
     // In reverse, turned the right way at the end.
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines: Vec<Line<'static>> = queued_lines(app, width, theme);
+    lines.reverse();
     if app.running() {
         lines.push(Line::from("  Kelpy is answering…").fg(theme.dim()).italic());
     }
     let now = Local::now();
-    'messages: for message in app.messages.iter().rev() {
+    'messages: for (index, message) in app.messages.iter().enumerate().rev() {
+        if Some(index) == last_sent {
+            sent_from = Some(lines.len());
+        }
         if message.role == Role::User {
             lines.push(stamp(message, &now, width, theme));
         }
@@ -233,7 +268,50 @@ pub fn tail(
         }
     }
     lines.reverse();
-    lines
+    Tail {
+        sent_end: sent_from.map(|from| lines.len() - from),
+        sent: last_sent.map(|index| {
+            let content = &app.messages[index].content;
+            content.lines().next().unwrap_or_default().to_owned()
+        }),
+        lines,
+    }
+}
+
+/// The row that keeps the administrator's last message in sight when it is above the view: its first line, dim, on
+/// the band, cut to `width` columns.
+pub(crate) fn sent_line(first: &str, width: usize, theme: Theme) -> Line<'static> {
+    let cut = wrap(first, width.saturating_sub(6));
+    let mut text = format!("↑ {}", cut.first().map_or("", String::as_str));
+    if cut.len() > 1 {
+        text.push('…');
+    }
+    band_row(text, Style::new().fg(theme.dim()), width, theme)
+}
+
+/// The messages waiting for the open conversation's answer, oldest first.
+fn waiting(app: &App) -> &[crate::model::QueuedMessage] {
+    app.selected
+        .and_then(|id| app.queued.get(&id))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The messages waiting for the open conversation's answer, a line each, their first line cut to `width`: the model
+/// reads them at its next step.
+pub(crate) fn queued_lines(app: &App, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    waiting(app)
+        .iter()
+        .map(|message| {
+            let first = message.content.lines().next().unwrap_or_default();
+            let cut = wrap(&format!("Waiting: {first}"), width.saturating_sub(3));
+            let more = cut.len() > 1 || message.content.lines().nth(1).is_some();
+            let mut line = cut.into_iter().next().unwrap_or_default();
+            if more {
+                line.push('…');
+            }
+            Line::from(format!("  {line}")).fg(theme.dim()).italic()
+        })
+        .collect()
 }
 
 /// An action as lines: folded to one when done, as it went; whole while it waits for a decision, with everything the
@@ -597,6 +675,7 @@ mod tests {
         ]);
         app.answering.clear();
         let lines: Vec<String> = tail(&app, &mut Transcript::default(), Theme::default(), 40, 100)
+            .lines
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect();
@@ -620,6 +699,7 @@ mod tests {
         let mut app = open(Vec::new());
         let text = |app: &App| {
             tail(app, &mut Transcript::default(), Theme::default(), 40, 10)
+                .lines
                 .iter()
                 .map(|line| line.to_string().trim().to_owned())
                 .collect::<Vec<_>>()
@@ -630,6 +710,28 @@ mod tests {
         assert_eq!(text(&app), ["No messages yet."]);
         app.answering.insert(1);
         assert_eq!(text(&app), ["Kelpy is answering…"]);
+        // The messages sent meanwhile wait under it, a line each.
+        app.queued.insert(
+            1,
+            vec![
+                crate::model::QueuedMessage {
+                    id: 1,
+                    content: "Check the logs".into(),
+                },
+                crate::model::QueuedMessage {
+                    id: 2,
+                    content: "And then\nthe disk".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            text(&app),
+            [
+                "Kelpy is answering…",
+                "Waiting: Check the logs",
+                "Waiting: And then…"
+            ]
+        );
     }
 
     /// A conversation open with `messages`.
@@ -648,14 +750,50 @@ mod tests {
                 .collect(),
         );
         let mut transcript = Transcript::default();
-        let lines = tail(&app, &mut transcript, Theme::default(), 40, 6);
+        let lines = tail(&app, &mut transcript, Theme::default(), 40, 6).lines;
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[4].to_string().trim_end(), "┃ line 999");
         assert_eq!(transcript.wrapped, 2);
         // Scrolled past the beginning, all of it.
         assert_eq!(
-            tail(&app, &mut transcript, Theme::default(), 40, 10_000).len(),
+            tail(&app, &mut transcript, Theme::default(), 40, 10_000)
+                .lines
+                .len(),
             3000
+        );
+    }
+
+    #[test]
+    fn the_last_message_sent_is_above_the_view_only_when_none_of_it_shows() {
+        let answer = (0..30)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>();
+        let mut app = open(vec![
+            crate::app::tests::message(0, Role::User, "Check the disk"),
+            crate::app::tests::message(1, Role::Assistant, "Done."),
+            crate::app::tests::message(2, Role::User, "Fix nginx\nand reload it"),
+            crate::app::tests::message(3, Role::Assistant, &answer.join("\n")),
+        ]);
+        app.answering.clear();
+        let theme = Theme::default();
+        // Only the answer's end is laid out: the message is above it.
+        let end = tail(&app, &mut Transcript::default(), theme, 40, 10);
+        assert_eq!(end.sent_above(0), Some("Fix nginx"));
+        // All of it: the message's band, its stamp included, is lines 6 to 8 (the first turn takes 0 to 5).
+        let all = tail(&app, &mut Transcript::default(), theme, 40, usize::MAX);
+        assert_eq!(all.lines[6].to_string().trim_end(), "┃ Fix nginx");
+        assert_eq!(all.sent_above(8), None);
+        assert_eq!(all.sent_above(9), Some("Fix nginx"));
+        assert_eq!(
+            sent_line("Fix nginx", 40, theme).to_string().trim_end(),
+            "┃ ↑ Fix nginx"
+        );
+        // Without a message sent, nothing.
+        app.messages
+            .retain(|message| message.role == Role::Assistant);
+        assert_eq!(
+            tail(&app, &mut Transcript::default(), theme, 40, 3).sent_above(0),
+            None
         );
     }
 
@@ -670,7 +808,7 @@ mod tests {
         let mut app = open(vec![answer]);
         let mut transcript = Transcript::default();
         let theme = Theme::default();
-        assert_eq!(tail(&app, &mut transcript, theme, 40, 20).len(), 20);
+        assert_eq!(tail(&app, &mut transcript, theme, 40, 20).lines.len(), 20);
         let laid = transcript.wrapped;
         assert_eq!(laid, 2);
         // Drawn again: nothing laid out again, the action included.
@@ -679,7 +817,7 @@ mod tests {
         assert_eq!(transcript.wrapped, laid);
         // The answer grows: only its last line is laid out again.
         app.messages[0].content.push_str("ing\nmore");
-        let lines = tail(&app, &mut transcript, theme, 40, usize::MAX);
+        let lines = tail(&app, &mut transcript, theme, 40, usize::MAX).lines;
         assert_eq!(transcript.wrapped, laid + 2);
         assert!(lines.iter().any(|line| line.to_string() == "  ending"));
         assert_eq!(transcript.messages[&1].actions[0].1.len(), action);

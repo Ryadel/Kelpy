@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   codeSpans,
   commandLog,
+  decisionOutcome,
   diffLines,
   duration,
   elapsed,
@@ -134,5 +135,37 @@ describe('a plan and the Command log', () => {
     expect(restorable({ ...action(1, 0), change: { ...change, backup: '/b/1-a' } })).toBe(true);
     expect(restorable({ ...action(1, 0), state: 'failed', change: { ...change, backup: '/b/1-a' } })).toBe(false);
     expect(diffLines(change.diff)).toEqual(['@@ -1 +1 @@', '-x', '+y']);
+  });
+});
+
+describe('decisionOutcome', () => {
+  const settled = (state: Action['state'], started_at: number | null, error: string | null = null): Action => ({
+    ...action(1, 0),
+    state,
+    started_at,
+    error,
+  });
+
+  test('says whether the action refused a decision was approved, denied or still waits', () => {
+    const shown = (refusal: { message: string; settled: boolean }) => [refusal.message, refusal.settled];
+    expect(shown(decisionOutcome(settled('running', 10), true))).toEqual(['Already approved.', true]);
+    expect(shown(decisionOutcome(settled('done', 10), true))).toEqual(['Already approved.', true]);
+    expect(shown(decisionOutcome(settled('failed', 10, 'exit 1'), true))).toEqual(['Already approved.', true]);
+    expect(shown(decisionOutcome(settled('failed', null, 'stopped before it ran'), false))).toEqual([
+      'It did not run: stopped before it ran.',
+      false,
+    ]);
+    expect(shown(decisionOutcome(settled('denied', null, 'not approved within 30 minutes'), true))).toEqual([
+      'Already denied.',
+      true,
+    ]);
+    expect(shown(decisionOutcome(settled('waiting', null), true))).toEqual([
+      'Kelpy did not take the decision: try again.',
+      false,
+    ]);
+    expect(shown(decisionOutcome(settled('waiting', null), false))).toEqual([
+      'The answer has ended: this action did not run.',
+      false,
+    ]);
   });
 });

@@ -12,7 +12,7 @@
   import { cn } from '$lib/utils';
   import Elapsed from './Elapsed.svelte';
   import NoteText from './NoteText.svelte';
-  import { diffLine, diffLines as linesOf, duration, stateLabels } from './actions';
+  import { Refusal, diffLine, diffLines as linesOf, duration, stateLabels } from './actions';
   import type { Access, Action, Approval } from './api';
   import { canRestart, elevation, restartAsAdministrator } from './elevation.svelte';
   import { failedForRights } from './rights';
@@ -26,7 +26,9 @@
     access: Access;
     /** Whether this page can take the decision, or stop the action, now. */
     canDecide: boolean;
+    /** Rejected with what the card shows when the decision is refused. */
     onDecide: (decision: 'approve' | 'deny', switchTo?: Approval) => Promise<void>;
+    /** Rejected with what the card shows when the stop is refused. */
     onStop: () => Promise<void>;
   }
 
@@ -105,19 +107,24 @@
   }
 
 
+  /** The last decision or stop on this action Kelpy refused, and why, shown on the card. */
+  let problem = $state<Refusal | null>(null);
+
   async function decide(decision: 'approve' | 'deny', switchTo?: Approval) {
-    deciding = true;
-    try {
-      await onDecide(decision, switchTo);
-    } finally {
-      deciding = false;
-    }
+    await settle(() => onDecide(decision, switchTo));
   }
 
   async function stop() {
+    await settle(onStop);
+  }
+
+  async function settle(work: () => Promise<void>) {
     deciding = true;
+    problem = null;
     try {
-      await onStop();
+      await work();
+    } catch (reason: unknown) {
+      problem = reason instanceof Refusal ? reason : new Refusal(reason instanceof Error ? reason.message : String(reason));
     } finally {
       deciding = false;
     }
@@ -268,5 +275,13 @@
         onclick={stop}>Stop</Button
       >
     </div>
+  {/if}
+  {#if problem}
+    <p
+      class="mt-2 text-xs {problem.settled ? 'text-muted-foreground' : 'text-destructive'}"
+      role={problem.settled ? 'status' : 'alert'}
+    >
+      {problem.message}
+    </p>
   {/if}
 </div>

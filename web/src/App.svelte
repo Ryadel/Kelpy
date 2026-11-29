@@ -265,6 +265,9 @@
       case 'answer_ended':
         chat?.receive(event);
         break;
+      case 'queue_changed':
+        chat?.receiveQueue(event);
+        break;
       case 'action_changed':
         chat?.receiveAction(event.action);
         break;

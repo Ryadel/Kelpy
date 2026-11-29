@@ -51,6 +51,9 @@ export function forgetSession(stored: StoredSession | null) {
  */
 export type Identity = 'kelpy' | 'ended' | 'other' | 'unreachable';
 
+/** How long a proof may take: Kelpy answers it at once, unless it cannot be reached. */
+const PROOF_WAIT = 20_000;
+
 /** The last proof that succeeded, and when. */
 let proven: { session: string; at: number } | null = null;
 /** The proof under way: the requests sent meanwhile wait for it instead of asking again. */
@@ -86,6 +89,8 @@ async function prove(stored: StoredSession): Promise<Identity> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: stored.id, challenge }),
       cache: 'no-store',
+      // A connection that died without closing never answers: every request waits for this proof.
+      signal: AbortSignal.timeout(PROOF_WAIT),
     });
   } catch {
     distrust();

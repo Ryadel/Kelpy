@@ -12,7 +12,7 @@ use crate::Banner;
 use crate::history::{self, Recall};
 use crate::model::{
     Action, ActionState, ChatEvent, Connection, ContextUse, Conversation, Message, ProviderInfo,
-    ProviderState, Role, RuntimeEvent, Session, Status, provider_state,
+    ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status, provider_state,
 };
 use crate::setup::{self, Call, Lack, Reply, Setup};
 use crate::ui::WIDE;
@@ -153,6 +153,8 @@ pub struct App {
     pub context: Option<ContextUse>,
     /// Conversations with an answer being written.
     pub answering: HashSet<i64>,
+    /// The messages waiting for the answer of each conversation, oldest first: Enter adds one while it is written.
+    pub queued: HashMap<i64, Vec<QueuedMessage>>,
     /// Conversations this interface created for a message, among `answering` only on its word until Kelpy says
     /// whether an answer began: a refusal of that message takes back this mark, and no other.
     presumed: HashSet<i64>,
@@ -198,6 +200,8 @@ pub struct App {
     touched: HashMap<i64, u64>,
     /// The change that last set whether an answer is written in the open conversation.
     running_set: u64,
+    /// The change that last set the messages waiting in the open conversation.
+    queue_set: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +238,7 @@ impl App {
             loading: false,
             context: None,
             answering: HashSet::new(),
+            queued: HashMap::new(),
             presumed: HashSet::new(),
             draft: Modes::default(),
             input: String::new(),
@@ -256,6 +261,7 @@ impl App {
             reads: 0,
             touched: HashMap::new(),
             running_set: 0,
+            queue_set: 0,
         }
     }
 
@@ -305,6 +311,7 @@ impl App {
         self.context = None;
         self.touched.clear();
         self.running_set = 0;
+        self.queue_set = 0;
     }
 
     /// Records what Kelpy says: whether an answer is being written in conversation `id`.
@@ -610,11 +617,6 @@ impl App {
             KeyCode::Backspace => {
                 self.input.pop();
             }
-            KeyCode::Enter if self.running() => {
-                self.notice = Some(
-                    "An answer is being written: wait for it, or press Esc to stop it.".into(),
-                );
-            }
             // Kelpy would refuse it: say why now, the message kept, rather than open a conversation for nothing.
             KeyCode::Enter if !self.input.trim().is_empty() && self.provider.problem.is_some() => {
                 self.notice = self.provider.refusal();
@@ -786,6 +788,9 @@ impl App {
             self.context = conversation.context.or(self.context);
             self.set_answering(id, conversation.running);
         }
+        if self.queue_set <= since {
+            self.queued.insert(id, conversation.queued);
+        }
         let newer = |message: &Message| self.touched.get(&message.id).is_some_and(|&at| at > since);
         let mut local: HashMap<i64, Message> = std::mem::take(&mut self.messages)
             .into_iter()
@@ -809,6 +814,14 @@ impl App {
     }
 
     fn chat(&mut self, session: i64, event: ChatEvent) {
+        // Kelpy's reply to a message sent while an answer is written: the message's event may have come first.
+        if let ChatEvent::Queued { message } = event {
+            let queue = self.queued.entry(session).or_default();
+            if !queue.iter().any(|known| known.id == message.id) {
+                queue.push(message);
+            }
+            return;
+        }
         if self.selected == Some(session)
             && matches!(event, ChatEvent::Started { .. } | ChatEvent::Done { .. })
         {
@@ -858,6 +871,7 @@ impl App {
                     self.touched.insert(answer.id, change);
                 }
             }
+            ChatEvent::Queued { .. } => {}
             ChatEvent::Action { action } => {
                 if let Some(answer) = self
                     .messages
@@ -887,6 +901,7 @@ impl App {
             RuntimeEvent::SessionChanged { session } => self.upsert(session),
             RuntimeEvent::SessionDeleted { id } => {
                 self.suggestions_by.remove(&id);
+                self.queued.remove(&id);
                 self.listing += 1;
                 self.sessions.retain(|session| session.id != id);
                 self.cursor = self.cursor.min(self.sessions.len());
@@ -909,6 +924,23 @@ impl App {
                 if self.selected == Some(session_id) {
                     self.running_set = self.change();
                     self.context = context.or(self.context);
+                }
+            }
+            RuntimeEvent::QueueChanged {
+                session_id,
+                queued,
+                returned,
+            } => {
+                self.queued.insert(session_id, queued);
+                if self.selected == Some(session_id) {
+                    self.queue_set = self.change();
+                    // Not sent: back in the box, after what is written there.
+                    for message in returned {
+                        if !self.input.trim().is_empty() {
+                            self.input.push_str("\n\n");
+                        }
+                        self.input.push_str(&message.content);
+                    }
                 }
             }
             RuntimeEvent::Suggestion {
@@ -1048,6 +1080,7 @@ pub(crate) mod tests {
                     message(11, Role::Assistant, "Fixed."),
                 ],
                 running: false,
+                queued: Vec::new(),
                 context: None,
             },
         });
@@ -1320,6 +1353,7 @@ pub(crate) mod tests {
         let idle = Conversation {
             messages: Vec::new(),
             running: false,
+            queued: Vec::new(),
             context: None,
         };
         app.apply(Update::Conversation {
@@ -1361,6 +1395,7 @@ pub(crate) mod tests {
             conversation: Conversation {
                 messages: Vec::new(),
                 running: true,
+                queued: Vec::new(),
                 context: None,
             },
         });
@@ -1414,10 +1449,44 @@ pub(crate) mod tests {
         });
         assert_eq!(app.messages[1].content, "Look");
         assert!(app.running());
-        // Sending waits for the answer; the action is decided with a key.
+        // A message sent meanwhile waits for the answer's next step; the action is decided with a key.
         app.key(key(KeyCode::Char('x')));
-        assert!(app.key(key(KeyCode::Enter)).is_empty());
-        assert!(app.notice.is_some());
+        assert!(matches!(&app.key(key(KeyCode::Enter))[..],
+            [Effect::Send { session: Some(2), content, .. }] if content == "x"));
+        let queued = QueuedMessage {
+            id: 5,
+            content: "x".into(),
+        };
+        app.apply(Update::Chat {
+            session: 2,
+            event: ChatEvent::Queued {
+                message: queued.clone(),
+            },
+        });
+        app.apply(Update::Runtime(RuntimeEvent::QueueChanged {
+            session_id: 2,
+            queued: vec![queued.clone()],
+            returned: Vec::new(),
+        }));
+        assert_eq!(app.queued[&2], std::slice::from_ref(&queued));
+        assert_eq!(
+            app.key(control('y')),
+            [Effect::Decide {
+                session: 2,
+                action: 3,
+                approve: true
+            }]
+        );
+        // Stopped, the answer gives it back, into the box after what is written there.
+        app.key(key(KeyCode::Char('y')));
+        app.apply(Update::Runtime(RuntimeEvent::QueueChanged {
+            session_id: 2,
+            queued: Vec::new(),
+            returned: vec![queued],
+        }));
+        assert!(app.queued[&2].is_empty());
+        assert_eq!(app.input, "y\n\nx");
+        app.input.clear();
         assert_eq!(
             app.key(control('y')),
             [Effect::Decide {
@@ -1610,6 +1679,7 @@ pub(crate) mod tests {
             conversation: Conversation {
                 messages: vec![message(10, Role::User, "Disk?")],
                 running: false,
+                queued: Vec::new(),
                 context: None,
             },
         });
@@ -1643,6 +1713,7 @@ pub(crate) mod tests {
                     message(11, Role::Assistant, "Look at /var."),
                 ],
                 running: false,
+                queued: Vec::new(),
                 context: None,
             },
         });
@@ -1685,6 +1756,7 @@ pub(crate) mod tests {
                 message(11, Role::Assistant, content),
             ],
             running: false,
+            queued: Vec::new(),
             context: None,
         };
         app.apply(Update::Conversation {

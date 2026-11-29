@@ -1,4 +1,4 @@
-import { connection } from './connection.svelte';
+import { checkConnection, connection } from './connection.svelte';
 import { distrust, forgetSession, identify, loadSession, saveSession, type StoredSession } from './session';
 
 /** What the runtime reports about itself through `/api/status`. */
@@ -152,6 +152,8 @@ export interface Conversation {
   administrator_actions: Action[];
   /** An answer is being written: it keeps going on the server even with no page open. */
   running: boolean;
+  /** The messages waiting for the answer being written, oldest first. */
+  queued: QueuedMessage[];
   /** The last message summarised for the model: the model reads a summary of it and those before. */
   summarised_through: number | null;
 }
@@ -318,7 +320,20 @@ export interface OllamaStatus {
   downloads: Download[];
 }
 
+/** A message sent while an answer was being written: it waits for the answer's next step. */
+export interface QueuedMessage {
+  id: number;
+  /** Its text as it will be stored, with a line for each image. */
+  content: string;
+}
+
+/**
+ * What the stream of an answer carries, and of the answers going on after it for the messages sent meanwhile: each
+ * ends with `done`, then the next starts with those messages, as `user`. A message sent while an answer is written
+ * gets `queued` alone.
+ */
 export type ChatEvent =
+  | { type: 'queued'; message: QueuedMessage }
   | { type: 'user'; message: Message }
   | { type: 'started'; message: Message }
   | { type: 'delta'; text: string }
@@ -333,6 +348,8 @@ export type RuntimeEvent =
   | { type: 'session_changed'; session: Session }
   | { type: 'session_deleted'; id: number }
   | AnswerEvent
+  /** The messages waiting for the answer of a conversation: those waiting now, and those back to the administrator. */
+  | { type: 'queue_changed'; session_id: number; queued: QueuedMessage[]; returned: QueuedMessage[] }
   /** An operation the administrator asked for started or ended. */
   | { type: 'action_changed'; session_id: number; action: Action }
   /** Changes made outside Kelpy were found or settled: read them again. */
@@ -750,6 +767,11 @@ export async function deleteSession(id: number): Promise<void> {
 
 export const fetchConversation = (id: number) => json<Conversation>(`/api/sessions/${id}/messages`);
 
+/** Takes back a message waiting for the answer: it is not sent, and comes back through `queue_changed`. */
+export async function unqueueMessage(id: number, queued: number): Promise<void> {
+  await request(`/api/sessions/${id}/queue/${queued}`, { method: 'DELETE' });
+}
+
 export async function cancelAnswer(id: number): Promise<void> {
   await request(`/api/sessions/${id}/cancel`, { method: 'POST' }).catch((reason: unknown) => {
     // Already finished: nothing to stop.
@@ -759,10 +781,14 @@ export async function cancelAnswer(id: number): Promise<void> {
   });
 }
 
+/** Kelpy sends a keep-alive every 15 seconds: a longer silence is a dropped connection, and its stream ends. */
+export const SILENCE = 45_000;
+
 /**
  * Sends a message, with the uploaded `images` by name, and calls `onEvent` for each event of the answer, as it is
- * written. Resolves when the stream ends. Aborting `signal` only stops listening: the answer goes on and is saved on
- * the server.
+ * written. While an answer is being written, the message waits for it instead: `queued` alone. Resolves when the
+ * stream ends, also when it drops in silence. Aborting `signal` only stops listening: the answer goes on and is saved
+ * on the server.
  */
 export async function sendMessage(
   id: number,
@@ -777,23 +803,35 @@ export async function sendMessage(
     headers: { Accept: 'text/event-stream' },
     signal,
   });
-  await readEvents(response, onEvent);
+  await readEvents(response, onEvent, SILENCE);
 }
 
 /**
  * Follows the answer being written in a conversation, from where it is: first `started` with the text so far, then
- * the rest. Resolves when the answer ends; fails with `not_running` when there is none.
+ * the rest, and the answers going on after it. Resolves when the last one ends, or the stream drops in silence; fails
+ * with `not_running` when there is none.
  */
 export async function followAnswer(
   id: number,
   onEvent: (event: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await request(`/api/sessions/${id}/answer`, {
-    headers: { Accept: 'text/event-stream' },
-    signal,
-  });
-  await readEvents(response, onEvent);
+  // The answer may take as long as `SILENCE` to begin too: a connection that died without closing never would.
+  const begun = AbortSignal.timeout(SILENCE);
+  let response: Response;
+  try {
+    response = await request(`/api/sessions/${id}/answer`, {
+      headers: { Accept: 'text/event-stream' },
+      signal: signal ? AbortSignal.any([signal, begun]) : begun,
+    });
+  } catch (reason: unknown) {
+    if (begun.aborted && !signal?.aborted) {
+      checkConnection();
+      throw new Unreachable();
+    }
+    throw reason;
+  }
+  await readEvents(response, onEvent, SILENCE);
 }
 
 /**
@@ -805,7 +843,8 @@ export const openEvents = (signal: AbortSignal) =>
 
 /**
  * Reads a Server-Sent Events stream of JSON events until it ends. With `silence`, a stream quiet for longer, in
- * milliseconds, is taken as dropped and ends.
+ * milliseconds, is taken as dropped and ends. A stream that fails fails with `Unreachable`; whether Kelpy can be
+ * reached is checked at once, as a stream can drop alone.
  */
 export async function readEvents<T>(response: Response, onEvent: (event: T) => void, silence?: number): Promise<void> {
   if (!response.body) {
@@ -826,7 +865,7 @@ export async function readEvents<T>(response: Response, onEvent: (event: T) => v
       if (reason instanceof DOMException && reason.name === 'AbortError') {
         throw reason;
       }
-      connection.reachable = false;
+      checkConnection();
       throw new Unreachable();
     } finally {
       clearTimeout(quiet);
