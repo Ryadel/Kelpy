@@ -26,8 +26,9 @@
     access: Access;
     /** Whether this page can take the decision, or stop the action, now. */
     canDecide: boolean;
-    /** Rejected with what the card shows when the decision is refused. */
-    onDecide: (decision: 'approve' | 'deny', switchTo?: Approval) => Promise<void>;
+    /** Rejected with what the card shows when the decision is refused. `always` approves the action's kind of risk
+     * for every later command of the conversation. */
+    onDecide: (decision: 'approve' | 'deny', switchTo?: Approval, always?: boolean) => Promise<void>;
     /** Rejected with what the card shows when the stop is refused. */
     onStop: () => Promise<void>;
   }
@@ -65,6 +66,8 @@
   /** Plan helps from Ask only; Auto from Ask or Plan. A change on the floor asks in every mode; a command written runs
    * in Auto only with Full, and only if it does not look risky. */
   const toPlan = $derived(!written && !action.change?.floor && approval === 'ask');
+  /** A command written that asks only for its risk, in Auto with Full: its kind can be approved for the conversation. */
+  const offerAlways = $derived(written && !!action.risk_kind && access === 'full' && approval === 'auto');
   const toAuto = $derived(
     !action.change?.floor && approval !== 'auto' && (!written || (access === 'full' && !action.risk)),
   );
@@ -110,8 +113,8 @@
   /** The last decision or stop on this action Kelpy refused, and why, shown on the card. */
   let problem = $state<Refusal | null>(null);
 
-  async function decide(decision: 'approve' | 'deny', switchTo?: Approval) {
-    await settle(() => onDecide(decision, switchTo));
+  async function decide(decision: 'approve' | 'deny', switchTo?: Approval, always = false) {
+    await settle(() => onDecide(decision, switchTo, always));
   }
 
   async function stop() {
@@ -166,6 +169,13 @@
   {#if action.reason}
     <p class="text-muted-foreground mt-2">{action.reason}</p>
   {/if}
+  {#if action.always}
+    <p class="text-primary mt-2 flex gap-1.5 text-xs">
+      <ShieldCheckIcon class="mt-px size-3.5 shrink-0" />{action.always === 'approved'
+        ? 'Always approved: commands like this run without asking in this conversation.'
+        : 'Ran without asking: always approved in this conversation.'}
+    </p>
+  {/if}
   {#if action.change && waiting}
     <ul class="text-muted-foreground mt-2 space-y-0.5 text-xs">
       {#each action.change.notes as note (note)}
@@ -216,7 +226,7 @@
   {#if waiting && written}
     {#if action.risk && access === 'full'}
       <p class="mt-2 flex gap-1.5 text-xs text-amber-700 dark:text-amber-400">
-        <ShieldAlertIcon class="mt-px size-3.5 shrink-0" />{action.risk} It asks in Auto too.
+        <ShieldAlertIcon class="mt-px size-3.5 shrink-0" />{action.risk}
       </p>
     {/if}
     <p class="text-muted-foreground mt-2 text-xs">
@@ -252,7 +262,22 @@
           {/if}
         </span>
       {/if}
+      {#if offerAlways}
+        <Button
+          size="sm"
+          variant="outline"
+          class="border-primary/50 text-primary hover:text-primary ml-auto"
+          disabled={!canDecide || deciding}
+          onclick={() => decide('approve', undefined, true)}>Always approve (for this conversation)</Button
+        >
+      {/if}
     </div>
+    {#if offerAlways}
+      <p class="text-muted-foreground bg-muted mt-2 rounded-lg px-3 py-2 text-xs">
+        Approves this and, in this conversation, runs without asking the next commands that ask for the same reason.
+        Other reasons still ask. You can revoke it under the message box.
+      </p>
+    {/if}
   {/if}
   {#if action.state === 'running' && action.output}
     <pre

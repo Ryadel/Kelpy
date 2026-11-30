@@ -273,8 +273,8 @@ fn a_wide_terminal_has_the_side_panel_beside_the_conversation() {
             "Password login is on: anyone can try passwords.",
             "◆ Plan  Harden SSH · 3 steps, 1 always asks",
             "-PasswordAuthentication yes",
-            "! Always asks: it changes how people log in (/etc/ssh)",
-            " Approve    Deny ",
+            "! it changes how people log in (/etc/ssh)",
+            " Approve (Ctrl+Y)    Deny (Ctrl+N) ",
             " Full access   Approval: Plan   Shift+Tab",
             "A decision waits",
             "Context",
@@ -485,6 +485,131 @@ fn inline_a_decision_takes_the_footer_its_keys_in_one_row_or_one_per_row() {
         ],
     );
     assert!(!all.contains("Ollama"), "{all}");
+}
+
+/// Installing themes in Auto with Full: a deletion approved with "Always approve", the next one ran without asking,
+/// and a command naming a file that may hold secrets waits.
+fn always_approving() -> App {
+    let mut app = started();
+    app.selected = Some(1);
+    app.sessions[0].title = "Install WordPress themes".into();
+    app.sessions[0].access = Access::Full;
+    app.sessions[0].approval = Approval::Auto;
+    app.sessions[0].always_approved = serde_json::from_value(json!([
+        { "risk": "deletes", "label": "Deleting files or folders", "approved_at": 1, "ran": 2 },
+    ]))
+    .unwrap();
+    let mut answer = message(3, Role::Assistant, "Removing the old one, then installing.");
+    let mut approved = waiting(
+        6,
+        json!({ "state": "done", "risk_kind": "deletes", "always": "approved" }),
+    );
+    approved.summary = "Ran rm -rf twentynineteen".into();
+    answer.actions.push(approved);
+    let mut removed = waiting(
+        4,
+        json!({ "state": "done", "risk_kind": "deletes", "always": "ran", "position": 50 }),
+    );
+    removed.summary = "Ran rm -rf twentytwenty".into();
+    answer.actions.push(removed);
+    answer.actions.push(waiting(
+        5,
+        json!({
+            "command": "grep -q WP_HOME /var/www/shop/wp-config.php", "position": 100,
+            "risk": "Naming a file that may hold secrets requires explicit approval, even in Auto mode.",
+            "risk_kind": "secret_file",
+        }),
+    ));
+    app.messages = vec![message(2, Role::User, "Install the next theme."), answer];
+    app
+}
+
+#[test]
+fn a_kind_of_risk_can_be_always_approved_from_the_card_and_what_is_shows_everywhere() {
+    let app = always_approving();
+    assert!(app.waiting_offers_always());
+    let screen = drawn(&app, (160, 40), DARK);
+    shows(
+        &screen,
+        &[
+            // The card: the note, the keys beside the buttons, and what Always approve covers.
+            "! Naming a file that may hold secrets requires explicit approval, even in Auto mode.",
+            " Approve (Ctrl+Y)    Deny (Ctrl+N)    Always approve, for this conversation (Alt+Y) ",
+            "Always approve: in this conversation, the next commands that ask for the same reason",
+            // The command approved with it, and the one that ran because of it, say so.
+            "Ran rm -rf twentynineteen",
+            "Always approved: commands like this run without asking in this conversation",
+            "Ran rm -rf twentytwenty",
+            "Ran without asking: always approved in this conversation",
+            // The chip, the side panel and the keys.
+            " Full access   Approval: Auto   1 always approved ",
+            "Always approved",
+            "✓ Deleting files or folders",
+            "ran 2",
+            "F6 revoke",
+            "Ctrl+Y · Ctrl+N · Alt+Y",
+            "Ctrl+Y approve · Ctrl+N deny · Alt+Y always approve · F6 always approved",
+        ],
+    );
+    assert!(!text(&screen).contains("Asks in Auto too"));
+
+    // In Ask every action asks anyway: no third button, nor its key.
+    let mut asking = always_approving();
+    asking.sessions[0].approval = Approval::Ask;
+    let screen = drawn(&asking, (160, 40), DARK);
+    let all = text(&screen);
+    assert!(
+        !all.contains("Always approve, for this conversation"),
+        "{all}"
+    );
+    assert!(!all.contains("Alt+Y"), "{all}");
+    shows(&screen, &[" Approve (Ctrl+Y)    Deny (Ctrl+N) "]);
+}
+
+#[test]
+fn f6_lists_what_is_always_approved_over_the_screen() {
+    let mut app = always_approving();
+    app.always_list = Some(0);
+    let screen = drawn(&app, (120, 32), DARK);
+    shows(
+        &screen,
+        &[
+            " Always approved in this conversation ",
+            "Deleting files or folders",
+            "ran 2 times without asking",
+            " Other reasons still ask. ",
+            "↑↓ choose · Enter revoke · Esc close",
+        ],
+    );
+    let screen = drawn_inline(&app, 100, Vec::new());
+    shows(
+        &screen,
+        &[
+            "Deleting files or folders",
+            "↑↓ choose · Enter revoke · Esc close",
+        ],
+    );
+}
+
+#[test]
+fn inline_always_approve_has_a_row_of_its_own_in_the_decision() {
+    let screen = drawn_inline(&always_approving(), 100, Vec::new());
+    shows(
+        &screen,
+        &[
+            " Ctrl+Y  Approve and run    Ctrl+N  Deny     Esc stop the answer",
+            " Alt+Y  Always approve, for this conversation",
+        ],
+    );
+    let screen = drawn_inline(&always_approving(), 60, Vec::new());
+    shows(
+        &screen,
+        &[
+            " Ctrl+Y  Approve and run",
+            " Ctrl+N  Deny",
+            " Alt+Y  Always approve, for this conversation",
+        ],
+    );
 }
 
 #[test]

@@ -28,7 +28,8 @@
   import ModeMenu from './ModeMenu.svelte';
   import Thumbnail, { forgetThumbnail, seedThumbnail } from './Thumbnail.svelte';
   import { onFirstLine, onLastLine, PromptHistory } from './history';
-  import { describe, uploadFile, type Access, type Approval, type MemoryUse } from './api';
+  import { describe, uploadFile, type Access, type AlwaysApproved, type Approval, type MemoryUse } from './api';
+  import AlwaysApprovedMenu from './AlwaysApprovedMenu.svelte';
   import { usable } from './connection.svelte';
   import { runtime } from './runtime.svelte';
   import { canRestart, elevation, restartAsAdministrator, switchMemory } from './elevation.svelte';
@@ -49,6 +50,9 @@
     onAccess: (access: Access) => void;
     approval: Approval;
     onApproval: (approval: Approval) => void;
+    /** The kinds of risk the conversation always approves, shown beside the modes with a way to revoke each. */
+    always?: AlwaysApproved[];
+    onRevokeAlways?: (risk: string) => void;
     /** An answer is being written: a stop button shows, and a message sent waits for the answer's next step. */
     running?: boolean;
     onSend: () => void;
@@ -69,6 +73,8 @@
     onAccess,
     approval,
     onApproval,
+    always = [],
+    onRevokeAlways,
     running = false,
     onSend,
     onStop,
@@ -407,6 +413,9 @@
           disabled={access === 'none'}
           onChange={onApproval}
         />
+        {#if always.length > 0 && onRevokeAlways}
+          <AlwaysApprovedMenu {always} onRevoke={onRevokeAlways} />
+        {/if}
         {#if elevation.memory}
           <ModeMenu
             label="Memory"

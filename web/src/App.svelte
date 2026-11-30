@@ -75,6 +75,13 @@
   let sessions = $state<Session[]>([]);
   /** The open conversation; none means a new one, created with its first message. */
   let selected = $state<number | null>(null);
+  /**
+   * Whether the list of conversations has been read. The page opens without it: Kelpy reads it from its store,
+   * which can be slow while it saves, and status and provider are enough to show the page.
+   */
+  let listed = $state(false);
+  /** The user chose what to open before the list arrived: the list does not change it. */
+  let picked = $state(false);
   /** The first message of a conversation just created, for its `Chat` to send. */
   let start = $state<{ id: number; message: Outgoing } | null>(null);
   let providerOpen = $state(false);
@@ -155,7 +162,7 @@
       let fetched: Session[];
       [runtime.status, provider, fetched] = await Promise.all([fetchStatus(), fetchProvider(), fetchSessions()]);
       void refreshSuggestions();
-      sessions = merged(sessions, fetched);
+      listedNow(fetched);
       void refreshElevation();
       connection.resumed += 1;
     } catch (reason: unknown) {
@@ -174,14 +181,16 @@
     stopEvents = events.stop;
     try {
       await events.subscribed;
-      const [loadedStatus, loadedProvider, fetched] = await Promise.all([fetchStatus(), fetchProvider(), fetchSessions()]);
+      // Asked now, after the subscription, so that no change is missed; awaited only by the list.
+      const listing = fetchSessions();
+      listing.catch(() => {});
+      const [loadedStatus, loadedProvider] = await Promise.all([fetchStatus(), fetchProvider()]);
       if (stopEvents !== events.stop) return;
       runtime.status = loadedStatus;
       provider = loadedProvider;
       void refreshSuggestions();
-      sessions = merged(sessions, fetched);
-      selected ??= sessions[0]?.id ?? null;
       view = { kind: 'ready' };
+      void list(listing, events.stop);
       await refreshElevation();
       if (justRestarted() && elevation.view?.elevated) {
         restartedNotice = true;
@@ -201,6 +210,29 @@
         loadRetry = setTimeout(() => void load(notice), 2_000);
       } else {
         fail(reason, notice);
+      }
+    }
+  }
+
+  /** Puts the conversations read in the list; the first time, opens the most recent unless the user chose meanwhile. */
+  function listedNow(fetched: Session[]) {
+    sessions = merged(sessions, fetched);
+    if (!listed && !picked) selected ??= sessions[0]?.id ?? null;
+    listed = true;
+  }
+
+  /** Waits for the list of conversations, asked again while Kelpy cannot be reached. */
+  async function list(listing: Promise<Session[]>, watch: () => void) {
+    try {
+      const fetched = await listing;
+      if (stopEvents !== watch) return;
+      listedNow(fetched);
+    } catch (reason: unknown) {
+      if (stopEvents !== watch) return;
+      if (reason instanceof Unreachable) {
+        loadRetry = setTimeout(() => void list(fetchSessions(), watch), 2_000);
+      } else {
+        fail(reason);
       }
     }
   }
@@ -318,6 +350,7 @@
   }
 
   function select(id: number | null) {
+    picked = true;
     selected = id;
     sessionsOpen = false;
   }
@@ -407,7 +440,7 @@
           </Button>
         </div>
         <div class="min-h-0 flex-1">
-          <Sessions {sessions} {selected} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
+          <Sessions {sessions} {selected} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
         </div>
         {#if status}
           <p class="text-muted-foreground truncate border-t px-4 py-2.5 text-xs" title={status.home}>
@@ -618,6 +651,10 @@
           log={logOpen}
           onCloseLog={() => (logOpen = false)}
         />
+      {:else if !listed && !picked}
+        <p class="text-muted-foreground mx-auto w-full max-w-conversation px-4 pt-8 text-sm" role="status">
+          Opening the most recent conversation…
+        </p>
       {:else}
         <NewConversation onCreated={started} />
       {/if}
@@ -658,7 +695,7 @@
     <Dialog.Content class="bg-sidebar flex h-[80dvh] flex-col gap-0 p-0">
       <Dialog.Title class="sr-only">Conversations</Dialog.Title>
       <div class="min-h-0 flex-1 pt-12">
-        <Sessions {sessions} {selected} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
+        <Sessions {sessions} {selected} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
       </div>
     </Dialog.Content>
   </Dialog.Root>

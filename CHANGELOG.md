@@ -3,6 +3,28 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.3 (2026-11-30)
+
+Repetitive work in Auto no longer asks for every command: a reason to ask can be approved once for the whole
+conversation. The Web UI opens faster.
+
+- **Always approve, for this conversation**: in Auto with System access Full, a command that asks for a reason
+  (it deletes files, names a file that may hold secrets, and so on) has a third button, *Always approve (for this
+  conversation)*: from then on, the commands of that conversation that ask for the same reason run without asking.
+  The card of the command approved this way, and of each one that then ran without asking, says so. Other reasons still ask, and the changes that always ask (SSH, firewall, network, boot,
+  package removals) never offer it. What a conversation always approves shows under the message box, with *Revoke*.
+  In the terminal UI: Alt+Y, and F6 for the list.
+- **Shorter reasons to ask**: the notes on the cards say what needs your approval in one line, such as "File
+  deletion tasks require explicit approval, even in Auto mode."
+- **Keys beside the buttons in the terminal UI**: *Approve (Ctrl+Y)*, *Deny (Ctrl+N)*.
+- **The Web UI opens without waiting for the conversations**: on loading, the page no longer stays on
+  "Connecting…" while Kelpy reads the list of conversations, which can take a few seconds when Kelpy is busy saving.
+  It opens as soon as Kelpy answers, says *Loading the conversations…*, then opens the most recent one. A new
+  conversation started meanwhile stays open.
+- **Slow database calls in the log**: a database call that takes a second or more is written to
+  `logs/storage.log` in the Kelpy home, with how many calls waited behind it. When Kelpy seems to stall, it says
+  where.
+
 ## 0.6.2 (2026-11-29)
 
 Messages you send while Kelpy works reach it at its next step, answers no longer stop on the page when its

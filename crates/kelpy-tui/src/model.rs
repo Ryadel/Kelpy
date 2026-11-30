@@ -4,7 +4,9 @@
 
 pub use kelpy_client::setup::ProviderInfo;
 pub use kelpy_core::agent::QueuedMessage;
-pub use kelpy_core::storage::{Action, ActionState, Message, Role, Session, Status};
+pub use kelpy_core::storage::{
+    Action, ActionState, Always, AlwaysApproved, Message, Role, Session, Status,
+};
 use serde::Deserialize;
 
 /// A conversation's messages, whether an answer is being written, the messages waiting for it, and what the latest

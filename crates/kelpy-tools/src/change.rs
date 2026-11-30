@@ -338,8 +338,7 @@ pub async fn plan(
 }
 
 /// Why a change of an existing file that may hold secrets always asks.
-pub(crate) const BLIND: &str = "It changes a file that may hold secrets, which the AI never sees: it always asks, so \
-                                that you see each change it tries.";
+pub(crate) const BLIND: &str = "Changes to a file that may hold secrets require explicit approval, even in Auto mode: the AI never sees it.";
 
 /// The diff of a replacement in a file that may hold secrets: the text replaced and its replacement, at each line
 /// where it occurred, and nothing around them. `old` is shown as the model wrote it, its secrets by their names.
@@ -730,7 +729,7 @@ pub(crate) fn floor(os: Os, path: &Path) -> Option<String> {
             .map(|(_, what)| *what)?
     };
     Some(format!(
-        "It changes {what}: a mistake could lock you out or keep the system from starting, so it always asks."
+        "Changes to {what} require explicit approval, even in Auto mode."
     ))
 }
 

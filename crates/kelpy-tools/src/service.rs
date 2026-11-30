@@ -173,14 +173,13 @@ pub fn floor(name: &str, action: ServiceAction) -> Option<String> {
         return None;
     }
     let doing = match action {
-        ServiceAction::Stop => "stops",
-        ServiceAction::Restart => "restarts",
-        ServiceAction::Disable => "disables",
+        ServiceAction::Stop => "Stopping",
+        ServiceAction::Restart => "Restarting",
+        ServiceAction::Disable => "Disabling",
         _ => return None,
     };
     Some(format!(
-        "It {doing} {name}, which keeps your way into this server open: a mistake could lock you out, so it always \
-         asks."
+        "{doing} {name}, which keeps your way into this server open, requires explicit approval, even in Auto mode."
     ))
 }
 

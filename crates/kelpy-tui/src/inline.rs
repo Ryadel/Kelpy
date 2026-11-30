@@ -18,7 +18,9 @@ use crate::model::{ActionState, Message, Role, Status};
 use crate::setup::Para;
 use crate::setup_ui;
 use crate::theme::Theme;
-use crate::transcript::{action_lines, fact_lines, note, queued_lines, stamp, text_lines, wrap};
+use crate::transcript::{
+    Keys, action_lines, fact_lines, note, queued_lines, stamp, text_lines, wrap,
+};
 use crate::ui::{kelpy_name, start_facts};
 
 /// What of the open conversation was written into the terminal's history.
@@ -128,7 +130,7 @@ impl Scrollback {
             }
             for action in &message.actions {
                 if action.state == ActionState::Running {
-                    lines.extend(action_lines(action, width, theme, false));
+                    lines.extend(action_lines(action, width, theme, Keys::None));
                 }
             }
         }
@@ -176,13 +178,13 @@ fn print(
         match action.state {
             ActionState::Waiting => {
                 if printed.shown.insert(action.id) {
-                    lines.extend(action_lines(action, width, theme, false));
+                    lines.extend(action_lines(action, width, theme, Keys::None));
                 }
                 return false;
             }
             ActionState::Running => return false,
             _ => {
-                lines.extend(action_lines(action, width, theme, false));
+                lines.extend(action_lines(action, width, theme, Keys::None));
                 printed.ended.insert(action.id);
             }
         }

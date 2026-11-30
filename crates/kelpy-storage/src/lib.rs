@@ -9,12 +9,15 @@
 //! the async parts of Kelpy reach it without ever blocking their workers.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::{io, thread};
+use std::time::{Duration, Instant};
+use std::{any, io, thread};
 
-use kelpy_common::{lock, unix_now};
+use kelpy_common::{lock, unix_now, utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -182,6 +185,20 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE records ADD COLUMN observing INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE records ADD COLUMN observed  INTEGER NOT NULL DEFAULT 0;
 ",
+    // 13: the kind of a command's risk, the kinds a conversation always approves, and the actions approved that way
+    // or that ran because of it ("Always approve").
+    "
+    ALTER TABLE actions ADD COLUMN risk_kind TEXT;
+    ALTER TABLE actions ADD COLUMN always TEXT;
+    CREATE TABLE always_approved (
+        session_id  INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        risk        TEXT    NOT NULL,
+        label       TEXT    NOT NULL,
+        approved_at INTEGER NOT NULL,
+        ran         INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (session_id, risk)
+    );
+",
 ];
 
 /// The schema of the server's records in a database of their own, shared by the administrators of a computer: the
@@ -223,11 +240,12 @@ const SERVER: &str = "server";
 /// How long a write waits for another Kelpy's on a shared database before it fails.
 const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-const SESSION_COLUMNS: &str =
-    "id, title, explanations, created_at, updated_at, access, approval, revision";
+const SESSION_COLUMNS: &str = "id, title, explanations, created_at, updated_at, access, approval, revision, \
+     (SELECT json_group_array(json_object('risk', risk, 'label', label, 'approved_at', approved_at, 'ran', ran)) \
+      FROM (SELECT * FROM always_approved WHERE session_id = sessions.id ORDER BY approved_at, risk))";
 const ACTION_COLUMNS: &str = "id, message_id, step, position, call_id, tool, input, reason, summary, command, state, \
      exit_code, output, error, created_at, duration_ms, started_at, change, session_id, after_message, phase, plan, \
-     plan_id, plan_step, risk";
+     plan_id, plan_step, risk, risk_kind, always";
 const RECORD_COLUMNS: &str =
     "id, kind, subject, expected, content, action_id, recorded_at, secret, recorded_by";
 const MESSAGE_COLUMNS: &str =
@@ -281,6 +299,23 @@ pub struct Session {
     /// Raised by every change of the conversation, in the database's own order: of two copies, the one with the
     /// higher revision is the newer, however late it arrives.
     pub revision: i64,
+    /// The kinds of risk approved for every command of the conversation ("Always approve"), oldest first.
+    #[serde(default)]
+    pub always_approved: Vec<AlwaysApproved>,
+}
+
+/// A kind of risk the administrator approved once for every command of a conversation: such commands run without
+/// asking, in Auto with System access Full, until it is revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlwaysApproved {
+    /// The kind, as `kelpy_tools::Risk` names it: `deletes`, `secret_file`.
+    pub risk: String,
+    /// What it allows, in words.
+    pub label: String,
+    /// Unix time, in seconds.
+    pub approved_at: i64,
+    /// How many commands ran without asking because of it.
+    pub ran: i64,
 }
 
 impl Session {
@@ -393,6 +428,22 @@ pub struct Action {
     /// Why a command the model wrote asks even in Auto, if it does: what it looks like it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<String>,
+    /// The kind of that risk, as `kelpy_tools::Risk` names it; `None` for actions recorded before kinds existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_kind: Option<String>,
+    /// What "Always approve" had to do with it, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always: Option<Always>,
+}
+
+/// What "Always approve" had to do with an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Always {
+    /// The administrator approved it with "Always approve": the later commands of its kind of risk run without asking.
+    Approved,
+    /// It ran without asking because the conversation always approves its kind of risk.
+    Ran,
 }
 
 /// A change to the system an action makes, as its card shows it before it runs.
@@ -458,6 +509,8 @@ pub struct NewAction<'a> {
     pub plan: Option<&'a Plan>,
     pub plan_step: Option<PlanStepRef>,
     pub risk: Option<&'a str>,
+    pub risk_kind: Option<&'a str>,
+    pub always: Option<Always>,
     pub state: ActionState,
     pub error: Option<&'a str>,
 }
@@ -662,6 +715,7 @@ impl Store {
             created_at: now,
             updated_at: now,
             revision: 0,
+            always_approved: Vec::new(),
         })
     }
 
@@ -710,6 +764,65 @@ impl Store {
         self.set_session_field(id, "approval", approval.as_str())
     }
 
+    /// Approves the kind of risk `risk`, described by `label`, for every later command of the conversation `id`
+    /// ("Always approve"). Approving a kind already approved changes nothing.
+    pub fn approve_always(&self, id: i64, risk: &str, label: &str) -> Result<()> {
+        self.session(id)?;
+        let added = self.connection.execute(
+            "INSERT INTO always_approved (session_id, risk, label, approved_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (session_id, risk) DO NOTHING",
+            params![id, risk, label, unix_now()],
+        )?;
+        if added > 0 {
+            self.touch_session(id)?;
+        }
+        Ok(())
+    }
+
+    /// Records that the action `id` was approved with "Always approve".
+    pub fn approved_always(&self, id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE actions SET always = ?2 WHERE id = ?1",
+            params![id, Always::Approved.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Revokes "Always approve" for the kind of risk `risk` in the conversation `id`: its commands ask again.
+    /// Returns whether it was approved.
+    pub fn revoke_always(&self, id: i64, risk: &str) -> Result<bool> {
+        self.session(id)?;
+        let removed = self.connection.execute(
+            "DELETE FROM always_approved WHERE session_id = ?1 AND risk = ?2",
+            params![id, risk],
+        )?;
+        if removed > 0 {
+            self.touch_session(id)?;
+        }
+        Ok(removed > 0)
+    }
+
+    /// Counts one more command of the conversation `id` run without asking because it always approves `risk`.
+    pub fn ran_always(&self, id: i64, risk: &str) -> Result<()> {
+        let counted = self.connection.execute(
+            "UPDATE always_approved SET ran = ran + 1 WHERE session_id = ?1 AND risk = ?2",
+            params![id, risk],
+        )?;
+        if counted > 0 {
+            self.touch_session(id)?;
+        }
+        Ok(())
+    }
+
+    /// Raises the conversation's revision: a copy read before is older.
+    fn touch_session(&self, id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE sessions SET revision = revision + 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
     fn set_session_field(&self, id: i64, column: &'static str, value: &str) -> Result<()> {
         let changed = self.connection.execute(
             &format!("UPDATE sessions SET {column} = ?2, revision = revision + 1 WHERE id = ?1"),
@@ -738,8 +851,9 @@ impl Store {
         let inserted = self.connection.execute(
             "INSERT INTO actions (session_id, message_id, step, position, call_id, tool, input, reason, summary,
                                   command, state, error, created_at, started_at, change, after_message, plan, plan_id,
-                                  plan_step, risk)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                                  plan_step, risk, risk_kind, always)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                     ?22)",
             params![
                 action.session_id,
                 action.message_id,
@@ -760,7 +874,9 @@ impl Store {
                 plan,
                 action.plan_step.map(|step| step.plan_id),
                 action.plan_step.map(|step| step.step),
-                action.risk
+                action.risk,
+                action.risk_kind,
+                action.always.map(Always::as_str)
             ],
         );
         match inserted {
@@ -800,6 +916,8 @@ impl Store {
             plan: action.plan.cloned(),
             plan_step: action.plan_step,
             risk: action.risk.map(str::to_owned),
+            risk_kind: action.risk_kind.map(str::to_owned),
+            always: action.always,
         })
     }
 
@@ -1292,9 +1410,64 @@ impl Store {
 }
 
 enum Job {
-    Work(Box<dyn FnOnce(&mut Store) + Send>),
+    Work(Work),
     /// Closes the database, then answers.
     Stop(oneshot::Sender<()>),
+}
+
+struct Work {
+    run: Box<dyn FnOnce(&mut Store) + Send>,
+    /// The code that sent it, as Rust names it, such as `kelpy_core::agent::Agent::sessions`: for the slow-call log.
+    from: &'static str,
+}
+
+impl Work {
+    fn new<F: FnOnce(&mut Store) + Send + 'static>(run: F, from: &'static str) -> Self {
+        Self {
+            run: Box::new(run),
+            from,
+        }
+    }
+}
+
+/// A call that runs longer than this is written to the slow-call log: every call queued meanwhile waited for it.
+pub const SLOW: Duration = Duration::from_secs(1);
+
+/// Where slow calls are written, one line each, and from what length a call counts as slow.
+struct SlowLog {
+    path: PathBuf,
+    after: Duration,
+}
+
+impl SlowLog {
+    /// A line for `work` if it ran `ran` or longer; best effort, as a full disk must not stop the database.
+    fn note(&self, from: &str, ran: Duration, waiting: usize) {
+        if ran < self.after {
+            return;
+        }
+        // The closure's own name adds nothing: `...::sessions::{{closure}}` is the call made by `sessions`.
+        let mut from = from;
+        while let Some(outer) = from.strip_suffix("::{{closure}}") {
+            from = outer;
+        }
+        let calls = if waiting == 1 { "call" } else { "calls" };
+        let line = format!(
+            "{} {from} ran {:.1} s, {waiting} {calls} waiting behind it
+",
+            utc(unix_now()),
+            ran.as_secs_f64(),
+        );
+        if let Some(folder) = self.path.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
 }
 
 /// How many calls may wait for the database.
@@ -1313,7 +1486,23 @@ pub struct Storage {
 impl Storage {
     /// Starts the thread serving `store`. It ends with [`Storage::stop`], or once every handle is dropped, after the
     /// work already sent.
-    pub fn start(mut store: Store) -> Result<Self> {
+    pub fn start(store: Store) -> Result<Self> {
+        Self::serve(store, None)
+    }
+
+    /// As [`Storage::start`], writing to `log` every call that runs [`SLOW`] or longer, with how many calls waited
+    /// behind it: a database held by another process shows there, and which calls it held.
+    pub fn start_logged(store: Store, log: PathBuf) -> Result<Self> {
+        Self::serve(
+            store,
+            Some(SlowLog {
+                path: log,
+                after: SLOW,
+            }),
+        )
+    }
+
+    fn serve(mut store: Store, slow: Option<SlowLog>) -> Result<Self> {
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_CAPACITY);
         thread::Builder::new()
             .name("kelpy-storage".into())
@@ -1322,8 +1511,12 @@ impl Storage {
                     match job {
                         // A call that panics must not take the database away from every later one; its caller is
                         // told the database is not available.
-                        Job::Work(work) => {
-                            let _ = panic::catch_unwind(AssertUnwindSafe(|| work(&mut store)));
+                        Job::Work(Work { run, from }) => {
+                            let started = Instant::now();
+                            let _ = panic::catch_unwind(AssertUnwindSafe(|| run(&mut store)));
+                            if let Some(slow) = &slow {
+                                slow.note(from, started.elapsed(), queue.len());
+                            }
                         }
                         Job::Stop(stopped) => {
                             // Work sent after the stop is dropped with the queue: its callers get `Unavailable`.
@@ -1354,10 +1547,14 @@ impl Storage {
         work: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (reply, result) = oneshot::channel();
-        let job = Job::Work(Box::new(move |store| {
-            // The caller may have stopped waiting.
-            let _ = reply.send(work(store));
-        }));
+        let from = name_of(&work);
+        let job = Job::Work(Work::new(
+            move |store| {
+                // The caller may have stopped waiting.
+                let _ = reply.send(work(store));
+            },
+            from,
+        ));
         self.jobs
             .send(job)
             .await
@@ -1369,8 +1566,14 @@ impl Storage {
     /// calls sent after it see its effect. Returns `false` when the queue is full, or the database is gone, and
     /// `work` was dropped.
     pub fn submit(&self, work: impl FnOnce(&mut Store) + Send + 'static) -> bool {
-        self.jobs.try_send(Job::Work(Box::new(work))).is_ok()
+        let from = name_of(&work);
+        self.jobs.try_send(Job::Work(Work::new(work, from))).is_ok()
     }
+}
+
+/// The name Rust gives the type of `value`: for a closure, the function that wrote it.
+fn name_of<T>(_: &T) -> &'static str {
+    any::type_name::<T>()
 }
 
 /// The text of a message being written, saved now and then without waiting, against a crash: at most one save of it
@@ -1611,6 +1814,7 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
         revision: row.get(7)?,
+        always_approved: from_json(row, 8)?.unwrap_or_default(),
     })
 }
 
@@ -1646,6 +1850,11 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<Action> {
             _ => None,
         },
         risk: row.get(24)?,
+        risk_kind: row.get(25)?,
+        always: match row.get::<_, Option<String>>(26)? {
+            Some(always) => Some(Always::parse(&always).ok_or_else(|| invalid(26, &always))?),
+            None => None,
+        },
     })
 }
 
@@ -1749,6 +1958,7 @@ stored_as!(ActionState {
     Denied => "denied",
     Uncertain => "uncertain",
 });
+stored_as!(Always { Approved => "approved", Ran => "ran" });
 stored_as!(RecordKind { File => "file", Service => "service", Package => "package" });
 
 impl Settled {
@@ -1907,6 +2117,8 @@ mod tests {
             plan: None,
             plan_step: None,
             risk: None,
+            risk_kind: None,
+            always: None,
             state,
             error: None,
         };
@@ -2013,6 +2225,8 @@ mod tests {
             plan: None,
             plan_step: None,
             risk: None,
+            risk_kind: None,
+            always: None,
             state: ActionState::Done,
             error: None,
         }
@@ -2475,6 +2689,37 @@ mod tests {
         }));
         running.recv().unwrap();
         release
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_is_logged_with_its_code_and_the_calls_that_waited_behind_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("logs").join("storage.log");
+        let storage = Storage::serve(
+            Store::in_memory().unwrap(),
+            Some(SlowLog {
+                path: path.clone(),
+                after: Duration::from_millis(100),
+            }),
+        )
+        .unwrap();
+        storage.call(|_| Ok(())).await.unwrap();
+        let release = hold(&storage);
+        let waiting = storage.clone();
+        let behind = tokio::spawn(async move { waiting.call(|store| store.sessions()).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release.send(()).unwrap();
+        behind.await.unwrap().unwrap();
+        storage.stop().await;
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "only the slow call: {log}");
+        assert!(
+            lines[0].contains("kelpy_storage::tests::hold ran 0."),
+            "{log}"
+        );
+        assert!(lines[0].ends_with(" s, 1 call waiting behind it"), "{log}");
     }
 
     #[tokio::test]

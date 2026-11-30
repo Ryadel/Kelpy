@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use kelpy_common::{lock, unix_now};
 use kelpy_providers::{ChatMessage, Images, ToolCall, ToolResult};
 use kelpy_storage::{
-    Access, Action, ActionState, Approval, Message, NewAction, Plan, PlanStep, PlanStepRef, Role,
-    Session,
+    Access, Action, ActionState, Always, Approval, Message, NewAction, Plan, PlanStep, PlanStepRef,
+    Role, Session,
 };
-use kelpy_tools::{Output, Prepared, ToolError, Work};
+use kelpy_tools::{Output, Prepared, Risk, ToolError, Work};
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AnswerState, End, Running, Turns};
 use crate::agent::{AgentError, context};
+use crate::events::Event;
 
 /// How long an action waits for its approval. Meanwhile the answer keeps Kelpy from stopping for inactivity.
 const APPROVAL_TIME: Duration = Duration::from_secs(30 * 60);
@@ -139,6 +140,14 @@ impl Turns {
                     }
                     _ => (None, false),
                 };
+                // A kind of risk the conversation always approves: the command runs as one without risk.
+                let unlocked = risk.is_some_and(|risk| {
+                    session
+                        .always_approved
+                        .iter()
+                        .any(|always| always.risk == risk.as_str())
+                });
+                let mut always = None;
                 let (state, error) = match (problem, session.access, session.approval) {
                     (Some(problem), _, _) => (ActionState::Failed, Some(problem)),
                     // Tools are offered only with access: the model called one anyway, or the access changed
@@ -157,8 +166,12 @@ impl Turns {
                     }
                     (None, _, Approval::Ask) => (ActionState::Waiting, None),
                     // A command the model wrote, in Auto with Full: it runs, unless it looks like it could lose
-                    // data, lock the administrator out or stop the system.
-                    (None, Access::Full, Approval::Auto) if script && risk.is_none() => {
+                    // data, lock the administrator out or stop the system, and the conversation does not always
+                    // approve that kind of risk.
+                    (None, Access::Full, Approval::Auto)
+                        if script && (risk.is_none() || unlocked) =>
+                    {
+                        always = unlocked.then_some(Always::Ran);
                         (ActionState::Running, None)
                     }
                     (None, _, _) if always_asks => (ActionState::Waiting, None),
@@ -188,7 +201,9 @@ impl Turns {
                     change: change.as_ref(),
                     plan: proposal.as_ref(),
                     plan_step,
-                    risk,
+                    risk: risk.map(Risk::text),
+                    risk_kind: risk.map(Risk::as_str),
+                    always,
                     state,
                     error: error.as_deref(),
                 })?;
@@ -196,10 +211,21 @@ impl Turns {
                     action.output = already.unwrap_or_default();
                     store.update_action(&action)?;
                 }
-                Ok(action)
+                // Counted for the list of what the conversation always approves.
+                let counted = match risk.filter(|_| always.is_some()) {
+                    Some(risk) => {
+                        store.ran_always(session_id, risk.as_str())?;
+                        Some(store.session(session_id)?)
+                    }
+                    None => None,
+                };
+                Ok((action, counted))
             })
             .await;
-        let mut action = recorded.map_err(not_saved)?;
+        let (mut action, counted) = recorded.map_err(not_saved)?;
+        if let Some(session) = counted {
+            self.events.publish(Event::SessionChanged { session });
+        }
         show(answer, &action);
         let Ok(prepared) = prepared else {
             return Ok(());
@@ -337,6 +363,8 @@ impl Turns {
                 };
                 if action.state == ActionState::Running {
                     action.started_at = Some(unix_now());
+                    // Approved with "Always approve", as recorded with the decision.
+                    action.always = store.action(session_id, action.id)?.always;
                 }
                 store.update_action(&action)?;
                 Ok(action)
@@ -391,16 +419,18 @@ impl Turns {
     }
 
     /// Approves or denies the action `action_id` waiting in the answer being written in `session_id`. Approving
-    /// can also switch the conversation to the Approval mode `switch_to`; the conversation is then returned.
+    /// can also switch the conversation to the Approval mode `switch_to`, and, with `always`, approve the action's
+    /// kind of risk for every later command of the conversation; the conversation is then returned.
     ///
-    /// The question is taken first, so no other decision can be given meanwhile, and the mode changes only for a
-    /// decision taken. If the mode cannot be saved, the question stands.
+    /// The question is taken first, so no other decision can be given meanwhile, and the conversation changes only
+    /// for a decision taken. If the change cannot be saved, the question stands.
     pub(in crate::agent) async fn decide(
         &self,
         session_id: i64,
         action_id: i64,
         approve: bool,
         switch_to: Option<Approval>,
+        always: bool,
     ) -> Result<Option<Session>, AgentError> {
         let decide = self
             .questions(session_id, |questions| {
@@ -417,12 +447,24 @@ impl Turns {
             })
             .flatten()
             .ok_or(AgentError::NotWaiting)?;
-        let switched = match switch_to.filter(|_| approve) {
-            Some(approval) => {
+        let switch_to = switch_to.filter(|_| approve);
+        let always = always && approve;
+        let switched = match (switch_to.is_some() || always).then_some(()) {
+            Some(()) => {
                 let saved = self
                     .store
                     .call(move |store| {
-                        store.set_approval(session_id, approval)?;
+                        if let Some(approval) = switch_to {
+                            store.set_approval(session_id, approval)?;
+                        }
+                        if always {
+                            let action = store.action(session_id, action_id)?;
+                            // An action recorded before kinds of risk existed has none: only approved.
+                            if let Some(risk) = action.risk_kind.as_deref().and_then(Risk::parse) {
+                                store.approve_always(session_id, risk.as_str(), risk.label())?;
+                                store.approved_always(action_id)?;
+                            }
+                        }
                         store.session(session_id)
                     })
                     .await;
@@ -674,6 +716,8 @@ mod tests {
             plan: None,
             plan_step: None,
             risk: None,
+            risk_kind: None,
+            always: None,
             step,
             position,
             call_id: format!("call_{id}"),

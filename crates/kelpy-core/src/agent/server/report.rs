@@ -380,6 +380,8 @@ mod tests {
             plan: None,
             plan_step: None,
             risk: None,
+            risk_kind: None,
+            always: None,
         }
     }
 

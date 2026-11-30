@@ -54,15 +54,120 @@ pub fn description(os: Os) -> String {
     )
 }
 
-const DELETES: &str = "It deletes files or folders: what is deleted may not come back.";
-const DATABASE: &str = "It drops or empties a database or its tables: the data may not come back.";
-const DISKS: &str = "It formats, partitions or overwrites a disk: what is on it may not come back.";
-const POWER: &str = "It restarts or shuts down the computer: what runs on it stops.";
-const WAY_IN: &str = "It changes the firewall, the network, SSH, the sudo or login rules, or the accounts: a mistake \
-                      could lock you out.";
-const BOOT: &str = "It changes how the system starts: a mistake could keep it from starting.";
-const PACKAGES: &str = "It removes packages or Windows features: the programs stop working and their data may go with them.";
-const HIDDEN: &str = "It runs code it downloads, decodes or builds as it goes, which cannot be read here before it runs.";
+/// Why a command the model wrote asks even in Auto, with System access Full: the kind of harm it looks like it can
+/// do. The administrator can approve a kind for a whole conversation ("Always approve").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Risk {
+    /// It deletes files or folders.
+    Deletes,
+    /// It drops or empties a database or its tables.
+    Database,
+    /// It formats, partitions or overwrites a disk.
+    Disks,
+    /// It restarts or shuts down the computer.
+    Power,
+    /// It changes the firewall, the network, SSH, the sudo or login rules, or the accounts.
+    WayIn,
+    /// It changes how the system starts.
+    Boot,
+    /// It removes packages or Windows features.
+    Packages,
+    /// It runs code it downloads, decodes or builds as it goes.
+    Hidden,
+    /// It names a file that may hold secrets: counts asked one after the other can spell out a value.
+    SecretFile,
+}
+
+impl Risk {
+    /// Its name in storage and in the API: `secret_file`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deletes => "deletes",
+            Self::Database => "database",
+            Self::Disks => "disks",
+            Self::Power => "power",
+            Self::WayIn => "way_in",
+            Self::Boot => "boot",
+            Self::Packages => "packages",
+            Self::Hidden => "hidden",
+            Self::SecretFile => "secret_file",
+        }
+    }
+
+    /// Why it asks, as the card shows it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Deletes => "File deletion tasks require explicit approval, even in Auto mode.",
+            Self::Database => {
+                "Dropping or emptying databases or tables requires explicit approval, even in Auto mode."
+            }
+            Self::Disks => {
+                "Formatting, partitioning or overwriting disks requires explicit approval, even in Auto mode."
+            }
+            Self::Power => {
+                "Restarting or shutting down the computer requires explicit approval, even in Auto mode."
+            }
+            Self::WayIn => {
+                "Changes to the firewall, network, SSH, sudo or login rules, or accounts require explicit approval, \
+                 even in Auto mode."
+            }
+            Self::Boot => {
+                "Changes to how the system starts require explicit approval, even in Auto mode."
+            }
+            Self::Packages => {
+                "Removing packages or Windows features requires explicit approval, even in Auto mode."
+            }
+            Self::Hidden => {
+                "Running code that is downloaded, decoded or built on the fly requires explicit approval, even in \
+                 Auto mode."
+            }
+            Self::SecretFile => {
+                "Naming a file that may hold secrets requires explicit approval, even in Auto mode."
+            }
+        }
+    }
+
+    /// What approving it always allows, as the list of what a conversation always approves shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deletes => "Deleting files or folders",
+            Self::Database => "Dropping or emptying databases or tables",
+            Self::Disks => "Formatting, partitioning or overwriting disks",
+            Self::Power => "Restarting or shutting down the computer",
+            Self::WayIn => "Changing the firewall, network, SSH, sudo or login rules, or accounts",
+            Self::Boot => "Changing how the system starts",
+            Self::Packages => "Removing packages or Windows features",
+            Self::Hidden => "Running code downloaded, decoded or built on the fly",
+            Self::SecretFile => "Naming files that may hold secrets",
+        }
+    }
+
+    /// The risk named `name` (see [`Risk::as_str`]).
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Deletes,
+            Self::Database,
+            Self::Disks,
+            Self::Power,
+            Self::WayIn,
+            Self::Boot,
+            Self::Packages,
+            Self::Hidden,
+            Self::SecretFile,
+        ]
+        .into_iter()
+        .find(|risk| risk.as_str() == name)
+    }
+}
+
+const DELETES: Risk = Risk::Deletes;
+const DATABASE: Risk = Risk::Database;
+const DISKS: Risk = Risk::Disks;
+const POWER: Risk = Risk::Power;
+const WAY_IN: Risk = Risk::WayIn;
+const BOOT: Risk = Risk::Boot;
+const PACKAGES: Risk = Risk::Packages;
+const HIDDEN: Risk = Risk::Hidden;
 
 /// The files whose change could lock the administrator out, as a command names them: those of a file's change
 /// (see [`crate::change`]), and the accounts' own.
@@ -99,7 +204,7 @@ const BOOT_FILES: &[&str] = &["/etc/fstab", "/etc/crypttab", "/etc/default/grub"
 /// cannot be read before it runs), or tell a secret to the AI (it names a file that may hold secrets: counts asked
 /// one after the other can spell out a value). Found by patterns on its text: a command can do the same in ways no pattern sees,
 /// so this spares the administrator questions about ordinary commands, and is no guarantee.
-pub fn risk(text: &str) -> Option<&'static str> {
+pub fn risk(text: &str) -> Option<Risk> {
     let lower = text.to_lowercase();
     let flat = format!(
         " {} ",
@@ -134,8 +239,7 @@ pub fn risk(text: &str) -> Option<&'static str> {
         .or_else(|| names_secret_file(text).then_some(SECRET_FILE))
 }
 
-const SECRET_FILE: &str = "It names a file that may hold secrets: even a count of what matches, asked again and \
-                           again, can tell a value to the AI.";
+const SECRET_FILE: Risk = Risk::SecretFile;
 
 /// Whether `text` names a file that may hold secrets by its name ([`crate::files::is_secret`]), as a path written in
 /// it, Windows' or not.
@@ -521,7 +625,7 @@ impl Simple {
         files.iter().any(|file| self.text.contains(file))
     }
 
-    fn risk(&self) -> Option<&'static str> {
+    fn risk(&self) -> Option<Risk> {
         let first = self.args.first().map(String::as_str).unwrap_or("");
         let found = match self.name.as_str() {
             "rm" | "rmdir" | "rd" | "del" | "erase" | "unlink" | "shred" | "srm"

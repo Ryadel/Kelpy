@@ -11,8 +11,9 @@ use serde_json::json;
 use crate::Banner;
 use crate::history::{self, Recall};
 use crate::model::{
-    Action, ActionState, ChatEvent, Connection, ContextUse, Conversation, Message, ProviderInfo,
-    ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status, provider_state,
+    Action, ActionState, AlwaysApproved, ChatEvent, Connection, ContextUse, Conversation, Message,
+    ProviderInfo, ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status,
+    provider_state,
 };
 use crate::setup::{self, Call, Lack, Reply, Setup};
 use crate::ui::WIDE;
@@ -52,6 +53,8 @@ pub enum Effect {
         session: i64,
         action: i64,
         approve: bool,
+        /// With an approval: the action's kind of risk is approved for every later command of the conversation.
+        always: bool,
     },
     Cancel(i64),
     /// Opens a link in this computer's browser.
@@ -202,6 +205,9 @@ pub struct App {
     running_set: u64,
     /// The change that last set the messages waiting in the open conversation.
     queue_set: u64,
+    /// The list of what the open conversation always approves, opened over the screen with F6: its highlighted
+    /// line while open.
+    pub always_list: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +268,7 @@ impl App {
             touched: HashMap::new(),
             running_set: 0,
             queue_set: 0,
+            always_list: None,
         }
     }
 
@@ -305,6 +312,7 @@ impl App {
     /// Makes `id` the open conversation, nothing of it changed yet.
     fn open(&mut self, id: Option<i64>) {
         self.selected = id;
+        self.always_list = None;
         self.messages.clear();
         self.loading = false;
         self.recall.reset();
@@ -371,6 +379,32 @@ impl App {
             .find(|action| action.state == ActionState::Waiting)
     }
 
+    /// The kinds of risk the open conversation approves for every command ("Always approve"), oldest first.
+    pub fn always_approved(&self) -> &[AlwaysApproved] {
+        self.selected
+            .and_then(|id| self.session(id))
+            .map_or(&[], |session| &session.always_approved)
+    }
+
+    /// Whether `action` can be approved with "Always approve": it waits only because of a command's kind of risk,
+    /// which the conversation would then run without asking. That happens in Auto with System access Full only.
+    pub fn offers_always(&self, action: &Action) -> bool {
+        let modes = self.modes();
+        action.state == ActionState::Waiting
+            && action.risk_kind.is_some()
+            && modes.access == Access::Full
+            && modes.approval == Approval::Auto
+    }
+
+    /// Whether the action waiting first can be approved with "Always approve", now: a connection waiting is
+    /// decided first.
+    pub fn waiting_offers_always(&self) -> bool {
+        self.connections.is_empty()
+            && self
+                .waiting()
+                .is_some_and(|action| self.offers_always(action))
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
@@ -388,6 +422,10 @@ impl App {
         if self.setup.is_some() && !quit {
             return self.setup_key(key);
         }
+        if self.always_list.is_some() && !quit {
+            return self.always_key(key);
+        }
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c' | 'q') if control => {
                 if self.stops_runtime && !self.answering.is_empty() {
@@ -400,6 +438,16 @@ impl App {
             KeyCode::Char('p') if control => self.open_setup(),
             KeyCode::Char('y') if control => self.decide(true),
             KeyCode::Char('n') if control => self.decide(false),
+            // Never typed in the message: Alt+Y is only ever "Always approve".
+            KeyCode::Char('y' | 'Y') if alt && !control => self.always_approve(),
+            KeyCode::F(6) => {
+                if !self.always_approved().is_empty() {
+                    self.always_list = Some(0);
+                    self.focus = Focus::Message;
+                    self.overlay = false;
+                }
+                Vec::new()
+            }
             KeyCode::Char('o') if control && self.opens_links => {
                 vec![Effect::OpenLink(self.banner.web_ui.clone())]
             }
@@ -473,6 +521,44 @@ impl App {
                 self.setup_calls(calls.unwrap_or_default())
             }
         }
+    }
+
+    /// The keys while the list of what the conversation always approves is open: Enter revokes the line
+    /// highlighted, which asks Kelpy; the list follows the conversation as Kelpy sends it back.
+    fn always_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let count = self.always_approved().len();
+        let Some(cursor) = self.always_list.filter(|_| count > 0) else {
+            self.always_list = None;
+            return Vec::new();
+        };
+        let cursor = cursor.min(count - 1);
+        match key.code {
+            KeyCode::Up => self.always_list = Some(cursor.saturating_sub(1)),
+            KeyCode::Down => self.always_list = Some((cursor + 1).min(count - 1)),
+            KeyCode::Esc | KeyCode::F(6) => self.always_list = None,
+            KeyCode::Enter => {
+                if let Some(session) = self.selected {
+                    let risk = self.always_approved()[cursor].risk.clone();
+                    return vec![Effect::Change {
+                        session,
+                        change: json!({ "revoke_always": risk }),
+                    }];
+                }
+            }
+            _ => self.always_list = Some(cursor),
+        }
+        Vec::new()
+    }
+
+    /// Closes the list of what the conversation always approves once it has nothing left, and keeps its
+    /// highlighted line within it.
+    fn fit_always_list(&mut self) {
+        let count = self.always_approved().len();
+        self.always_list = match self.always_list {
+            Some(_) if count == 0 => None,
+            Some(cursor) => Some(cursor.min(count - 1)),
+            None => None,
+        };
     }
 
     /// Opens the setup window from its first question, reading the choices first if they were not read yet.
@@ -667,6 +753,24 @@ impl App {
                 session,
                 action: action.id,
                 approve,
+                always: false,
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Approves the action waiting first and its kind of risk for every later command of the conversation, where
+    /// "Always approve" is offered; nothing otherwise.
+    fn always_approve(&mut self) -> Vec<Effect> {
+        if !self.waiting_offers_always() {
+            return Vec::new();
+        }
+        match (self.selected, self.waiting()) {
+            (Some(session), Some(action)) => vec![Effect::Decide {
+                session,
+                action: action.id,
+                approve: true,
+                always: true,
             }],
             _ => Vec::new(),
         }
@@ -727,6 +831,7 @@ impl App {
                 self.sessions = merged;
                 self.loaded = true;
                 self.sort();
+                self.fit_always_list();
             }
             Update::Conversation {
                 id,
@@ -988,6 +1093,7 @@ impl App {
             None => self.sessions.push(session),
         }
         self.sort();
+        self.fit_always_list();
     }
 
     /// Most recent first, as in the Web UI, keeping the cursor on the open conversation.
@@ -1474,7 +1580,8 @@ pub(crate) mod tests {
             [Effect::Decide {
                 session: 2,
                 action: 3,
-                approve: true
+                approve: true,
+                always: false,
             }]
         );
         // Stopped, the answer gives it back, into the box after what is written there.
@@ -1492,7 +1599,8 @@ pub(crate) mod tests {
             [Effect::Decide {
                 session: 2,
                 action: 3,
-                approve: true
+                approve: true,
+                always: false,
             }]
         );
         assert_eq!(app.key(key(KeyCode::Esc)), [Effect::Cancel(2)]);
@@ -1504,6 +1612,117 @@ pub(crate) mod tests {
             },
         });
         assert_eq!(app.messages[1].content, "Look");
+    }
+
+    #[test]
+    fn alt_y_always_approves_a_kind_of_risk_only_where_it_is_offered_and_f6_revokes_it() {
+        let mut app = App::new(Banner::default(), true);
+        let mut open = session(2, 1);
+        open.access = Access::Full;
+        open.approval = Approval::Auto;
+        app.apply(Update::Sessions {
+            listing: 0,
+            sessions: vec![open.clone()],
+        });
+        app.select(Some(2));
+        let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+        let answer = |action: Action| Conversation {
+            messages: vec![{
+                let mut answer = message(1, Role::Assistant, "Look");
+                answer.actions = vec![action];
+                answer
+            }],
+            running: true,
+            queued: Vec::new(),
+            context: None,
+        };
+        let read = |app: &mut App, action: Action| {
+            let reads = app.reads;
+            app.apply(Update::Conversation {
+                id: 2,
+                read: reads,
+                since: 0,
+                conversation: answer(action),
+            });
+        };
+
+        // Waiting without a kind of risk: nothing, and no letter typed.
+        read(&mut app, waiting(3, json!({})));
+        assert!(!app.waiting_offers_always());
+        assert!(app.key(alt_y).is_empty());
+        assert!(app.input.is_empty());
+
+        // Waiting for a deletion, in Auto with Full: approved, and its kind with it.
+        read(&mut app, waiting(4, json!({ "risk_kind": "deletes" })));
+        assert!(app.waiting_offers_always());
+        assert_eq!(
+            app.key(alt_y),
+            [Effect::Decide {
+                session: 2,
+                action: 4,
+                approve: true,
+                always: true,
+            }]
+        );
+
+        // In Ask, every action asks anyway: not offered.
+        let mut asking = open.clone();
+        asking.approval = Approval::Ask;
+        asking.revision = 1;
+        app.apply(Update::Session(asking));
+        assert!(!app.waiting_offers_always());
+        assert!(app.key(alt_y).is_empty());
+
+        // F6 opens nothing while the conversation always approves nothing.
+        assert!(app.key(key(KeyCode::F(6))).is_empty());
+        assert_eq!(app.always_list, None);
+
+        // With two kinds approved, F6 lists them and Enter revokes the one highlighted.
+        let mut approved = open.clone();
+        approved.revision = 2;
+        approved.always_approved = serde_json::from_value(json!([
+            { "risk": "deletes", "label": "Deleting files or folders", "approved_at": 1, "ran": 2 },
+            { "risk": "secret_file", "label": "Naming files that may hold secrets", "approved_at": 2, "ran": 0 },
+        ]))
+        .unwrap();
+        app.apply(Update::Session(approved.clone()));
+        app.key(key(KeyCode::F(6)));
+        assert_eq!(app.always_list, Some(0));
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.always_list, Some(1));
+        assert_eq!(
+            app.key(key(KeyCode::Enter)),
+            [Effect::Change {
+                session: 2,
+                change: json!({ "revoke_always": "secret_file" }),
+            }]
+        );
+        // Keys go to the list while it is open: nothing is typed.
+        app.key(key(KeyCode::Char('x')));
+        assert!(app.input.is_empty());
+
+        // Kelpy sends the conversation back with one left: the highlight stays within it; with none, it closes.
+        let mut one = approved.clone();
+        one.revision = 3;
+        one.always_approved.truncate(1);
+        app.apply(Update::Session(one.clone()));
+        assert_eq!(app.always_list, Some(0));
+        let mut none = one;
+        none.revision = 4;
+        none.always_approved.clear();
+        app.apply(Update::Session(none));
+        assert_eq!(app.always_list, None);
+
+        // Esc closes it.
+        app.apply(Update::Session({
+            let mut again = approved;
+            again.revision = 5;
+            again
+        }));
+        app.key(key(KeyCode::F(6)));
+        app.key(key(KeyCode::Esc));
+        assert_eq!(app.always_list, None);
     }
 
     #[test]

@@ -34,6 +34,23 @@ export interface Session extends Modes {
   updated_at: number;
   /** Raised by every change of the conversation: of two copies, the higher is the newer. */
   revision: number;
+  /** The kinds of risk approved for every command of the conversation ("Always approve"), oldest first. */
+  always_approved?: AlwaysApproved[];
+}
+
+/**
+ * A kind of risk the administrator approved once for every command of a conversation: such commands run without
+ * asking, in Auto with System access Full, until it is revoked.
+ */
+export interface AlwaysApproved {
+  /** The kind, such as `deletes` or `secret_file`. */
+  risk: string;
+  /** What it allows, in words. */
+  label: string;
+  /** Unix time, in seconds. */
+  approved_at: number;
+  /** How many commands ran without asking because of it. */
+  ran: number;
 }
 
 export type ActionState = 'waiting' | 'running' | 'done' | 'failed' | 'denied' | 'uncertain';
@@ -76,6 +93,13 @@ export interface Action {
   plan_step: { plan_id: number; step: number } | null;
   /** Why a command the model wrote asks even in Auto, if it does. */
   risk?: string;
+  /** The kind of that risk, such as `deletes`: what "Always approve" approves. */
+  risk_kind?: string;
+  /**
+   * What "Always approve" had to do with it: `approved` with it, the later commands of its kind of risk then run
+   * without asking; `ran` without asking because the conversation always approves its kind of risk.
+   */
+  always?: 'approved' | 'ran';
 }
 
 /** A change to the system, as its card shows it before it runs. */
@@ -708,19 +732,28 @@ export const setModes = (id: number, modes: Partial<Modes>) =>
 
 /**
  * Approves or denies an action waiting for a decision. Approving can switch the conversation to an Approval mode in
- * which the action would not have asked.
+ * which the action would not have asked, or, with `always`, approve the action's kind of risk for every later
+ * command of the conversation.
  */
 export async function decideAction(
   sessionId: number,
   actionId: number,
   decision: 'approve' | 'deny',
   switchTo?: Approval,
+  always = false,
 ): Promise<void> {
   await request(`/api/sessions/${sessionId}/actions/${actionId}`, {
     method: 'POST',
-    body: JSON.stringify({ decision, switch_to: switchTo }),
+    body: JSON.stringify({ decision, switch_to: switchTo, always }),
   });
 }
+
+/** Revokes "Always approve" for a kind of risk in a conversation: its commands ask again. */
+export const revokeAlways = (id: number, risk: string) =>
+  json<Session>(`/api/sessions/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ revoke_always: risk }),
+  });
 
 /** Stops an action running. The answer goes on, and the model is told that the administrator stopped it. */
 export async function stopAction(sessionId: number, actionId: number): Promise<void> {

@@ -9,8 +9,10 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use kelpy_core::agent::{Access, Approval};
+
 use crate::app::{App, status_note};
-use crate::model::{Action, ActionState, Message, Role};
+use crate::model::{Action, ActionState, Always, Message, Role};
 use crate::theme::Theme;
 
 /// The open conversation laid out, kept between draws: a message is laid out again only when it or the width
@@ -20,6 +22,8 @@ pub struct Transcript {
     selected: Option<i64>,
     width: usize,
     theme: Theme,
+    /// Whether the conversation's modes let a command's kind of risk be always approved: the cards' keys follow.
+    always: bool,
     messages: HashMap<i64, Laid>,
     /// How many lines of text were cut to the width.
     #[cfg(test)]
@@ -47,6 +51,14 @@ impl Transcript {
     /// `message` laid out `width` columns wide, as far as it changed since it last was.
     fn laid(&mut self, message: &Message, width: usize) -> &Laid {
         let theme = self.theme;
+        let always = self.always;
+        let keys = |action: &Action| {
+            if always && action.risk_kind.is_some() {
+                Keys::Always
+            } else {
+                Keys::Decide
+            }
+        };
         let laid = self.messages.entry(message.id).or_default();
         if laid.content != message.content {
             // Only grown, as an answer being written: from its last line on.
@@ -90,11 +102,15 @@ impl Transcript {
             match laid.actions.get_mut(index) {
                 Some((known, _)) if known == action => {}
                 Some(changed) => {
-                    *changed = (action.clone(), action_lines(action, width, theme, true));
+                    *changed = (
+                        action.clone(),
+                        action_lines(action, width, theme, keys(action)),
+                    );
                 }
-                None => laid
-                    .actions
-                    .push((action.clone(), action_lines(action, width, theme, true))),
+                None => laid.actions.push((
+                    action.clone(),
+                    action_lines(action, width, theme, keys(action)),
+                )),
             }
         }
         laid
@@ -197,9 +213,22 @@ pub fn tail(
     width: usize,
     needed: usize,
 ) -> Tail {
-    if (transcript.selected, transcript.width, transcript.theme) != (app.selected, width, theme) {
+    let modes = app.modes();
+    let always = modes.access == Access::Full && modes.approval == Approval::Auto;
+    if (
+        transcript.selected,
+        transcript.width,
+        transcript.theme,
+        transcript.always,
+    ) != (app.selected, width, theme, always)
+    {
         transcript.messages.clear();
-        (transcript.selected, transcript.width, transcript.theme) = (app.selected, width, theme);
+        (
+            transcript.selected,
+            transcript.width,
+            transcript.theme,
+            transcript.always,
+        ) = (app.selected, width, theme, always);
     }
     if app.messages.is_empty() && !app.running() && waiting(app).is_empty() {
         let empty = if app.loading {
@@ -314,15 +343,30 @@ pub(crate) fn queued_lines(app: &App, width: usize, theme: Theme) -> Vec<Line<'s
         .collect()
 }
 
-/// An action as lines: folded to one when done, as it went; whole while it waits for a decision, with everything the
-/// decision rests on, as the Web UI shows it: why, its commands, its change with its notes, and each step of a plan
-/// with its detail and why it always asks, then, with `keys`, the keys that decide. Long lines are cut into more,
-/// never cut short.
+/// The keys a card waiting for a decision shows under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// None: the footer shows them, as when drawn inline.
+    None,
+    /// Approve and Deny.
+    Decide,
+    /// Approve, Deny and Always approve: it asks only because of a command's kind of risk, in Auto with Full.
+    Always,
+}
+
+/// What a card says of "Always approve" before it is pressed.
+const ALWAYS_SCOPE: &str = "Always approve: in this conversation, the next commands that ask for the same reason run \
+                            without asking. Other reasons still ask.";
+
+/// An action as lines: folded to one when done, as it went, saying so when it ran without asking because its kind
+/// of risk is always approved; whole while it waits for a decision, with everything the decision rests on, as the
+/// Web UI shows it: why, its commands, its change with its notes, and each step of a plan with its detail and why it
+/// always asks, then the `keys` that decide. Long lines are cut into more, never cut short.
 pub(crate) fn action_lines(
     action: &Action,
     width: usize,
     theme: Theme,
-    keys: bool,
+    keys: Keys,
 ) -> Vec<Line<'static>> {
     let (mark, colour, state) = match action.state {
         ActionState::Waiting => ("◆", theme.warn(), ""),
@@ -341,6 +385,15 @@ pub(crate) fn action_lines(
             Span::styled(action.summary.clone(), Style::new().fg(theme.text())),
             Span::styled(state, Style::new().fg(colour)),
         ]));
+        if let Some(always) = action.always {
+            push(
+                &mut lines,
+                always_note(always),
+                6,
+                width,
+                Style::new().fg(theme.accent()),
+            );
+        }
         if let Some(error) = &action.error {
             push(&mut lines, error, 6, width, Style::new().fg(theme.bad()));
         }
@@ -403,24 +456,13 @@ pub(crate) fn action_lines(
             );
         }
     }
+    // The texts say it themselves: "... requires explicit approval, even in Auto mode."
     if let Some(why) = &action.risk {
-        push(
-            &mut lines,
-            &format!("! Asks in Auto too: {why}"),
-            4,
-            width,
-            floor,
-        );
+        push(&mut lines, &format!("! {why}"), 4, width, floor);
     }
     if let Some(change) = &action.change {
         if let Some(why) = &change.floor {
-            push(
-                &mut lines,
-                &format!("! Always asks: {why}"),
-                4,
-                width,
-                floor,
-            );
+            push(&mut lines, &format!("! {why}"), 4, width, floor);
         }
         for note in &change.notes {
             push(
@@ -443,34 +485,63 @@ pub(crate) fn action_lines(
                 push_detail(&mut lines, detail, 7, width, theme);
             }
             if let Some(why) = &step.floor {
-                push(
-                    &mut lines,
-                    &format!("! Always asks: {why}"),
-                    7,
-                    width,
-                    floor,
-                );
+                push(&mut lines, &format!("! {why}"), 7, width, floor);
             }
         }
     }
-    if !keys {
+    if keys == Keys::None {
         return lines;
     }
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::raw("    "),
+    let mut buttons = vec![
         Span::styled(
-            " Approve ",
+            " Approve (Ctrl+Y) ",
             Style::new().fg(theme.on_chip()).bg(theme.accent()).bold(),
         ),
-        Span::raw("  "),
-        Span::styled(" Deny ", Style::new().fg(theme.text()).bg(theme.chip())),
-        Span::styled("   Ctrl+Y approve · Ctrl+N deny", dim),
-    ]));
+        Span::styled(
+            " Deny (Ctrl+N) ",
+            Style::new().fg(theme.text()).bg(theme.chip()),
+        ),
+    ];
+    if keys == Keys::Always {
+        buttons.push(Span::styled(
+            " Always approve, for this conversation (Alt+Y) ",
+            Style::new().fg(theme.accent()).bg(theme.chip()),
+        ));
+    }
+    // On one line where they fit, else one under the other.
+    let wide: usize = 4 + buttons.iter().map(Span::width).sum::<usize>() + 2 * (buttons.len() - 1);
+    if wide <= width {
+        let mut line = vec![Span::raw("    ")];
+        for (index, button) in buttons.into_iter().enumerate() {
+            if index > 0 {
+                line.push(Span::raw("  "));
+            }
+            line.push(button);
+        }
+        lines.push(Line::from(line));
+    } else {
+        for button in buttons {
+            lines.push(Line::from(vec![Span::raw("    "), button]));
+        }
+    }
+    if keys == Keys::Always {
+        push(&mut lines, ALWAYS_SCOPE, 4, width, dim);
+    }
     lines
 }
 
 /// A note without the backticks around its code, as in "Checked with `nginx -t`"; an unpaired backtick stays.
+/// The line under an action that "Always approve" had to do with.
+fn always_note(always: Always) -> &'static str {
+    match always {
+        Always::Approved => {
+            "Always approved: commands like this run without asking in this conversation"
+        }
+        Always::Ran => "Ran without asking: always approved in this conversation",
+    }
+}
+
 pub(crate) fn unquoted(note: &str) -> String {
     if note.matches('`').count().is_multiple_of(2) {
         note.replace('`', "")
@@ -639,7 +710,7 @@ mod tests {
                 ] },
             }),
         );
-        let lines: Vec<String> = action_lines(&plan, 60, Theme::default(), true)
+        let lines: Vec<String> = action_lines(&plan, 60, Theme::default(), Keys::Decide)
             .iter()
             .map(|line| line.to_string())
             .collect();
@@ -647,12 +718,12 @@ mod tests {
         for expected in [
             "◆ Plan  Harden SSH · 2 steps, 1 always asks",
             "1  Update configuration",
-            "! Always asks: it changes who may act as root",
+            "! it changes who may act as root",
             "(/etc/sudoers)",
             "+%sudo ALL=(ALL) NOPASSWD: ALL",
             "2  Reload",
             "systemctl reload ssh",
-            " Approve    Deny    Ctrl+Y approve · Ctrl+N deny",
+            " Approve (Ctrl+Y)    Deny (Ctrl+N) ",
         ] {
             assert!(text.contains(expected), "{expected}\n{text}");
         }

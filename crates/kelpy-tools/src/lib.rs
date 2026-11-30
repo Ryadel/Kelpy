@@ -40,6 +40,7 @@ pub use executor::{Executor, Observed, Ran};
 pub use output::Output;
 pub use package::PackageChange;
 pub use script::MAX_SCRIPT;
+pub use script::Risk;
 pub use secret::{Registry, Secrets};
 pub use service::{ServiceAction, ServiceChange};
 pub use windows::{FeatureChange, SiteChange};
@@ -268,7 +269,7 @@ impl Prepared {
 
     /// For a command the model wrote, why it asks even in Auto, if it looks like it could lose data, lock the
     /// administrator out or stop the system: found by patterns on its text, no guarantee.
-    pub fn risk(&self) -> Option<&'static str> {
+    pub fn risk(&self) -> Option<Risk> {
         match &self.work {
             Work::Script { shells, .. } => script::risk(&shells.first()?.display),
             _ => None,

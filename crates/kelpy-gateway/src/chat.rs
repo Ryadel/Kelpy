@@ -208,6 +208,9 @@ struct SessionChange {
     access: Option<Access>,
     #[serde(default)]
     approval: Option<Approval>,
+    /// A kind of risk the conversation no longer always approves, such as `deletes`.
+    #[serde(default)]
+    revoke_always: Option<String>,
 }
 
 async fn update_session(
@@ -236,6 +239,12 @@ async fn update_session(
     }
     if let Some(approval) = change.approval {
         match state.agent.set_approval(id, approval).await {
+            Ok(changed) => session = Some(changed),
+            Err(error) => return failure(&error),
+        }
+    }
+    if let Some(risk) = &change.revoke_always {
+        match state.agent.revoke_always(id, risk).await {
             Ok(changed) => session = Some(changed),
             Err(error) => return failure(&error),
         }
@@ -393,6 +402,9 @@ struct Decision {
     /// With an approval: the Approval mode to switch the conversation to, in which it would not have asked.
     #[serde(default)]
     switch_to: Option<Approval>,
+    /// With an approval: approve the action's kind of risk for every later command of the conversation.
+    #[serde(default)]
+    always: bool,
 }
 
 async fn decide(
@@ -403,7 +415,7 @@ async fn decide(
     let approve = matches!(decision.decision, Verdict::Approve);
     match state
         .agent
-        .decide(id, action, approve, decision.switch_to)
+        .decide(id, action, approve, decision.switch_to, decision.always)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

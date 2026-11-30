@@ -18,9 +18,11 @@
     onCreate: () => void;
     onRenamed: (session: Session) => void;
     onDeleted: (id: number) => void;
+    /** The list is still being read: empty does not mean there are none. */
+    loading?: boolean;
   }
 
-  let { sessions, selected, onSelect, onCreate, onRenamed, onDeleted }: Props = $props();
+  let { sessions, selected, onSelect, onCreate, onRenamed, onDeleted, loading = false }: Props = $props();
 
   // The day is read when the list changes, which happens after every answer.
   const groups = $derived(groupByDate(sessions, new Date()));
@@ -128,7 +130,9 @@
         {/each}
       </ul>
     {:else}
-      <p class="text-muted-foreground px-3 pt-5 text-sm">No conversations yet.</p>
+      <p class="text-muted-foreground px-3 pt-5 text-sm" role="status">
+        {loading ? 'Loading the conversations…' : 'No conversations yet.'}
+      </p>
     {/each}
   </nav>
 </div>

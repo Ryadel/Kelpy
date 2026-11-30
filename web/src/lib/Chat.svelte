@@ -31,6 +31,7 @@
     ApiError,
     cancelAnswer,
     decideAction,
+    revokeAlways,
     stopAction,
     describe,
     fetchConversation,
@@ -647,9 +648,18 @@
   const changeAccess = (chosen: Session['access']) => change({ access: chosen }, (modes) => (access = modes.access));
   const changeApproval = (chosen: Approval) => change({ approval: chosen }, (modes) => (approval = modes.approval));
 
-  async function decide(action: Action, decision: 'approve' | 'deny', switchTo?: Approval) {
+  /** Revokes "Always approve" for a kind of risk: its commands ask again. */
+  async function revoke(risk: string) {
     try {
-      await decideAction(session.id, action.id, decision, switchTo);
+      onChanged(await revokeAlways(session.id, risk));
+    } catch (reason: unknown) {
+      report(reason);
+    }
+  }
+
+  async function decide(action: Action, decision: 'approve' | 'deny', switchTo?: Approval, always = false) {
+    try {
+      await decideAction(session.id, action.id, decision, switchTo, always);
       if (switchTo) {
         approval = switchTo;
       }
@@ -788,6 +798,8 @@
     onAccess={changeAccess}
     {approval}
     onApproval={changeApproval}
+    always={session.always_approved ?? []}
+    onRevokeAlways={(risk) => void revoke(risk)}
     {running}
     onSend={send}
     onStop={stop}
@@ -866,7 +878,7 @@
                           {approval}
                           {access}
                           canDecide={usable() && running && message.status === 'streaming'}
-                          onDecide={(decision, switchTo) => decide(action, decision, switchTo)}
+                          onDecide={(decision, switchTo, always) => decide(action, decision, switchTo, always)}
                           onStop={() => stopOne(action)}
                         />
                       {/if}

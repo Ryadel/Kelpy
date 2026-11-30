@@ -2,6 +2,7 @@
 //! the open conversation with the side panel beside it where it fits, or over it on Ctrl+B; the message box with the
 //! conversation's modes, and the line of keys.
 
+use chrono::{Local, TimeZone};
 use kelpy_common::unix_now;
 use kelpy_core::agent::{Access, Approval};
 use std::num::NonZeroU16;
@@ -46,6 +47,9 @@ pub fn draw(frame: &mut Frame, app: &App, transcript: &mut Transcript, terminal:
     if app.focus == Focus::Conversations {
         conversations(frame, app, terminal.theme, area);
     }
+    if app.always_list.is_some() {
+        always_list(frame, app, terminal.theme, area);
+    }
     if let Some(setup) = &app.setup {
         // Over all but the last row, which says what else waits.
         let over = Rect {
@@ -79,6 +83,16 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
         conversations(frame, app, theme, area);
         return;
     }
+    if app.always_list.is_some() {
+        always_list(frame, app, theme, area);
+        let last = Rect {
+            y: area.bottom().saturating_sub(1),
+            height: 1.min(area.height),
+            ..area
+        };
+        key_line(frame, app, theme, last);
+        return;
+    }
     let status = Rect {
         y: area.bottom().saturating_sub(1),
         height: 1.min(area.height),
@@ -88,7 +102,7 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
     let waiting = app.waiting().filter(|_| app.connections.is_empty());
     let text = input_lines(app, usize::from(area.width.saturating_sub(5)));
     let height = match waiting {
-        Some(_) => approval_height(area.width),
+        Some(_) => approval_height(area.width, app.waiting_offers_always()),
         None => text.len() as u16 + 3,
     }
     .min(status.y.saturating_sub(area.y + 1));
@@ -98,7 +112,7 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
         ..area
     };
     match waiting {
-        Some(action) => approval(frame, theme, action, footer),
+        Some(action) => approval(frame, theme, action, footer, app.waiting_offers_always()),
         None => message_box(frame, app, terminal, footer, text),
     }
     let rule = Rect {
@@ -124,17 +138,18 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
 }
 
 /// The rows the decision waiting takes in the footer, `width` columns wide: its keys on one row from 80 columns,
-/// one per row below, without the rows of air under 56.
-fn approval_height(width: u16) -> u16 {
-    match width {
+/// one per row below, without the rows of air under 56; Always approve, when offered, on a row of its own.
+fn approval_height(width: u16, always: bool) -> u16 {
+    let rows = match width {
         80.. => 5,
         56.. => 6,
         _ => 4,
-    }
+    };
+    rows + u16::from(always)
 }
 
 /// The decision waiting, in the footer: what it is, and the keys that decide it.
-fn approval(frame: &mut Frame, theme: Theme, action: &Action, area: Rect) {
+fn approval(frame: &mut Frame, theme: Theme, action: &Action, area: Rect, always: bool) {
     let buf = frame.buffer_mut();
     buf.set_style(area, Style::new().bg(theme.surface()));
     for y in area.top()..area.bottom() {
@@ -180,7 +195,9 @@ fn approval(frame: &mut Frame, theme: Theme, action: &Action, area: Rect) {
     let approve = key("Ctrl+Y", "Approve and run", true);
     let deny = key("Ctrl+N", "Deny", false);
     let stop = Span::styled("Esc stop the answer", dim);
-    let lines = match area.width {
+    let always = always
+        .then(|| Line::from(key("Alt+Y", "Always approve, for this conversation", false).to_vec()));
+    let mut lines = match area.width {
         80.. => vec![
             Line::raw(""),
             title,
@@ -210,6 +227,15 @@ fn approval(frame: &mut Frame, theme: Theme, action: &Action, area: Rect) {
             Line::from(stop),
         ],
     };
+    if let Some(always) = always {
+        // Under Approve and Deny, before Esc where each key has a row.
+        let at = if area.width >= 80 {
+            lines.len()
+        } else {
+            lines.len() - 1
+        };
+        lines.insert(at, always);
+    }
     let inner = Rect {
         x: area.x + 2,
         width: area.width.saturating_sub(3),
@@ -716,6 +742,25 @@ fn side_panel(frame: &mut Frame, app: &App, theme: Theme, area: Rect, over: bool
         "Explain",
         Span::styled(if modes.explanations { "on" } else { "off" }, text),
     ));
+    let always = app.always_approved();
+    if !always.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("Always approved", dim));
+        for approved in always {
+            for (index, line) in wrap(&approved.label, width.saturating_sub(2))
+                .into_iter()
+                .enumerate()
+            {
+                let lead = if index == 0 { "✓ " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(lead, Style::new().fg(theme.accent())),
+                    Span::styled(line, text),
+                ]));
+            }
+            lines.push(Line::styled(format!("  ran {}", approved.ran), dim));
+        }
+        lines.push(Line::styled("F6 revoke", dim));
+    }
     if let Some(action) = app.waiting() {
         lines.push(Line::raw(""));
         lines.push(Line::styled("Waits for you", dim));
@@ -733,7 +778,14 @@ fn side_panel(frame: &mut Frame, app: &App, theme: Theme, area: Rect, over: bool
                 Span::styled(line, text),
             ]));
         }
-        lines.push(Line::styled("Ctrl+Y approve · Ctrl+N deny", dim));
+        lines.push(Line::styled(
+            if app.waiting_offers_always() {
+                "Ctrl+Y · Ctrl+N · Alt+Y"
+            } else {
+                "Ctrl+Y approve · Ctrl+N deny"
+            },
+            dim,
+        ));
     }
     let foot = area.bottom().saturating_sub(2);
     let body = Rect::new(
@@ -878,7 +930,7 @@ fn message_box(
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    let chips = Line::from(chips(app.modes(), theme));
+    let chips = Line::from(chips(app.modes(), app.always_approved().len(), theme));
     let row = Rect {
         y: area.bottom() - 1,
         height: 1,
@@ -901,9 +953,9 @@ fn message_box(
     }
 }
 
-/// The conversation's modes as chips: access, lit when full; approval, with the key that changes it; explanations,
-/// when on.
-fn chips(modes: Modes, theme: Theme) -> Vec<Span<'static>> {
+/// The conversation's modes as chips: access, lit when full; approval, with the key that changes it; how many kinds
+/// of risk it always approves, when any; explanations, when on.
+fn chips(modes: Modes, always: usize, theme: Theme) -> Vec<Span<'static>> {
     let plain = Style::new().fg(theme.text()).bg(theme.chip());
     let access = match modes.access {
         Access::Full => Span::styled(
@@ -924,6 +976,15 @@ fn chips(modes: Modes, theme: Theme) -> Vec<Span<'static>> {
             plain,
         ),
     ];
+    if always > 0 {
+        spans.extend([
+            Span::raw(" "),
+            Span::styled(
+                format!(" {always} always approved "),
+                plain.fg(theme.accent()),
+            ),
+        ]);
+    }
     if modes.explanations {
         spans.extend([Span::raw(" "), Span::styled(" Explain ", plain)]);
     }
@@ -955,6 +1016,11 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             format!(" {}", unquoted(notice)),
             Style::new().fg(theme.bad()).bold(),
         )
+    } else if app.always_list.is_some() {
+        Line::styled(
+            " ↑↓ choose · Enter revoke · Esc close",
+            Style::new().fg(theme.dim()),
+        )
     } else if app.setup.is_some() {
         let quit = if app.stops_runtime {
             "Ctrl+C stop Kelpy"
@@ -975,7 +1041,14 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             keys.push("Esc stop the answer");
         }
         if app.waiting().is_some() {
-            keys.push("Ctrl+Y approve · Ctrl+N deny");
+            keys.push(if app.waiting_offers_always() {
+                "Ctrl+Y approve · Ctrl+N deny · Alt+Y always approve"
+            } else {
+                "Ctrl+Y approve · Ctrl+N deny"
+            });
+        }
+        if !app.always_approved().is_empty() {
+            keys.push("F6 always approved");
         }
         if app.opens_links {
             keys.push("Ctrl+O open the Web UI");
@@ -1066,6 +1139,59 @@ fn conversations(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         list,
         popup,
         &mut ListState::default().with_selected(Some(app.cursor)),
+    );
+}
+
+/// What the open conversation always approves, over the screen: F6 opens it, Enter revokes the line highlighted,
+/// Esc goes back.
+fn always_list(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
+    let always = app.always_approved();
+    let width = area.width.saturating_sub(4).min(64);
+    let height = area
+        .height
+        .saturating_sub(4)
+        .min(always.len() as u16 * 2 + 4);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let dim = Style::new().fg(theme.dim());
+    let items: Vec<ListItem> = always
+        .iter()
+        .map(|approved| {
+            let at = Local
+                .timestamp_opt(approved.approved_at, 0)
+                .single()
+                .map_or_else(String::new, |at| at.format("%H:%M").to_string());
+            let times = if approved.ran == 1 { "time" } else { "times" };
+            ListItem::new(vec![
+                Line::styled(approved.label.clone(), Style::new().fg(theme.text())),
+                Line::styled(
+                    format!(
+                        "  Approved at {at} · ran {} {times} without asking",
+                        approved.ran
+                    ),
+                    dim,
+                ),
+            ])
+        })
+        .collect();
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(theme.accent()))
+        .title(" Always approved in this conversation ")
+        .title_bottom(Line::styled(" Other reasons still ask. ", dim))
+        .style(Style::new().bg(theme.panel()));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(
+        list,
+        popup,
+        &mut ListState::default().with_selected(app.always_list),
     );
 }
 

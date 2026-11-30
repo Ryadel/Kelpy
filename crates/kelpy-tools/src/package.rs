@@ -147,19 +147,17 @@ pub async fn plan(
         )));
     };
     let floor = if !change.install {
-        Some(
-            "It removes packages: the programs stop working and their data may go with them, so it always asks."
-                .to_owned(),
-        )
+        Some("Removing packages requires explicit approval, even in Auto mode.".to_owned())
     } else if preview.lines().any(|line| line.starts_with('-')) {
         Some(
-            "Installing them removes other packages (the lines with -): their programs stop working, so it always \
-             asks."
+            "Installing these also removes other packages (the lines with -), which requires explicit approval, even \
+             in Auto mode."
                 .to_owned(),
         )
     } else if code != 0 {
         Some(
-            "What apt installs or removes is not known until the package lists are refreshed, so it always asks."
+            "What apt installs or removes is not known until the package lists are refreshed: this requires explicit \
+             approval, even in Auto mode."
                 .to_owned(),
         )
     } else {

@@ -79,8 +79,13 @@ impl Api {
         session: i64,
         action: i64,
         approve: bool,
+        always: bool,
     ) -> Result<(), ClientError> {
-        let decision = json!({ "decision": if approve { "approve" } else { "deny" } });
+        let mut decision = json!({ "decision": if approve { "approve" } else { "deny" } });
+        if always {
+            // The action's kind of risk is approved for every later command of the conversation too.
+            decision["always"] = json!(true);
+        }
         let path = format!("/api/sessions/{session}/actions/{action}");
         self.0.act(Method::POST, &path, Some(&decision)).await
     }

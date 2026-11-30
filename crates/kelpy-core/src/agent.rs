@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use kelpy_providers::chatgpt::Endpoints;
 use kelpy_providers::{Images, Provider, ProviderError};
-pub use kelpy_storage::{Access, Action, ActionState, Approval, Modes, UNTITLED};
+pub use kelpy_storage::{Access, Action, ActionState, Always, Approval, Modes, UNTITLED};
 use kelpy_storage::{Message, Session, Storage, Store, StoreError};
 use kelpy_tools::Executor;
 use tokio_util::task::TaskTracker;
@@ -123,7 +123,8 @@ impl Agent {
         let client = Provider::new()?;
         let tasks = TaskTracker::new();
         let events = Events::new();
-        let store = Storage::start(store)?;
+        // A database held by another process slows every call: `logs/storage.log` says which, and how long.
+        let store = Storage::start_logged(store, home.logs_dir().join("storage.log"))?;
         let backups = home.data_dir().join("backups");
         // Kelpy's own data holds credentials and every conversation: never read or changed for the model.
         let mut executor =
@@ -436,19 +437,35 @@ impl Agent {
         Ok(self.changed(session))
     }
 
+    /// Revokes "Always approve" for the kind of risk `risk` in a conversation: its commands ask again from the next
+    /// one.
+    pub async fn revoke_always(&self, id: i64, risk: &str) -> Result<Session, AgentError> {
+        let risk = risk.to_owned();
+        let session = self
+            .store
+            .call(move |store| {
+                store.revoke_always(id, &risk)?;
+                store.session(id)
+            })
+            .await?;
+        Ok(self.changed(session))
+    }
+
     /// Approves or denies an action waiting for a decision in the answer being written in a conversation.
     /// Approving can also switch the conversation to another Approval mode, in which the action would not have
-    /// asked: the following ones then follow it. A decision refused changes no mode.
+    /// asked: the following ones then follow it. With `always`, approving also approves the action's kind of risk
+    /// for every later command of the conversation ("Always approve"). A decision refused changes nothing.
     pub async fn decide(
         &self,
         session_id: i64,
         action_id: i64,
         approve: bool,
         switch_to: Option<Approval>,
+        always: bool,
     ) -> Result<(), AgentError> {
         let switched = self
             .turns
-            .decide(session_id, action_id, approve, switch_to)
+            .decide(session_id, action_id, approve, switch_to, always)
             .await?;
         if let Some(session) = switched {
             self.changed(session);
@@ -1326,11 +1343,13 @@ mod tests {
         assert_eq!(waiting.reason, "To see the files");
         assert_eq!(waiting.command, None);
         assert!(matches!(
-            agent.decide(session.id, waiting.id + 1, true, None).await,
+            agent
+                .decide(session.id, waiting.id + 1, true, None, false)
+                .await,
             Err(AgentError::NotWaiting)
         ));
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         let done = until(&mut answer, ActionState::Done).await;
@@ -1377,7 +1396,7 @@ mod tests {
             panic!("a message sent meanwhile waits for the answer");
         };
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         let rest = collect(answer).await;
@@ -1545,7 +1564,7 @@ mod tests {
         let mut answer = agent.send(session.id, "Look", ()).await.unwrap().started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         agent
-            .decide(session.id, waiting.id, false, None)
+            .decide(session.id, waiting.id, false, None, false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Denied).await;
@@ -1560,7 +1579,7 @@ mod tests {
         let waiting = until(&mut answer, ActionState::Waiting).await;
         // Switching to Auto from the question approves it, and the next looks do not ask.
         agent
-            .decide(session.id, waiting.id, true, Some(Approval::Auto))
+            .decide(session.id, waiting.id, true, Some(Approval::Auto), false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Done).await;
@@ -1695,10 +1714,10 @@ mod tests {
                 .unwrap()
                 .floor
                 .unwrap()
-                .contains("always asks")
+                .contains("explicit approval")
         );
         agent
-            .decide(session.id, waiting.id, false, None)
+            .decide(session.id, waiting.id, false, None, false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Denied).await;
@@ -1706,6 +1725,125 @@ mod tests {
         if cfg!(windows) {
             assert!(!path.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn always_approve_runs_the_next_commands_of_that_kind_of_risk_until_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["first.txt", "second.txt", "third.txt"] {
+            std::fs::write(dir.path().join(file), "old").unwrap();
+        }
+        let server = model("Done.").await;
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let call = |text: &str| {
+            let command =
+                json!({ "reason": "To tidy up", "command": text, "directory": dir.path() });
+            server.respond_once(CHAT, "200 OK", calling("run_command", &command));
+        };
+        let session = agent
+            .create_session(
+                None,
+                Modes {
+                    access: Access::Full,
+                    approval: Approval::Auto,
+                    ..Modes::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = agent.subscribe();
+
+        // A deletion asks; approved with "Always approve", it runs and the conversation keeps the kind.
+        call("rm first.txt");
+        let mut answer = agent
+            .send(session.id, "Remove first", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        assert_eq!(waiting.risk_kind.as_deref(), Some("deletes"));
+        assert_eq!(waiting.always, None);
+        agent
+            .decide(session.id, waiting.id, true, None, true)
+            .await
+            .unwrap();
+        let ran = until(&mut answer, ActionState::Done).await;
+        assert_eq!(
+            ran.always,
+            Some(Always::Approved),
+            "approved by hand, with Always approve"
+        );
+        collect(answer).await;
+        assert!(!dir.path().join("first.txt").exists());
+        let approved = agent.sessions().await.unwrap()[0].always_approved.clone();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(
+            (
+                approved[0].risk.as_str(),
+                approved[0].label.as_str(),
+                approved[0].ran
+            ),
+            ("deletes", "Deleting files or folders", 0)
+        );
+
+        // The next deletion runs without asking, says so, and is counted.
+        call("rm second.txt");
+        let mut answer = agent
+            .send(session.id, "Remove second", ())
+            .await
+            .unwrap()
+            .started();
+        let ran = until(&mut answer, ActionState::Done).await;
+        assert_eq!(ran.always, Some(Always::Ran));
+        collect(answer).await;
+        assert!(!dir.path().join("second.txt").exists());
+        assert_eq!(agent.sessions().await.unwrap()[0].always_approved[0].ran, 1);
+        let mut counted = false;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(50), events.next()).await
+        {
+            if let Event::SessionChanged { session } = event {
+                counted |= session
+                    .always_approved
+                    .first()
+                    .is_some_and(|always| always.ran == 1);
+            }
+        }
+        assert!(counted, "every interface hears of the count");
+
+        // Another kind of risk still asks.
+        call("reboot");
+        let mut answer = agent
+            .send(session.id, "Restart it", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        assert_eq!(waiting.risk_kind.as_deref(), Some("power"));
+        agent
+            .decide(session.id, waiting.id, false, None, false)
+            .await
+            .unwrap();
+        until(&mut answer, ActionState::Denied).await;
+        collect(answer).await;
+
+        // Revoked, a deletion asks again.
+        let revoked = agent.revoke_always(session.id, "deletes").await.unwrap();
+        assert!(revoked.always_approved.is_empty());
+        call("rm third.txt");
+        let mut answer = agent
+            .send(session.id, "Remove third", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        agent
+            .decide(session.id, waiting.id, false, None, false)
+            .await
+            .unwrap();
+        until(&mut answer, ActionState::Denied).await;
+        collect(answer).await;
+        assert!(dir.path().join("third.txt").exists());
     }
 
     #[tokio::test]
@@ -1765,10 +1903,10 @@ mod tests {
                 .risk
                 .as_deref()
                 .unwrap()
-                .starts_with("It deletes files")
+                .starts_with("File deletion tasks")
         );
         agent
-            .decide(full.id, waiting.id, false, None)
+            .decide(full.id, waiting.id, false, None, false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Denied).await;
@@ -1784,7 +1922,7 @@ mod tests {
             .started();
         let waiting = until(&mut answer, ActionState::Waiting).await;
         agent
-            .decide(read_only.id, waiting.id, false, None)
+            .decide(read_only.id, waiting.id, false, None, false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Denied).await;
@@ -1817,7 +1955,7 @@ mod tests {
             Err(AgentError::NotRunning)
         ));
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         let mut running = until(&mut answer, ActionState::Running).await;
@@ -1904,7 +2042,9 @@ mod tests {
         agent.set_access(session.id, Access::None).await.unwrap();
         // A tab that still shows the question.
         assert!(matches!(
-            agent.decide(session.id, waiting.id, true, None).await,
+            agent
+                .decide(session.id, waiting.id, true, None, false)
+                .await,
             Err(AgentError::NotWaiting)
         ));
         let denied = until(&mut answer, ActionState::Denied).await;
@@ -1940,7 +2080,7 @@ mod tests {
             .await
             .unwrap();
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         let denied = until(&mut answer, ActionState::Denied).await;
@@ -1958,7 +2098,7 @@ mod tests {
         let session = agent.create_session(None, Modes::default()).await.unwrap();
         assert!(matches!(
             agent
-                .decide(session.id, 1, true, Some(Approval::Auto))
+                .decide(session.id, 1, true, Some(Approval::Auto), false)
                 .await,
             Err(AgentError::NotWaiting)
         ));
@@ -1994,12 +2134,12 @@ mod tests {
         let waiting = until(&mut answer, ActionState::Waiting).await;
         assert!(matches!(
             agent
-                .decide(session.id, waiting.id, true, Some(Approval::Auto))
+                .decide(session.id, waiting.id, true, Some(Approval::Auto), false)
                 .await,
             Err(AgentError::Store(_))
         ));
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         until(&mut answer, ActionState::Done).await;
@@ -3029,7 +3169,7 @@ mod tests {
         assert_eq!(shown.steps[0].summary, format!("Write {}", site.display()));
         assert_eq!(shown.steps[0].detail.as_deref(), Some("+listen 80;"));
         agent
-            .decide(session.id, proposed.id, true, None)
+            .decide(session.id, proposed.id, true, None, false)
             .await
             .unwrap();
         // The step runs without asking.
@@ -3050,7 +3190,7 @@ mod tests {
                 .any(|note| note.starts_with("Not in the plan approved"))
         );
         agent
-            .decide(session.id, outside.id, false, None)
+            .decide(session.id, outside.id, false, None, false)
             .await
             .unwrap();
         // The step again: the system is as asked already, so it ends without running.
@@ -3370,7 +3510,7 @@ mod tests {
         assert!(!change.diff.contains("hunter2"), "{}", change.diff);
         assert!(change.floor.is_some());
         agent
-            .decide(session.id, waiting.id, true, None)
+            .decide(session.id, waiting.id, true, None, false)
             .await
             .unwrap();
         let done = until(&mut answer, ActionState::Done).await;
@@ -3388,7 +3528,7 @@ mod tests {
         let notes = &guess.change.as_ref().unwrap().notes;
         assert!(notes[0].contains("cannot be made"), "{notes:?}");
         agent
-            .decide(session.id, guess.id, false, None)
+            .decide(session.id, guess.id, false, None, false)
             .await
             .unwrap();
         collect(answer).await;

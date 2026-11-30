@@ -590,7 +590,10 @@ impl Runner {
                 session,
                 action,
                 approve,
-            } => self.spawn_quiet(async move { api.decide(session, action, approve).await }),
+                always,
+            } => {
+                self.spawn_quiet(async move { api.decide(session, action, approve, always).await })
+            }
             Effect::Cancel(id) => self.spawn_quiet(async move { api.cancel(id).await }),
             Effect::OpenLink(url) => {
                 let Some(open) = self.open else {

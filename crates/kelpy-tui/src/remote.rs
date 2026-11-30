@@ -318,11 +318,12 @@ fn parse(bytes: &[u8]) -> Option<(usize, Parsed)> {
                     Some((3, key(code)))
                 }
                 0x1b => Some((1, key(KeyCode::Esc))),
-                // Alt and a key: the key alone, Alt being of no use here but with Enter, a new line.
+                // Alt and a key: the key alone, Alt being of no use here but with Enter, a new line, and with Y,
+                // Always approve.
                 _ => parse(&bytes[1..]).map(|(used, parsed)| {
                     let parsed = match parsed {
-                        Parsed::Key(KeyCode::Enter, _) => {
-                            Parsed::Key(KeyCode::Enter, KeyModifiers::ALT)
+                        Parsed::Key(code @ (KeyCode::Enter | KeyCode::Char('y' | 'Y')), _) => {
+                            Parsed::Key(code, KeyModifiers::ALT)
                         }
                         parsed => parsed,
                     };
@@ -454,6 +455,11 @@ mod tests {
         assert!(matches!(&events[..], [Event::Key(enter), Event::Key(x)]
                 if enter.code == KeyCode::Enter && enter.modifiers == KeyModifiers::ALT
                     && x.code == KeyCode::Char('x') && x.modifiers == KeyModifiers::NONE));
+        // Alt+Y, Always approve, and F6, the list of what is always approved.
+        let events = parser.feed(b"\x1by\x1b[17~");
+        assert!(matches!(&events[..], [Event::Key(y), Event::Key(f6)]
+                if y.code == KeyCode::Char('y') && y.modifiers == KeyModifiers::ALT
+                    && f6.code == KeyCode::F(6) && f6.modifiers == KeyModifiers::NONE));
         assert!(keys(&mut parser, b"\x1b[").is_empty());
         assert_eq!(keys(&mut parser, b"B"), [KeyCode::Down]);
         assert!(keys(&mut parser, &"é".as_bytes()[..1]).is_empty());
