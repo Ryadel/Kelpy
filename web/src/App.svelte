@@ -56,6 +56,8 @@
   import ThemeToggle from './lib/ThemeToggle.svelte';
   import { connection, usable, watchConnection } from './lib/connection.svelte';
   import { kept, merged } from './lib/conversations';
+  import { appendDraft } from './lib/drafts';
+  import { splitImages } from './lib/images';
   import { lore, showLore } from './lib/lore.svelte';
   import { elevation, justRestarted, refreshElevation } from './lib/elevation.svelte';
   import { runtime } from './lib/runtime.svelte';
@@ -298,7 +300,12 @@
         chat?.receive(event);
         break;
       case 'queue_changed':
-        chat?.receiveQueue(event);
+        // Given back in a conversation not open: kept with its text, for when it opens.
+        if (!chat?.receiveQueue(event)) {
+          for (const message of event.returned) {
+            appendDraft(event.session_id, splitImages(message.content).text);
+          }
+        }
         break;
       case 'action_changed':
         chat?.receiveAction(event.action);

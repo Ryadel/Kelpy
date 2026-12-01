@@ -3,6 +3,7 @@
 //! runs at once unless its text looks like it could lose data, lock the administrator out or stop the system
 //! ([`risk`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::executor::MAX_OUTPUT;
@@ -205,12 +206,19 @@ const BOOT_FILES: &[&str] = &["/etc/fstab", "/etc/crypttab", "/etc/default/grub"
 /// one after the other can spell out a value). Found by patterns on its text: a command can do the same in ways no pattern sees,
 /// so this spares the administrator questions about ordinary commands, and is no guarantee.
 pub fn risk(text: &str) -> Option<Risk> {
+    risks(text).first().copied()
+}
+
+/// Every kind of [`risk`] found in `text`, each once, in the order [`risk`] looks for them: a command line can do
+/// several things, and "Always approve" for one kind does not approve the others.
+pub fn risks(text: &str) -> Vec<Risk> {
     let lower = text.to_lowercase();
     let flat = format!(
         " {} ",
         lower.split_whitespace().collect::<Vec<_>>().join(" ")
     );
     let found = |needles: &[&str]| needles.iter().any(|needle| flat.contains(needle));
+    let mut risks = Vec::new();
     if found(&[
         "drop database",
         "drop table",
@@ -221,7 +229,7 @@ pub fn risk(text: &str) -> Option<Risk> {
         "flushdb",
         "dropdatabase(",
     ]) {
-        return Some(DATABASE);
+        risks.push(DATABASE);
     }
     if found(&[
         " -encodedcommand ",
@@ -232,11 +240,15 @@ pub fn risk(text: &str) -> Option<Risk> {
         "base64 --decode",
         "downloadstring(",
     ]) {
-        return Some(HIDDEN);
+        risks.push(HIDDEN);
     }
-    commands(text)
-        .find_map(|command| command.risk())
-        .or_else(|| names_secret_file(text).then_some(SECRET_FILE))
+    risks.extend(commands(text).filter_map(|command| command.risk()));
+    if names_secret_file(text) {
+        risks.push(SECRET_FILE);
+    }
+    let mut seen = HashSet::new();
+    risks.retain(|risk| seen.insert(*risk));
+    risks
 }
 
 const SECRET_FILE: Risk = Risk::SecretFile;
@@ -983,5 +995,18 @@ mod tests {
         ] {
             assert_eq!(risk(risky), Some(why), "{risky}");
         }
+    }
+
+    #[test]
+    fn every_kind_of_risk_in_a_command_line_is_found_once() {
+        assert_eq!(
+            risks("rm -f old.log; cat /var/www/shop/wp-config.php && rm -rf cache; reboot"),
+            vec![DELETES, POWER, SECRET_FILE]
+        );
+        assert_eq!(
+            risks("mysql -e 'DROP TABLE t'; rm x"),
+            vec![DATABASE, DELETES]
+        );
+        assert!(risks("ls -la").is_empty());
     }
 }

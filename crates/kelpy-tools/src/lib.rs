@@ -276,6 +276,17 @@ impl Prepared {
         }
     }
 
+    /// Every kind of [`Prepared::risk`] the command shows, each once, the first being that one.
+    pub fn risks(&self) -> Vec<Risk> {
+        match &self.work {
+            Work::Script { shells, .. } => shells
+                .first()
+                .map(|shell| script::risks(&shell.display))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether it runs without approval in every Approval mode: it neither looks at nor changes the system.
     pub fn never_asks(&self) -> bool {
         matches!(self.work, Work::Secret(_))

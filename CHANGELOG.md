@@ -3,6 +3,27 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.4 (2026-12-01)
+
+Always approve covers only the reasons you approved, and Kelpy checks it. Waiting messages are no longer lost,
+answers are followed without breaks, and a waiting message has *Edit*.
+
+- **Always approve covers only what you approved**: a command that does several things that ask, such as deleting
+  files and restarting, runs without asking only when each of them is always approved; otherwise it asks for the
+  first one that is not.
+- **Always approve checked by Kelpy**: it is refused when the conversation is no longer in Auto with System access
+  Full, and it is saved together with its command, or not at all.
+- **Messages given back reach their conversation**: a waiting message given back while another conversation is open
+  is in its own message box when you open it again, no longer lost. A message the answer already took no longer
+  comes back as *Waiting* when Kelpy's reply to sending it arrives late.
+- **Answers followed without breaks**: the page no longer drops the stream of an answer after 45 seconds while
+  Kelpy is still sending to it, and when it follows an answer again, the messages that answer goes on after show at
+  once, not only after a reload.
+- **Edit a waiting message**: the button under a message marked *Waiting* is now called *Edit*. It puts the message
+  back in the message box to change it; it is not sent until you send it again.
+- **Your last message stands apart**: the bar that shows your last message has a line above it and a light
+  background, so it no longer looks part of the menu at the top.
+
 ## 0.6.3 (2026-11-30)
 
 Repetitive work in Auto no longer asks for every command: a reason to ask can be approved once for the whole

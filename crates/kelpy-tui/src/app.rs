@@ -158,6 +158,11 @@ pub struct App {
     pub answering: HashSet<i64>,
     /// The messages waiting for the answer of each conversation, oldest first: Enter adds one while it is written.
     pub queued: HashMap<i64, Vec<QueuedMessage>>,
+    /// The messages that showed in Kelpy's lists of those waiting: Kelpy numbers them in order, and the reply to
+    /// sending one comes after its own list, so a reply about one listed is older than the lists.
+    listed: HashSet<u64>,
+    /// Messages given back unsent in a conversation not open: they go in the box when it opens.
+    given_back: HashMap<i64, Vec<String>>,
     /// Conversations this interface created for a message, among `answering` only on its word until Kelpy says
     /// whether an answer began: a refusal of that message takes back this mark, and no other.
     presumed: HashSet<i64>,
@@ -245,6 +250,8 @@ impl App {
             context: None,
             answering: HashSet::new(),
             queued: HashMap::new(),
+            listed: HashSet::new(),
+            given_back: HashMap::new(),
             presumed: HashSet::new(),
             draft: Modes::default(),
             input: String::new(),
@@ -312,6 +319,12 @@ impl App {
     /// Makes `id` the open conversation, nothing of it changed yet.
     fn open(&mut self, id: Option<i64>) {
         self.selected = id;
+        for content in id
+            .and_then(|id| self.given_back.remove(&id))
+            .unwrap_or_default()
+        {
+            self.give_back(&content);
+        }
         self.always_list = None;
         self.messages.clear();
         self.loading = false;
@@ -320,6 +333,14 @@ impl App {
         self.touched.clear();
         self.running_set = 0;
         self.queue_set = 0;
+    }
+
+    /// Puts a message not sent back in the box, after what is written there.
+    fn give_back(&mut self, content: &str) {
+        if !self.input.trim().is_empty() {
+            self.input.push_str("\n\n");
+        }
+        self.input.push_str(content);
     }
 
     /// Records what Kelpy says: whether an answer is being written in conversation `id`.
@@ -922,7 +943,9 @@ impl App {
         // Kelpy's reply to a message sent while an answer is written: the message's event may have come first.
         if let ChatEvent::Queued { message } = event {
             let queue = self.queued.entry(session).or_default();
-            if !queue.iter().any(|known| known.id == message.id) {
+            if !self.listed.contains(&message.id)
+                && !queue.iter().any(|known| known.id == message.id)
+            {
                 queue.push(message);
             }
             return;
@@ -1036,16 +1059,20 @@ impl App {
                 queued,
                 returned,
             } => {
+                self.listed
+                    .extend(queued.iter().chain(&returned).map(|message| message.id));
                 self.queued.insert(session_id, queued);
                 if self.selected == Some(session_id) {
                     self.queue_set = self.change();
                     // Not sent: back in the box, after what is written there.
                     for message in returned {
-                        if !self.input.trim().is_empty() {
-                            self.input.push_str("\n\n");
-                        }
-                        self.input.push_str(&message.content);
+                        self.give_back(&message.content);
                     }
+                } else {
+                    self.given_back
+                        .entry(session_id)
+                        .or_default()
+                        .extend(returned.into_iter().map(|message| message.content));
                 }
             }
             RuntimeEvent::Suggestion {
@@ -1589,11 +1616,29 @@ pub(crate) mod tests {
         app.apply(Update::Runtime(RuntimeEvent::QueueChanged {
             session_id: 2,
             queued: Vec::new(),
-            returned: vec![queued],
+            returned: vec![queued.clone()],
         }));
         assert!(app.queued[&2].is_empty());
         assert_eq!(app.input, "y\n\nx");
         app.input.clear();
+        // Kelpy's reply to sending it, late, does not bring it back.
+        app.apply(Update::Chat {
+            session: 2,
+            event: ChatEvent::Queued {
+                message: queued.clone(),
+            },
+        });
+        assert!(app.queued[&2].is_empty());
+        // Given back in a conversation not open: in the box once it opens.
+        app.apply(Update::Runtime(RuntimeEvent::QueueChanged {
+            session_id: 1,
+            queued: Vec::new(),
+            returned: vec![QueuedMessage {
+                id: 6,
+                content: "elsewhere".into(),
+            }],
+        }));
+        assert!(app.input.is_empty());
         assert_eq!(
             app.key(control('y')),
             [Effect::Decide {
@@ -1612,6 +1657,8 @@ pub(crate) mod tests {
             },
         });
         assert_eq!(app.messages[1].content, "Look");
+        app.open(Some(1));
+        assert_eq!(app.input, "elsewhere");
     }
 
     #[test]

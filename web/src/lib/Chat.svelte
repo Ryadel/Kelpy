@@ -79,6 +79,11 @@
   let running = $state(false);
   /** The messages waiting for the answer being written, oldest first: Kelpy reads them at its next step. */
   let queued = $state<QueuedMessage[]>([]);
+  /**
+   * The messages that showed in Kelpy's list of those waiting, in any conversation: Kelpy numbers them in order, and
+   * a message's reply comes after its own list, so the reply to sending one already listed is older than the list.
+   */
+  const listed = new Set<number>();
   let draft = $state('');
   /** Follow the conversation, and are set at once when the user changes them. */
   let explanations = $derived(session.explanations);
@@ -279,21 +284,33 @@
 
   /**
    * The messages waiting for the answer in some conversation changed: this conversation's show, and those that went
-   * back to the administrator unsent, as the answer stopped or failed, are put back in the message box.
+   * back to the administrator unsent, as the answer stopped or failed, are put back in the message box. Returns
+   * whether the conversation is this one: another one's messages given back go to its own box.
    */
-  export function receiveQueue(event: { session_id: number; queued: QueuedMessage[]; returned: QueuedMessage[] }) {
+  export function receiveQueue(event: {
+    session_id: number;
+    queued: QueuedMessage[];
+    returned: QueuedMessage[];
+  }): boolean {
+    for (const message of [...event.queued, ...event.returned]) {
+      listed.add(message.id);
+    }
     if (event.session_id !== session.id) {
-      return;
+      return false;
     }
     queued = event.queued;
     for (const message of event.returned) {
       giveBack(message.content);
     }
+    return true;
   }
 
-  /** Shows a message waiting, unless it shows already: the reply to sending it and its event may come in any order. */
+  /**
+   * Shows a message waiting, unless Kelpy listed it already: the reply to sending it and its event may come in any
+   * order, and once listed, Kelpy's lists say where it is, even taken by the answer.
+   */
   function keepQueued(message: QueuedMessage) {
-    if (!queued.some((other) => other.id === message.id)) {
+    if (!listed.has(message.id) && !queued.some((other) => other.id === message.id)) {
       queued.push(message);
     }
   }
@@ -536,7 +553,9 @@
           (event) => {
             stored = true;
             if (event.type === 'queued') {
-              keepQueued(event.message);
+              if (id === session.id) {
+                keepQueued(event.message);
+              }
               return;
             }
             // The answer ended meanwhile, and the message started the next one: followed as any other.
@@ -822,7 +841,7 @@
       {#if lastSent && lastAbove}
         <button
           type="button"
-          class="hover:bg-muted/50 flex h-10 w-full shrink-0 items-center gap-3 border-b px-5 text-left text-sm"
+          class="bg-muted/40 hover:bg-muted/70 flex h-10 w-full shrink-0 items-center gap-3 border-y px-5 text-left text-sm"
           title="Go to your last message"
           onclick={() => goTo(lastSent.id)}
           transition:slide={{ duration: 150 }}
@@ -933,10 +952,10 @@
                 <button
                   type="button"
                   class="hover:bg-muted hover:text-foreground rounded-md px-2 py-1"
-                  title="Takes the message back into the message box: it is not sent"
+                  title="Puts the message back in the message box to change it: it is not sent until you send it again"
                   onclick={() => takeBack(message)}
                 >
-                  Take back
+                  Edit
                 </button>
               </div>
             </div>

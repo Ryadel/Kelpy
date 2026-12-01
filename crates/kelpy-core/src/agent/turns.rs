@@ -438,6 +438,9 @@ pub(super) struct Running {
     stop: CancellationToken,
     pub(super) done: CancellationToken,
     answer: Option<watch::Receiver<AnswerState>>,
+    /// The administrator's messages the followed answer goes on after, sent while the one before it was written:
+    /// an interface that follows it from there shows them first.
+    users: Vec<Message>,
     questions: HashMap<i64, Question>,
     halts: HashMap<i64, CancellationToken>,
     queue: VecDeque<Queued>,
@@ -611,8 +614,11 @@ impl Turns {
 
     pub(super) fn follow(&self, session_id: i64) -> Option<AnswerEvents> {
         let answers = lock(&self.answers);
-        let answer = answers.running.get(&session_id)?.answer.clone()?;
-        Some(AnswerEvents::new(Vec::new(), answer))
+        let running = answers.running.get(&session_id)?;
+        Some(AnswerEvents::new(
+            running.users.clone(),
+            running.answer.clone()?,
+        ))
     }
 
     /// The messages waiting for the answer being written in a conversation, oldest first.
@@ -1352,6 +1358,7 @@ impl Turns {
         });
         if let Some(running) = lock(&self.answers).running.get_mut(&session_id) {
             running.answer = Some(follower.clone());
+            running.users.clone_from(&continued.users);
         }
         let then = Next {
             users: continued.users.clone(),

@@ -12,6 +12,17 @@ export function loadDraft(of: DraftOf): string {
   return sessionStorage.getItem(key(of)) ?? '';
 }
 
+/** Puts `text` back in the text kept for conversation `of`, after what is written there. */
+export function appendDraft(of: DraftOf, text: string) {
+  if (text.trim() === '') {
+    return;
+  }
+  const draft = loadDraft(of);
+  saveDraft(of, draft.trim() === '' ? text : `${draft.trimEnd()}
+
+${text}`);
+}
+
 export function saveDraft(of: DraftOf, text: string) {
   if (text.trim() === '') {
     sessionStorage.removeItem(key(of));

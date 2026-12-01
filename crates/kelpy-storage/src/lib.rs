@@ -764,28 +764,37 @@ impl Store {
         self.set_session_field(id, "approval", approval.as_str())
     }
 
-    /// Approves the kind of risk `risk`, described by `label`, for every later command of the conversation `id`
-    /// ("Always approve"). Approving a kind already approved changes nothing.
-    pub fn approve_always(&self, id: i64, risk: &str, label: &str) -> Result<()> {
-        self.session(id)?;
-        let added = self.connection.execute(
-            "INSERT INTO always_approved (session_id, risk, label, approved_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (session_id, risk) DO NOTHING",
-            params![id, risk, label, unix_now()],
-        )?;
-        if added > 0 {
-            self.touch_session(id)?;
-        }
-        Ok(())
+    /// Approves the kind of risk `risk`, described by `label`, for every later command of the conversation `id`, with
+    /// its action `action_id` ("Always approve"), which is marked so. Approving a kind already approved only marks
+    /// the action. Saved whole or not at all.
+    pub fn approve_always(&self, id: i64, action_id: i64, risk: &str, label: &str) -> Result<()> {
+        self.atomically(|store| {
+            store.session(id)?;
+            store.connection.execute(
+                "INSERT INTO always_approved (session_id, risk, label, approved_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (session_id, risk) DO NOTHING",
+                params![id, risk, label, unix_now()],
+            )?;
+            let marked = store.connection.execute(
+                "UPDATE actions SET always = ?3 WHERE id = ?1 AND session_id = ?2",
+                params![action_id, id, Always::Approved.as_str()],
+            )?;
+            if marked == 0 {
+                return Err(StoreError::ActionNotFound(action_id));
+            }
+            store.touch_session(id)
+        })
     }
 
-    /// Records that the action `id` was approved with "Always approve".
-    pub fn approved_always(&self, id: i64) -> Result<()> {
-        self.connection.execute(
-            "UPDATE actions SET always = ?2 WHERE id = ?1",
-            params![id, Always::Approved.as_str()],
-        )?;
-        Ok(())
+    /// Runs `work` in one transaction: its writes are all saved, or none is. Inside another, it is part of that one.
+    pub fn atomically<T>(&self, work: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        if !self.connection.is_autocommit() {
+            return work(self);
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let done = work(self)?;
+        transaction.commit()?;
+        Ok(done)
     }
 
     /// Revokes "Always approve" for the kind of risk `risk` in the conversation `id`: its commands ask again.
@@ -1983,6 +1992,19 @@ stored_as!(Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_approve_is_kept_with_its_action_or_not_at_all() {
+        let store = Store::in_memory().unwrap();
+        let session = store.create_session(UNTITLED, Modes::default()).unwrap();
+        assert!(matches!(
+            store.approve_always(session.id, 9999, "deletes", "Deleting files or folders"),
+            Err(StoreError::ActionNotFound(9999))
+        ));
+        let after = store.session(session.id).unwrap();
+        assert!(after.always_approved.is_empty());
+        assert_eq!(after.revision, session.revision);
+    }
 
     #[test]
     fn a_turn_names_the_conversation_and_keeps_messages_in_order() {

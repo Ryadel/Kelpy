@@ -38,6 +38,8 @@ const LIVE_EVERY: Duration = Duration::from_millis(500);
 
 /// Why an action is denied when the conversation's access does not allow it.
 const NO_ACCESS: &str = "System access is None in this conversation";
+/// Why "Always approve" was refused: the conversation is no longer where it is offered.
+const NOT_ALWAYS: &str = "Always approve is offered only for a command that asks for a reason, in Auto with System access Full";
 /// Why a change is denied when the conversation's access only allows looking.
 const READ_ONLY: &str =
     "System access is Read-only in this conversation: changing the system needs Full";
@@ -113,7 +115,7 @@ impl Turns {
         let never_asks = ready.is_some_and(Prepared::never_asks);
         let changes = ready.is_some_and(Prepared::changes);
         let script = ready.is_some_and(|prepared| matches!(prepared.work, Work::Script { .. }));
-        let risk = ready.and_then(Prepared::risk);
+        let risks = ready.map(Prepared::risks).unwrap_or_default();
         let proposal = ready.and_then(Prepared::proposal).map(plan_of);
         // A change, a plan or a secret: only with System access Full.
         let needs_full = changes || proposal.is_some() || never_asks;
@@ -140,13 +142,20 @@ impl Turns {
                     }
                     _ => (None, false),
                 };
-                // A kind of risk the conversation always approves: the command runs as one without risk.
-                let unlocked = risk.is_some_and(|risk| {
+                // The kinds of risk the conversation always approves: a command whose every kind is approved runs as
+                // one without risk. Otherwise it asks for the first kind left, which "Always approve" would approve.
+                let approved = |risk: &Risk| {
                     session
                         .always_approved
                         .iter()
                         .any(|always| always.risk == risk.as_str())
-                });
+                };
+                let unlocked = !risks.is_empty() && risks.iter().all(approved);
+                let risk = risks
+                    .iter()
+                    .copied()
+                    .find(|risk| !approved(risk))
+                    .or(risks.first().copied());
                 let mut always = None;
                 let (state, error) = match (problem, session.access, session.approval) {
                     (Some(problem), _, _) => (ActionState::Failed, Some(problem)),
@@ -169,7 +178,7 @@ impl Turns {
                     // data, lock the administrator out or stop the system, and the conversation does not always
                     // approve that kind of risk.
                     (None, Access::Full, Approval::Auto)
-                        if script && (risk.is_none() || unlocked) =>
+                        if script && (risks.is_empty() || unlocked) =>
                     {
                         always = unlocked.then_some(Always::Ran);
                         (ActionState::Running, None)
@@ -212,9 +221,11 @@ impl Turns {
                     store.update_action(&action)?;
                 }
                 // Counted for the list of what the conversation always approves.
-                let counted = match risk.filter(|_| always.is_some()) {
-                    Some(risk) => {
-                        store.ran_always(session_id, risk.as_str())?;
+                let counted = match always {
+                    Some(_) => {
+                        for risk in &risks {
+                            store.ran_always(session_id, risk.as_str())?;
+                        }
                         Some(store.session(session_id)?)
                     }
                     None => None,
@@ -454,20 +465,45 @@ impl Turns {
                 let saved = self
                     .store
                     .call(move |store| {
-                        if let Some(approval) = switch_to {
-                            store.set_approval(session_id, approval)?;
-                        }
-                        if always {
-                            let action = store.action(session_id, action_id)?;
-                            // An action recorded before kinds of risk existed has none: only approved.
-                            if let Some(risk) = action.risk_kind.as_deref().and_then(Risk::parse) {
-                                store.approve_always(session_id, risk.as_str(), risk.label())?;
-                                store.approved_always(action_id)?;
+                        store.atomically(|store| {
+                            let session = store.session(session_id)?;
+                            // "Always approve" only where it is offered: a command asking for a kind of risk, in
+                            // Auto with Full, as the conversation is now.
+                            let risk = match always {
+                                true => {
+                                    let action = store.action(session_id, action_id)?;
+                                    let approval = switch_to.unwrap_or(session.approval);
+                                    match action.risk_kind.as_deref().and_then(Risk::parse) {
+                                        Some(risk)
+                                            if session.access == Access::Full
+                                                && approval == Approval::Auto =>
+                                        {
+                                            Some(risk)
+                                        }
+                                        _ => return Ok(None),
+                                    }
+                                }
+                                false => None,
+                            };
+                            if let Some(approval) = switch_to {
+                                store.set_approval(session_id, approval)?;
                             }
-                        }
-                        store.session(session_id)
+                            if let Some(risk) = risk {
+                                store.approve_always(
+                                    session_id,
+                                    action_id,
+                                    risk.as_str(),
+                                    risk.label(),
+                                )?;
+                            }
+                            store.session(session_id).map(Some)
+                        })
                     })
-                    .await;
+                    .await
+                    .map_err(AgentError::from)
+                    .and_then(|session| {
+                        session.ok_or_else(|| AgentError::Invalid(NOT_ALWAYS.to_owned()))
+                    });
                 match saved {
                     Ok(session) => Some(session),
                     Err(error) => {
@@ -477,7 +513,7 @@ impl Turns {
                                 questions.insert(action_id, Question::Open(decide));
                             }
                         });
-                        return Err(error.into());
+                        return Err(error);
                     }
                 }
             }

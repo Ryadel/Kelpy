@@ -849,20 +849,24 @@ export async function followAnswer(
   onEvent: (event: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  // The answer may take as long as `SILENCE` to begin too: a connection that died without closing never would.
-  const begun = AbortSignal.timeout(SILENCE);
+  // The answer may take as long as `SILENCE` to begin too: a connection that died without closing never would. Only
+  // its beginning: the signal of a request ends its stream too, which then has its own bound on silence.
+  const begun = new AbortController();
+  const late = setTimeout(() => begun.abort(), SILENCE);
   let response: Response;
   try {
     response = await request(`/api/sessions/${id}/answer`, {
       headers: { Accept: 'text/event-stream' },
-      signal: signal ? AbortSignal.any([signal, begun]) : begun,
+      signal: signal ? AbortSignal.any([signal, begun.signal]) : begun.signal,
     });
   } catch (reason: unknown) {
-    if (begun.aborted && !signal?.aborted) {
+    if (begun.signal.aborted && !signal?.aborted) {
       checkConnection();
       throw new Unreachable();
     }
     throw reason;
+  } finally {
+    clearTimeout(late);
   }
   await readEvents(response, onEvent, SILENCE);
 }

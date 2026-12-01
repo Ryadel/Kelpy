@@ -1477,7 +1477,24 @@ mod tests {
             agent.send(session.id, "Again", ()).await,
             Ok(Sent::Queued(_))
         ));
-        let events = collect(answer).await;
+        let mut events = Vec::new();
+        while let Some(event) = answer.next().await {
+            let next = matches!(event, ChatEvent::Started { .. });
+            events.push(event);
+            if next {
+                break;
+            }
+        }
+        // An interface that follows the answer from here shows the message it goes on after first.
+        let mut followed = agent.follow(session.id).unwrap();
+        assert!(
+            matches!(followed.next().await, Some(ChatEvent::User { message }) if message.content == "Again")
+        );
+        assert!(matches!(
+            followed.next().await,
+            Some(ChatEvent::Started { .. })
+        ));
+        events.extend(collect(answer).await);
         let ends: Vec<Status> = events
             .iter()
             .filter_map(|event| match event {
@@ -1826,6 +1843,48 @@ mod tests {
             .unwrap();
         until(&mut answer, ActionState::Denied).await;
         collect(answer).await;
+
+        // A deletion that does something else risky too asks for that.
+        call("rm third.txt; reboot");
+        let mut answer = agent
+            .send(session.id, "Remove third and restart", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        assert_eq!(waiting.risk_kind.as_deref(), Some("power"));
+        agent
+            .decide(session.id, waiting.id, false, None, false)
+            .await
+            .unwrap();
+        until(&mut answer, ActionState::Denied).await;
+        collect(answer).await;
+        assert!(dir.path().join("third.txt").exists());
+
+        // Out of Auto, "Always approve" is refused, nothing is kept, and the question stands.
+        agent.set_approval(session.id, Approval::Ask).await.unwrap();
+        call("reboot");
+        let mut answer = agent
+            .send(session.id, "Restart it", ())
+            .await
+            .unwrap()
+            .started();
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        assert!(matches!(
+            agent.decide(session.id, waiting.id, true, None, true).await,
+            Err(AgentError::Invalid(_))
+        ));
+        assert_eq!(agent.sessions().await.unwrap()[0].always_approved.len(), 1);
+        agent
+            .decide(session.id, waiting.id, false, None, false)
+            .await
+            .unwrap();
+        until(&mut answer, ActionState::Denied).await;
+        collect(answer).await;
+        agent
+            .set_approval(session.id, Approval::Auto)
+            .await
+            .unwrap();
 
         // Revoked, a deletion asks again.
         let revoked = agent.revoke_always(session.id, "deletes").await.unwrap();
