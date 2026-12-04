@@ -2,7 +2,9 @@
 //! under the same rules as the model's own calls. An action that waits for approval is asked about on the minion
 //! and, when the client can ask its user (elicitation), there too: the first answer counts. With protocol 2026-07-28
 //! the question goes back as the call's result (`input_required`), and the client calls again with the answer;
-//! before it, the minion asks the client while the call waits.
+//! before it, the minion asks the client while the call waits. A call the client gives up (cancelled, or its request
+//! gone) stops on the minion as an answer stopped there would: an action waiting is not carried out, one running is
+//! stopped.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +24,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::clients::Client;
 
@@ -49,6 +52,8 @@ const DENY: &str = "deny";
 pub struct Pending {
     since: Instant,
     result: oneshot::Receiver<CallToolResult>,
+    /// Stops the call, should the client give it up.
+    stop: CancellationToken,
 }
 
 /// What the client sends back with its answer: which call, sealed by the minion.
@@ -118,8 +123,15 @@ impl ServerHandler for Handler {
             .arguments
             .map(|arguments| serde_json::Value::Object(arguments).to_string())
             .unwrap_or_else(|| "{}".to_owned());
-        let (mut result, waited) =
-            self.start(Arc::clone(&client), request.name.to_string(), arguments);
+        // Dropped with this request, the guard stops the call: the client gave it up.
+        let stop = CancellationToken::new();
+        let giving_up = stop.clone().drop_guard();
+        let (mut result, waited) = self.start(
+            Arc::clone(&client),
+            request.name.to_string(),
+            arguments,
+            stop.clone(),
+        );
         let returns_questions = context
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
@@ -134,7 +146,11 @@ impl ServerHandler for Handler {
         tick.tick().await;
         loop {
             tokio::select! {
-                ended = &mut result => return Ok(ended.unwrap_or_else(|_| not_carried_out()).into()),
+                ended = &mut result => {
+                    giving_up.disarm();
+                    return Ok(ended.unwrap_or_else(|_| not_carried_out()).into());
+                }
+                () = context.ct.cancelled() => return Ok(given_up().into()),
                 action = async { waited.as_mut().expect("guarded").await }, if waited.is_some() => {
                     waited = None;
                     let Ok(action) = action else { continue };
@@ -143,7 +159,8 @@ impl ServerHandler for Handler {
                         continue;
                     }
                     if returns_questions {
-                        return Ok(self.question(&client, &action, result));
+                        // The call goes on while the client answers, and stops if it gives the answer up.
+                        return Ok(self.question(&client, &action, result, giving_up.disarm()));
                     }
                     let peer = context.peer.clone();
                     let params = question(&client, &action);
@@ -177,12 +194,20 @@ impl Handler {
         client: Arc<Client>,
         name: String,
         arguments: String,
+        stop: CancellationToken,
     ) -> (oneshot::Receiver<CallToolResult>, oneshot::Receiver<Action>) {
         let (give_result, result) = oneshot::channel();
         let (tell, waited) = oneshot::channel();
         let agent = Arc::clone(&self.agent);
         tokio::spawn(async move {
-            let mut conversation = Arc::clone(&client.conversation).lock_owned().await;
+            // Given up while an earlier call of the client runs: never started.
+            let mut conversation = tokio::select! {
+                conversation = Arc::clone(&client.conversation).lock_owned() => conversation,
+                () = stop.cancelled() => {
+                    let _ = give_result.send(given_up());
+                    return;
+                }
+            };
             let mut tell = Some(tell);
             let mut ended = None;
             for attempt in 0..2 {
@@ -197,12 +222,27 @@ impl Handler {
                     },
                 };
                 let (waiting, waited) = oneshot::channel();
-                let call = agent.minion_call(
-                    session_id,
-                    &client.label,
-                    (&name, arguments.clone()),
-                    waiting,
-                );
+                let call = async {
+                    let call = agent.minion_call(
+                        session_id,
+                        &client.label,
+                        (&name, arguments.clone()),
+                        waiting,
+                    );
+                    tokio::pin!(call);
+                    let mut stopped = false;
+                    loop {
+                        tokio::select! {
+                            // First: polled once, the call is under way in its conversation, and can be stopped.
+                            biased;
+                            called = &mut call => break called,
+                            () = stop.cancelled(), if !stopped => {
+                                stopped = true;
+                                agent.cancel(session_id);
+                            }
+                        }
+                    }
+                };
                 let forward = async {
                     if let (Ok(action), Some(tell)) = (waited.await, tell.take()) {
                         let _ = tell.send(action);
@@ -244,6 +284,7 @@ impl Handler {
         client: &Client,
         action: &Action,
         result: oneshot::Receiver<CallToolResult>,
+        stop: CancellationToken,
     ) -> CallToolResponse {
         static PENDING: AtomicU64 = AtomicU64::new(0);
         let pending = PENDING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -270,6 +311,7 @@ impl Handler {
                 Pending {
                     since: Instant::now(),
                     result,
+                    stop,
                 },
             );
         }
@@ -312,12 +354,17 @@ impl Handler {
                 .await;
         }
         let progress = Progress::new(context);
+        let giving_up = pending.stop.drop_guard();
         let mut result = pending.result;
         let mut tick = tokio::time::interval(PROGRESS_EVERY);
         tick.tick().await;
         loop {
             tokio::select! {
-                ended = &mut result => return ended.unwrap_or_else(|_| not_carried_out()),
+                ended = &mut result => {
+                    giving_up.disarm();
+                    return ended.unwrap_or_else(|_| not_carried_out());
+                }
+                () = context.ct.cancelled() => return given_up(),
                 _ = tick.tick() => progress.tell().await,
             }
         }
@@ -449,6 +496,13 @@ impl Progress {
             .with_message("still going: it may be waiting for approval on the minion");
         let _ = self.peer.notify_progress(param).await;
     }
+}
+
+/// The result of a call the client gave up: stopped on the minion.
+fn given_up() -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(
+        "the call was cancelled: it stopped on the minion",
+    )])
 }
 
 fn not_carried_out() -> CallToolResult {

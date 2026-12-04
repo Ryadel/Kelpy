@@ -1131,6 +1131,9 @@ export interface MinionView {
 
 export const fetchMinion = () => json<MinionView | null>('/api/minion');
 
+/** A new token for Minion mode, kept for the next starts too: the clients connected are dropped. */
+export const renewMinionToken = () => json<MinionView | null>('/api/minion/token', { method: 'POST' });
+
 /** Turns Minion mode on (closing after an hour without calls) or off. */
 export const setMinion = (on: boolean) =>
   json<MinionView | null>('/api/minion', { method: 'POST', body: JSON.stringify({ on }) });

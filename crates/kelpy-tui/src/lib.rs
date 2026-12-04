@@ -527,6 +527,9 @@ impl Runner {
             Effect::LoadMinion => {
                 self.spawn(async move { Ok(Update::Minion(api.minion().await?)) })
             }
+            Effect::RenewMinionToken => {
+                self.spawn(async move { Ok(Update::Minion(api.renew_minion_token().await?)) })
+            }
             Effect::SetMinion(on) => {
                 self.spawn(async move { Ok(Update::Minion(api.set_minion(on).await?)) })
             }

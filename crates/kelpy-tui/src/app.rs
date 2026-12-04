@@ -31,6 +31,8 @@ pub enum Effect {
     LoadMinion,
     /// Turns Minion mode on or off, for every interface.
     SetMinion(bool),
+    /// Replaces Minion mode's token: the clients connected are dropped.
+    RenewMinionToken,
     DecideConnection {
         id: u64,
         allow: bool,
@@ -622,6 +624,9 @@ impl App {
             KeyCode::Char('y') if control => self.decide(true),
             KeyCode::Char('n') if control => self.decide(false),
             KeyCode::Enter => vec![Effect::SetMinion(self.minion.is_none())],
+            KeyCode::Char('n') if self.minion.is_some() && !control => {
+                vec![Effect::RenewMinionToken]
+            }
             KeyCode::Esc | KeyCode::F(7) => {
                 self.minion_window = false;
                 Vec::new()
@@ -1483,6 +1488,7 @@ pub(crate) mod tests {
             idle_close: Some(3600),
             allowed: Vec::new(),
         })));
+        assert_eq!(app.key(key(KeyCode::Char('n'))), [Effect::RenewMinionToken]);
         assert_eq!(app.key(key(KeyCode::Enter)), [Effect::SetMinion(false)]);
         // A client asking meanwhile is decided from the window too; typing goes nowhere.
         app.apply(Update::Connections(vec![Connection {

@@ -1394,6 +1394,23 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
         .unwrap();
     assert!(pem.starts_with(b"-----BEGIN CERTIFICATE-----"));
 
+    // A new token, shown at once.
+    let renewed = json_body(
+        call(
+            &app,
+            authorized(Request::post("/api/minion/token"), &auth),
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_ne!(renewed["token"], on["token"]);
+    assert_eq!(renewed["token"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["token"],
+        renewed["token"]
+    );
+
     let (request, body) = set(false);
     assert_eq!(
         json_body(call(&app, request, body).await).await,
@@ -1407,5 +1424,5 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 2);
+    assert_eq!(seen, 3);
 }

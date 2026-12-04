@@ -1055,7 +1055,7 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
     } else if app.minion_window {
         Line::styled(
             if app.minion.is_some() {
-                " Enter turn Minion mode off · Esc close"
+                " Enter turn Minion mode off · n new token · Esc close"
             } else {
                 " Enter turn Minion mode on · Esc close"
             },
@@ -1337,7 +1337,7 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
     lines.push(Line::default());
     lines.push(Line::styled(
         "Each client sends the token as Authorization: Bearer <token>, and waits for your approval here or in the \
-         Web UI.",
+         Web UI. The token is the same at every start: n replaces it, and the clients connected are dropped.",
         dim,
     ));
     if let Some(idle) = minion.idle_close {

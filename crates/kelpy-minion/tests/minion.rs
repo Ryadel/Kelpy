@@ -164,8 +164,7 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     let allowing = allow_all(&agent);
     let transport = StreamableHttpClientTransport::with_client(
         http,
-        StreamableHttpClientTransportConfig::with_uri(url.as_str())
-            .auth_header(minion.token.clone()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
     let service = ().serve(transport).await.unwrap();
     let tools = service.list_all_tools().await.unwrap();
@@ -216,7 +215,7 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     // A browser page is refused by its Origin, token or not.
     let from_a_page = client(&minion)
         .post(&url)
-        .bearer_auth(&minion.token)
+        .bearer_auth(minion.token())
         .header("Origin", "https://example.com")
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
@@ -252,8 +251,7 @@ async fn a_client_from_an_allowed_address_connects_without_asking_but_with_the_t
     // Nobody allows it: it is let in by its address, listed and logged as such.
     let transport = StreamableHttpClientTransport::with_client(
         http,
-        StreamableHttpClientTransportConfig::with_uri(url.as_str())
-            .auth_header(minion.token.clone()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
     let service = tokio::time::timeout(Duration::from_secs(10), ().serve(transport))
         .await
@@ -289,7 +287,7 @@ async fn a_refused_client_stays_refused_and_a_quiet_minion_closes() {
     };
     let send = || {
         http.post(&url)
-            .bearer_auth(&minion.token)
+            .bearer_auth(minion.token())
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -323,8 +321,7 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
     };
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str())
-            .auth_header(minion.token.clone()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
     let service = user.clone().serve(transport).await.unwrap();
 
@@ -384,4 +381,100 @@ async fn a_client_on_2026_07_28_is_asked_with_the_result_and_answers_by_calling_
 async fn a_client_before_2026_07_28_is_asked_while_the_call_waits() {
     asked_of_the_client(ProtocolVersion::V_2025_11_25, "approve_auto").await;
     asked_of_the_client(ProtocolVersion::V_2025_06_18, "deny").await;
+}
+
+#[tokio::test]
+async fn a_call_the_client_gives_up_stops_on_the_minion() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    let url = minion.url("localhost");
+    let allowing = allow_all(&agent);
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+    );
+    let service = ().serve(transport).await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let arguments = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let params = CallToolRequestParams::new("list_directory")
+        .with_arguments(arguments.as_object().unwrap().clone());
+
+    // Nobody approves on the minion: the client gives the call up (as Esc does) once it waits.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let call = service.call_tool(params.clone());
+        tokio::select! {
+            called = call => panic!("decided without anyone: {called:?}"),
+            () = async {
+                while agent.waiting().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("the call waits on the minion");
+
+    // Stopped on the minion: not carried out, and nothing waits any more.
+    let session = agent
+        .sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.title.starts_with("Minion: "))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let messages = agent.messages(session.id).await.unwrap();
+            if messages[1].actions[0].state == ActionState::Failed && agent.waiting().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the call stops on the minion");
+
+    // The client's conversation is free for its next call.
+    let approving = approve_all(&agent);
+    let result = tokio::time::timeout(Duration::from_secs(20), service.call_tool(params))
+        .await
+        .expect("the next call runs")
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+
+    approving.abort();
+    allowing.abort();
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let first = minion(&dir, &agent, None).await;
+    let token = first.token();
+    assert_eq!(token.len(), 64);
+    assert!(first.stop(Duration::from_secs(5)).await);
+    let second = minion(&dir, &agent, None).await;
+    assert_eq!(second.token(), token);
+
+    // Renewed: the old one no longer lets anyone in, and the next start keeps the new one.
+    let renewed = second.renew_token().unwrap();
+    assert_ne!(renewed, token);
+    let (url, http) = (second.url("127.0.0.1"), client(&second));
+    let with_old = http
+        .post(&url)
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(with_old.status(), 401);
+    assert!(second.stop(Duration::from_secs(5)).await);
+    let third = minion(&dir, &agent, None).await;
+    assert_eq!(third.token(), renewed);
+    assert!(third.stop(Duration::from_secs(5)).await);
 }

@@ -17,6 +17,9 @@ the install scripts and the signed checksums. Versions follow [Semantic Versioni
   in it are signed with its name. The certificate comes from a CA of the minion's own, to download and trust once,
   or is yours with `--minion-cert` and `--minion-key`. Turned on from the Web UI or the terminal UI, it closes after
   an hour without calls.
+  The token stays the same from one start to the next, kept in `data/minion-token`: *New token* in the Web UI, or
+  `n` in the terminal UI's window, replaces it and drops the clients connected. A call the client cancels (Esc in
+  Claude Code) stops here too: an action waiting is not carried out, one running is stopped.
   Serving as a minion, Kelpy does not open the AI setup by itself: a minion needs no AI.
 - **Approvals waiting in another conversation**: an action that waits for approval in a conversation not open now
   shows. In the Web UI, a dot marks it in the list and a notice opens it. In the terminal UI, the last row names it

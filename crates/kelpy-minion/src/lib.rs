@@ -10,9 +10,9 @@ mod switch;
 pub mod tls;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -21,9 +21,10 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
-use kelpy_common::unix_now;
+use kelpy_common::{lock, unix_now};
 use kelpy_core::agent::Agent;
 use kelpy_core::connections::Connections;
+use kelpy_core::private_file;
 use rmcp::model::RequestStateCodec;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -44,6 +45,9 @@ pub type Busy = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
 
 /// The port Minion mode listens on, unless told another: fixed, so that a firewall can let only it through.
 pub const DEFAULT_PORT: u16 = 7439;
+
+/// Where the token is kept between starts, readable by the owner only: the clients' configurations hold it.
+const TOKEN_FILE: &str = "minion-token";
 
 /// The path MCP is served at.
 pub const MCP_PATH: &str = "/mcp";
@@ -93,8 +97,6 @@ pub struct MinionOptions {
 /// A minion serving, until stopped.
 pub struct Minion {
     pub port: u16,
-    /// What each client must send, as `Authorization: Bearer <token>`.
-    pub token: String,
     /// The certificate's fingerprint: of the minion's CA, or of the owner's certificate.
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
@@ -104,9 +106,25 @@ pub struct Minion {
     stop: CancellationToken,
     tasks: TaskTracker,
     clients: Arc<Clients>,
+    shared: Arc<Shared>,
+    data_dir: PathBuf,
 }
 
 impl Minion {
+    /// What each client must send, as `Authorization: Bearer <token>`: the same from one start to the next.
+    pub fn token(&self) -> String {
+        lock(&self.shared.token).clone()
+    }
+
+    /// Replaces the token with a new one, kept for the next starts too: the clients are dropped, and those that
+    /// connect again with the new token are asked about again.
+    pub fn renew_token(&self) -> Result<String, MinionError> {
+        let token = new_token(&self.data_dir)?;
+        *lock(&self.shared.token) = token.clone();
+        self.clients.clear();
+        Ok(token)
+    }
+
     /// The address clients connect to, through `name`, one of [`Minion::names`].
     pub fn url(&self, name: &str) -> String {
         let host = match name.parse::<IpAddr>() {
@@ -134,7 +152,7 @@ impl Minion {
 
 /// Shared by the requests of one minion.
 struct Shared {
-    token: String,
+    token: Mutex<String>,
     busy_kelpy: Busy,
     clients: Arc<Clients>,
     /// When the last request came, in Unix seconds, and how many are under way: the idle close waits for both.
@@ -170,9 +188,8 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         tasks.clone(),
         stop.clone(),
     ));
-    let token = token();
     let shared = Arc::new(Shared {
-        token: token.clone(),
+        token: Mutex::new(stored_token(&options.data_dir)?),
         busy_kelpy: Arc::clone(&options.busy),
         clients: Arc::clone(&clients),
         last: AtomicI64::new(unix_now()),
@@ -262,7 +279,6 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
     }
     Ok(Minion {
         port,
-        token,
         fingerprint: certificate.fingerprint,
         ca_pem: certificate.ca_pem,
         names: if certificate.names.is_empty() {
@@ -273,6 +289,8 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         stop,
         tasks,
         clients,
+        shared,
+        data_dir: options.data_dir,
     })
 }
 
@@ -286,7 +304,8 @@ async fn admit(State(shared): State<Arc<Shared>>, mut request: Request, next: Ne
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
-    if !bool::from(sent.as_bytes().ct_eq(shared.token.as_bytes())) {
+    let token = lock(&shared.token).clone();
+    if !bool::from(sent.as_bytes().ct_eq(token.as_bytes())) {
         return (
             StatusCode::UNAUTHORIZED,
             "Send the minion's token as Authorization: Bearer <token>. It is shown where the minion was turned on.",
@@ -328,9 +347,23 @@ async fn admit(State(shared): State<Arc<Shared>>, mut request: Request, next: Ne
     response
 }
 
-/// A new token: 32 random bytes as hex.
-fn token() -> String {
+/// The token kept in `data_dir`: made and kept there if missing, or if what is there is not one.
+fn stored_token(data_dir: &Path) -> Result<String, MinionError> {
+    if let Ok(kept) = std::fs::read_to_string(data_dir.join(TOKEN_FILE)) {
+        let kept = kept.trim();
+        if kept.len() == 64 && kept.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(kept.to_owned());
+        }
+    }
+    new_token(data_dir)
+}
+
+/// A new token, 32 random bytes as hex, kept in `data_dir` in place of the one before.
+fn new_token(data_dir: &Path) -> Result<String, MinionError> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).expect("the system's random source works");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    std::fs::create_dir_all(data_dir)?;
+    private_file::write(&data_dir.join(TOKEN_FILE), token.as_bytes())?;
+    Ok(token)
 }

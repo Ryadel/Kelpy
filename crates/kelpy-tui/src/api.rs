@@ -135,6 +135,13 @@ impl Api {
             .await
     }
 
+    /// A new token for Minion mode, kept for the next starts too: the clients connected are dropped.
+    pub(crate) async fn renew_minion_token(&self) -> Result<Option<Minion>, ClientError> {
+        self.0
+            .send(Method::POST, "/api/minion/token", &json!({}))
+            .await
+    }
+
     pub(crate) async fn cancel(&self, session: i64) -> Result<(), ClientError> {
         let path = format!("/api/sessions/{session}/cancel");
         self.0.act(Method::POST, &path, None::<&()>).await

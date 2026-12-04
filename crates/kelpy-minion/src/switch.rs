@@ -94,7 +94,7 @@ impl Switch {
         );
         let view = MinionView {
             port: minion.port,
-            token: minion.token.clone(),
+            token: minion.token(),
             fingerprint: minion.fingerprint.clone(),
             ca_pem: minion.ca_pem.clone(),
             urls: minion.names.iter().map(|name| minion.url(name)).collect(),
@@ -123,6 +123,24 @@ impl Switch {
                 switch.changed();
             }
         });
+        Ok(view)
+    }
+
+    /// Replaces the token with a new one, kept for the next starts: the clients connected are dropped. Off, the next
+    /// start uses the new one.
+    pub async fn renew_token(&self) -> Result<Option<MinionView>, MinionError> {
+        let current = self.current.lock().await;
+        let Some(minion) = current.as_ref() else {
+            crate::new_token(&self.options.data_dir)?;
+            return Ok(None);
+        };
+        let token = minion.renew_token()?;
+        let view = lock(&self.shown).as_mut().map(|view| {
+            view.token = token;
+            view.clone()
+        });
+        drop(current);
+        self.changed();
         Ok(view)
     }
 

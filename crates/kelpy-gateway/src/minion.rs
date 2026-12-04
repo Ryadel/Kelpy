@@ -5,6 +5,7 @@
 //! | `GET /api/minion` | Minion mode, if on: port, addresses, token, certificate fingerprint |
 //! | `POST /api/minion` | `{ "on": true }` turns it on (closing after 1 h without calls), `{ "on": false }` off |
 //! | `GET /api/minion/ca.pem` | the minion's CA, for clients to trust |
+//! | `POST /api/minion/token` | a new token, kept for the next starts too; the clients connected are dropped |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,7 @@ pub fn routes() -> Router<Arc<Switch>> {
     Router::new()
         .route("/api/minion", get(view).post(set))
         .route("/api/minion/ca.pem", get(ca))
+        .route("/api/minion/token", axum::routing::post(renew_token))
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,17 @@ async fn set(State(switch): State<Arc<Switch>>, Json(set): Json<Set>) -> Respons
             StatusCode::CONFLICT,
             "minion_not_started",
             format!("Minion mode could not start: {failure}"),
+        ),
+    }
+}
+
+async fn renew_token(State(switch): State<Arc<Switch>>) -> Response {
+    match switch.renew_token().await {
+        Ok(view) => Json(view).into_response(),
+        Err(failure) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "minion_token_not_renewed",
+            format!("The token could not be replaced: {failure}"),
         ),
     }
 }

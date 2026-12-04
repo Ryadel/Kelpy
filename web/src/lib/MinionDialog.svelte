@@ -6,7 +6,7 @@
   import * as Alert from '$lib/components/ui/alert';
   import { Button } from '$lib/components/ui/button';
   import * as Dialog from '$lib/components/ui/dialog';
-  import { describe, fetchConnections, setMinion, type MinionView, type RemoteConnection } from './api';
+  import { describe, fetchConnections, renewMinionToken, setMinion, type MinionView, type RemoteConnection } from './api';
   import { copyText } from './clipboard';
   import { download } from './download';
 
@@ -69,6 +69,18 @@
     }
   }
 
+  async function renew() {
+    busy = true;
+    error = null;
+    try {
+      onChanged(await renewMinionToken());
+    } catch (reason: unknown) {
+      error = describe(reason);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function copy(what: string, text: string) {
     if (await copyText(text)) {
       copied = what;
@@ -124,7 +136,17 @@
               {shownToken ? 'Hide' : 'Show'}
             </Button>
             {@render copyButton('token', minion.token)}
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              title="Replace the token: the clients connected are dropped, and need the new one"
+              onclick={renew}
+            >
+              New token
+            </Button>
           </div>
+          <p class="text-muted-foreground text-xs">The same at every start, until you replace it.</p>
         </div>
         <div class="grid min-w-0 gap-1">
           <span class="text-muted-foreground text-xs font-medium">Certificate</span>
