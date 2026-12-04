@@ -888,6 +888,7 @@ async fn a_conversation_streams_its_answer_and_keeps_it() {
     assert_eq!(listed[0]["title"], "Install nginx");
     // The answer has ended.
     assert_eq!(listed[0]["running"], false);
+    assert_eq!(listed[0]["waiting"], false);
 
     let delete = json_request(Method::DELETE, &format!("/api/sessions/{id}"), &auth);
     assert_eq!(

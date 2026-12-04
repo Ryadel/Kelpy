@@ -65,6 +65,11 @@ pub enum Event {
     SuggestionsChanged {
         enabled: bool,
     },
+    /// The conversations with an action waiting for approval changed: `sessions` are those waiting now. The
+    /// interfaces point to them, open or not.
+    ApprovalsWaiting {
+        sessions: Vec<i64>,
+    },
     /// An operation the administrator asked for started or ended: it is not part of an answer.
     ActionChanged {
         session_id: i64,
@@ -104,6 +109,7 @@ impl Event {
             Self::QueueChanged { .. } => "queue_changed",
             Self::Suggestion { .. } => "suggestion",
             Self::SuggestionsChanged { .. } => "suggestions_changed",
+            Self::ApprovalsWaiting { .. } => "approvals_waiting",
             Self::ActionChanged { .. } => "action_changed",
             Self::DifferencesChanged => "differences_changed",
             Self::SecretsChanged => "secrets_changed",

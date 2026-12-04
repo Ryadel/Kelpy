@@ -6,6 +6,15 @@ use serde_json::json;
 
 use crate::model::{Connections, Conversation, Minion, ProviderInfo, Session};
 
+/// A conversation as listed, with whether an action of it waits for approval.
+#[derive(serde::Deserialize)]
+struct Listed {
+    #[serde(flatten)]
+    session: Session,
+    #[serde(default)]
+    waiting: bool,
+}
+
 #[derive(serde::Deserialize)]
 struct Suggestions {
     enabled: bool,
@@ -47,8 +56,18 @@ impl Api {
         Ok(setting.enabled)
     }
 
-    pub(crate) async fn sessions(&self) -> Result<Vec<Session>, ClientError> {
-        self.0.get("/api/sessions").await
+    /// The conversations, and those with an action waiting for approval.
+    pub(crate) async fn sessions(&self) -> Result<(Vec<Session>, Vec<i64>), ClientError> {
+        let listed: Vec<Listed> = self.0.get("/api/sessions").await?;
+        let waiting = listed
+            .iter()
+            .filter(|listed| listed.waiting)
+            .map(|listed| listed.session.id)
+            .collect();
+        Ok((
+            listed.into_iter().map(|listed| listed.session).collect(),
+            waiting,
+        ))
     }
 
     pub(crate) async fn conversation(&self, id: i64) -> Result<Conversation, ClientError> {

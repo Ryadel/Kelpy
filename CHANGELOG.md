@@ -17,6 +17,10 @@ the install scripts and the signed checksums. Versions follow [Semantic Versioni
   in it are signed with its name. The certificate comes from a CA of the minion's own, to download and trust once,
   or is yours with `--minion-cert` and `--minion-key`. Turned on from the Web UI or the terminal UI, it closes after
   an hour without calls.
+  Serving as a minion, Kelpy does not open the AI setup by itself: a minion needs no AI.
+- **Approvals waiting in another conversation**: an action that waits for approval in a conversation not open now
+  shows. In the Web UI, a dot marks it in the list and a notice opens it. In the terminal UI, the last row names it
+  (Ctrl+R to open it) and the list marks it with `!`.
 - **`--port`** sets the Web UI's port for one start, in place of the one in `config.toml`. Without either, Kelpy
   takes the port of the last start, or one the system chooses.
 

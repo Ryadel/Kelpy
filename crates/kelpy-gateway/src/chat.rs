@@ -133,21 +133,25 @@ async fn provider_models(
     }
 }
 
-/// A conversation as listed: with whether an answer is being written in it.
+/// A conversation as listed: with whether an answer is being written in it, and whether an action of it waits for
+/// approval.
 #[derive(Serialize)]
 struct Listed {
     #[serde(flatten)]
     session: Session,
     running: bool,
+    waiting: bool,
 }
 
 async fn sessions(State(state): State<ChatState>) -> Response {
     match state.agent.sessions().await {
         Ok(sessions) => {
+            let waiting = state.agent.waiting();
             let listed: Vec<Listed> = sessions
                 .into_iter()
                 .map(|session| Listed {
                     running: state.agent.is_running(session.id),
+                    waiting: waiting.binary_search(&session.id).is_ok(),
                     session,
                 })
                 .collect();

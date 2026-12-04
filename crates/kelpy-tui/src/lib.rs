@@ -512,10 +512,9 @@ impl Runner {
                 call,
             } => self.setup(setup, ticket, call),
             Effect::LoadSessions(listing) => self.spawn(async move {
-                Ok(Update::Sessions {
-                    listing,
-                    sessions: api.sessions().await?,
-                })
+                let (sessions, waiting) = api.sessions().await?;
+                let _ = updates.send(Update::Waiting(waiting)).await;
+                Ok(Update::Sessions { listing, sessions })
             }),
             Effect::LoadSuggestions => {
                 self.spawn(async move { Ok(Update::Suggestions(api.suggestions().await?)) })

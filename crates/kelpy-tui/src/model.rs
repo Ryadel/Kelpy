@@ -95,6 +95,10 @@ pub enum RuntimeEvent {
     ConnectionsChanged,
     /// Minion mode was turned on or off, or closed by itself.
     MinionChanged,
+    /// The conversations with an action waiting for approval, now.
+    ApprovalsWaiting {
+        sessions: Vec<i64>,
+    },
     Resync,
     Stopping,
     /// Changes the terminal UI does not show, such as the secrets or the administrator's own operations.

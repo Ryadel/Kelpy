@@ -20,9 +20,11 @@
     onDeleted: (id: number) => void;
     /** The list is still being read: empty does not mean there are none. */
     loading?: boolean;
+    /** The conversations with an action waiting for approval. */
+    waiting?: number[];
   }
 
-  let { sessions, selected, onSelect, onCreate, onRenamed, onDeleted, loading = false }: Props = $props();
+  let { sessions, selected, onSelect, onCreate, onRenamed, onDeleted, loading = false, waiting = [] }: Props = $props();
 
   // The day is read when the list changes, which happens after every answer.
   const groups = $derived(groupByDate(sessions, new Date()));
@@ -91,7 +93,12 @@
               aria-current={session.id === selected ? 'page' : undefined}
               onclick={() => onSelect(session.id)}
             >
-              {session.title}
+              {#if waiting.includes(session.id)}
+                <span
+                  class="bg-amber-500 mr-1.5 inline-block size-2 rounded-full align-middle"
+                  title="An action waits for your approval"
+                ></span><span class="sr-only">Waits for your approval: </span>
+              {/if}{session.title}
             </button>
             <!-- Without a mouse to hover with, the actions stay visible. -->
             <div

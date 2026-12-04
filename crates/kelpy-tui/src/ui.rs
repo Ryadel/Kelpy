@@ -1026,6 +1026,22 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             " Stop Kelpy? Answers being written are stopped and kept as interrupted. y: stop · any other key: cancel",
             Style::new().fg(theme.warn()).bold(),
         )
+    } else if let Some(session) = app.waiting_elsewhere().filter(|_| {
+        app.focus != Focus::Conversations
+            && app.setup.is_none()
+            && !app.minion_window
+            && app.always_list.is_none()
+    }) {
+        Line::styled(
+            format!(
+                " An action waits for your approval in \"{}\": Ctrl+R to open it",
+                session.title
+            ),
+            Style::new()
+                .fg(theme.on_chip())
+                .bg(theme.warn_chip())
+                .bold(),
+        )
     } else if let Some(notice) = &app.notice {
         Line::styled(
             format!(" {}", unquoted(notice)),
@@ -1141,7 +1157,9 @@ fn conversations(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         Style::new().fg(theme.accent()),
     ))];
     items.extend(app.sessions.iter().map(|session| {
-        let marker = if app.answering.contains(&session.id) {
+        let marker = if app.waiting_approval.contains(&session.id) {
+            "! "
+        } else if app.answering.contains(&session.id) {
             "• "
         } else {
             "  "

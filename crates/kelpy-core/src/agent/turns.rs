@@ -581,6 +581,18 @@ impl Turns {
         lock(&self.answers).running.contains_key(&session_id)
     }
 
+    /// The conversations with an action waiting for approval, in order.
+    pub(super) fn waiting(&self) -> Vec<i64> {
+        let mut waiting: Vec<i64> = lock(&self.answers)
+            .running
+            .iter()
+            .filter(|(_, running)| !running.questions.is_empty())
+            .map(|(&session_id, _)| session_id)
+            .collect();
+        waiting.sort_unstable();
+        waiting
+    }
+
     pub(super) fn cancel(&self, session_id: i64) -> bool {
         lock(&self.answers)
             .running

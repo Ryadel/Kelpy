@@ -13,6 +13,7 @@
   import NetworkIcon from '@lucide/svelte/icons/network';
   import ShieldCheckIcon from '@lucide/svelte/icons/shield-check';
   import XIcon from '@lucide/svelte/icons/x';
+  import BellRingIcon from '@lucide/svelte/icons/bell-ring';
   import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
   import SquarePenIcon from '@lucide/svelte/icons/square-pen';
   import SquareTerminalIcon from '@lucide/svelte/icons/square-terminal';
@@ -96,6 +97,14 @@
   let stopOpen = $state(false);
   /** Shown once after the page reloaded onto the Kelpy restarted as administrator. */
   let restartedNotice = $state(false);
+  /** The conversations with an action waiting for approval. */
+  let waiting = $state<number[]>([]);
+  /** The waiting ones the notice was closed for: it shows again when another starts waiting. */
+  let waitingDismissed = $state<number[]>([]);
+  /** The conversations waiting, other than the one open, that the notice points to. */
+  const waitingElsewhere = $derived(
+    waiting.filter((id) => id !== selected && !waitingDismissed.includes(id) && sessions.some((session) => session.id === id)),
+  );
   let secretsOpen = $state(false);
   let filesOpen = $state(false);
   /** Count the changes Kelpy announced, for the open dialog to read them again. */
@@ -199,7 +208,7 @@
       runtime.status = loadedStatus;
       provider = loadedProvider;
       void refreshSuggestions();
-      void refreshMinion();
+      const minionRead = refreshMinion();
       view = { kind: 'ready' };
       void list(listing, events.stop);
       await refreshElevation();
@@ -212,7 +221,9 @@
         await finishChatGpt(callback);
       } else if (!provider.configured || provider.needs) {
         // First visit, or a sign-in or key lost when Kelpy stopped: ask for it before the first message, not after.
-        providerOpen = true;
+        // Not while Kelpy serves as a minion, which needs no AI.
+        await minionRead;
+        if (!minion) providerOpen = true;
       }
     } catch (reason: unknown) {
       if (stopEvents !== events.stop) return;
@@ -228,6 +239,7 @@
   /** Puts the conversations read in the list; the first time, opens the most recent unless the user chose meanwhile. */
   function listedNow(fetched: Session[]) {
     sessions = merged(sessions, fetched);
+    waiting = fetched.filter((session) => session.waiting).map((session) => session.id);
     if (!listed && !picked) selected ??= sessions[0]?.id ?? null;
     listed = true;
   }
@@ -352,6 +364,10 @@
       case 'minion_changed':
         void refreshMinion();
         break;
+      case 'approvals_waiting':
+        waiting = event.sessions;
+        waitingDismissed = waitingDismissed.filter((id) => event.sessions.includes(id));
+        break;
       case 'resync':
         void catchUp();
         break;
@@ -467,7 +483,7 @@
           </Button>
         </div>
         <div class="min-h-0 flex-1">
-          <Sessions {sessions} {selected} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
+          <Sessions {sessions} {selected} {waiting} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
         </div>
         {#if status}
           <p class="text-muted-foreground truncate border-t px-4 py-2.5 text-xs" title={status.home}>
@@ -718,6 +734,30 @@
   <ConnectionDialog changes={connectionsChanges} />
   <MinionDialog bind:open={minionOpen} {minion} changes={connectionsChanges} onChanged={(view) => (minion = view)} />
   <RestartDialog />
+  {#if waitingElsewhere.length > 0}
+    {@const first = sessions.find((session) => session.id === waitingElsewhere[0])}
+    <div
+      role="status"
+      class="bg-popover fixed top-16 right-4 z-50 flex max-w-sm gap-3 rounded-xl border p-4 shadow-lg"
+    >
+      <BellRingIcon class="mt-0.5 text-amber-600 dark:text-amber-400 size-5 shrink-0" />
+      <div class="min-w-0">
+        <p class="font-medium">
+          {waitingElsewhere.length === 1 ? 'An action waits for your approval' : `Actions wait for your approval in ${waitingElsewhere.length} conversations`}
+        </p>
+        <p class="text-muted-foreground mt-1 truncate text-sm">In “{first?.title}”.</p>
+        <Button size="sm" class="mt-2" onclick={() => select(waitingElsewhere[0])}>Open</Button>
+      </div>
+      <button
+        type="button"
+        aria-label="Close"
+        onclick={() => (waitingDismissed = [...waitingDismissed, ...waitingElsewhere])}
+        class="text-muted-foreground hover:bg-muted hover:text-foreground -mt-1 -mr-1 inline-flex size-7 shrink-0 items-center justify-center rounded-md"
+      >
+        <XIcon class="size-4" />
+      </button>
+    </div>
+  {/if}
   {#if restartedNotice}
     <div
       role="status"
@@ -744,7 +784,7 @@
     <Dialog.Content class="bg-sidebar flex h-[80dvh] flex-col gap-0 p-0">
       <Dialog.Title class="sr-only">Conversations</Dialog.Title>
       <div class="min-h-0 flex-1 pt-12">
-        <Sessions {sessions} {selected} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
+        <Sessions {sessions} {selected} {waiting} loading={!listed} onSelect={select} onCreate={() => select(null)} onRenamed={keep} onDeleted={forget} />
       </div>
     </Dialog.Content>
   </Dialog.Root>

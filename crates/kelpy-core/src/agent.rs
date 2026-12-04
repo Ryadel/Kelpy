@@ -592,6 +592,11 @@ impl Agent {
         self.turns.is_running(session_id)
     }
 
+    /// The conversations with an action waiting for approval, in order.
+    pub fn waiting(&self) -> Vec<i64> {
+        self.turns.waiting()
+    }
+
     /// Stops the answer being written in a conversation. Returns whether there was one.
     pub fn cancel(&self, session_id: i64) -> bool {
         self.turns.cancel(session_id)
@@ -2291,6 +2296,7 @@ mod tests {
                 if let Some(approve) = approve {
                     let action = waited.await.unwrap();
                     assert_eq!(action.tool, name);
+                    assert_eq!(agent.waiting(), [conversation]);
                     agent
                         .decide(conversation, action.id, approve, None, false)
                         .await
@@ -2317,16 +2323,23 @@ mod tests {
         assert_eq!(messages[1].status, Status::Complete);
         assert_eq!(messages[1].actions.len(), 1);
         assert!(chat_requests(&server).is_empty());
+        assert!(agent.waiting().is_empty());
         let mut seen = Vec::new();
+        let mut told = Vec::new();
         while let Ok(Some(event)) =
             tokio::time::timeout(Duration::from_millis(100), events.next()).await
         {
             seen.push(event.name());
+            if let Event::ApprovalsWaiting { sessions } = event {
+                told.push(sessions);
+            }
         }
         assert!(
             seen.contains(&"answer_started") && seen.contains(&"answer_ended"),
             "{seen:?}"
         );
+        // The interfaces are told the conversation waits, then that none does.
+        assert_eq!(told, [vec![conversation], vec![]]);
 
         // Denied, it does not run.
         let arguments = json!({ "reason": "Files", "path": folder.path() }).to_string();

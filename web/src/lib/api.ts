@@ -36,6 +36,8 @@ export interface Session extends Modes {
   revision: number;
   /** The kinds of risk approved for every command of the conversation ("Always approve"), oldest first. */
   always_approved?: AlwaysApproved[];
+  /** In the list read: whether an action of the conversation waits for approval. Events keep it current. */
+  waiting?: boolean;
 }
 
 /**
@@ -378,6 +380,8 @@ export type RuntimeEvent =
   | { type: 'queue_changed'; session_id: number; queued: QueuedMessage[]; returned: QueuedMessage[] }
   /** An operation the administrator asked for started or ended. */
   | { type: 'action_changed'; session_id: number; action: Action }
+  /** The conversations with an action waiting for approval, now. */
+  | { type: 'approvals_waiting'; sessions: number[] }
   /** Changes made outside Kelpy were found or settled: read them again. */
   | { type: 'differences_changed' }
   /** The secrets or the vault changed: read them again. */

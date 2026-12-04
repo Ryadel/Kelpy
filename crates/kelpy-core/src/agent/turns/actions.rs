@@ -392,6 +392,9 @@ impl Turns {
     /// Waits for the administrator's decision on the action `action_id` of the answer in `session_id`.
     async fn approval(&self, session_id: i64, action_id: i64, stop: &CancellationToken) -> Decided {
         let deadline = tokio::time::Instant::now() + APPROVAL_TIME;
+        // The interfaces are told the conversations waiting now, and again once this wait ends, however it ends.
+        let _told = TellWaiting(self);
+        let mut first = true;
         loop {
             let (decide, mut decision) = oneshot::channel();
             let asked = self.questions(session_id, |questions| {
@@ -399,6 +402,9 @@ impl Turns {
             });
             if asked.is_none() {
                 return Decided::Stopped;
+            }
+            if std::mem::take(&mut first) {
+                self.tell_waiting();
             }
             let ended = tokio::select! {
                 decision = &mut decision => match decision {
@@ -551,6 +557,13 @@ impl Turns {
         });
     }
 
+    /// Tells the interfaces which conversations have an action waiting for approval.
+    fn tell_waiting(&self) {
+        self.events.publish(Event::ApprovalsWaiting {
+            sessions: self.waiting(),
+        });
+    }
+
     /// Runs `work` on the questions of the answer being written in `session_id`, if there is one.
     fn questions<T>(
         &self,
@@ -640,6 +653,15 @@ fn step_of(
         plan_id: plan.id,
         step: u32::try_from(index).ok()?,
     })
+}
+
+/// Tells the interfaces the conversations waiting for approval once dropped: when a wait ends.
+struct TellWaiting<'a>(&'a Turns);
+
+impl Drop for TellWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.tell_waiting();
+    }
 }
 
 /// Puts `action` in the answer as it is now, in its place or at the end.

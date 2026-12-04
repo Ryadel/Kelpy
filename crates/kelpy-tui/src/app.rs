@@ -102,6 +102,8 @@ pub enum Update {
     Connections(Vec<Connection>),
     /// Minion mode, if on.
     Minion(Option<Minion>),
+    /// The conversations with an action waiting for approval, as listed.
+    Waiting(Vec<i64>),
     Sessions {
         listing: u64,
         sessions: Vec<Session>,
@@ -221,6 +223,12 @@ pub struct App {
     pub always_list: Option<usize>,
     /// Minion mode, if on.
     pub minion: Option<Minion>,
+    /// The conversations with an action waiting for approval: the key line points to one not open.
+    pub waiting_approval: Vec<i64>,
+    /// Whether Minion mode was read once: until then, the setup does not open by itself.
+    minion_read: bool,
+    /// The setup would have opened by itself before Minion mode was read: it opens once read, if Minion mode is off.
+    setup_deferred: bool,
     /// Minion mode's window, opened over the screen with F7: Enter turns it on or off.
     pub minion_window: bool,
 }
@@ -287,6 +295,9 @@ impl App {
             queue_set: 0,
             always_list: None,
             minion: None,
+            waiting_approval: Vec::new(),
+            minion_read: false,
+            setup_deferred: false,
             minion_window: false,
         }
     }
@@ -398,6 +409,14 @@ impl App {
         if self.wide {
             self.overlay = false;
         }
+    }
+
+    /// A conversation other than the open one with an action waiting for approval, listed.
+    pub fn waiting_elsewhere(&self) -> Option<&Session> {
+        self.waiting_approval
+            .iter()
+            .filter(|&&id| Some(id) != self.selected)
+            .find_map(|&id| self.session(id))
     }
 
     /// Whether an answer is being written in the open conversation.
@@ -671,8 +690,13 @@ impl App {
         if let Some(open) = &mut self.setup {
             open.loaded(info.clone());
         } else if let Some(missing) = lack.filter(|_| lack != self.lacked) {
-            let (opened, calls) = Setup::lacking(info.clone(), missing);
-            effects = self.show_setup(opened, calls);
+            if !self.minion_read {
+                // A minion needs no AI: whether Minion mode is on is known first.
+                self.setup_deferred = true;
+            } else if self.minion.is_none() {
+                let (opened, calls) = Setup::lacking(info.clone(), missing);
+                effects = self.show_setup(opened, calls);
+            }
         }
         self.lacked = lack;
         self.provider_info = Some(info);
@@ -876,7 +900,20 @@ impl App {
             }
             Update::Suggestions(enabled) => self.suggestions = enabled,
             Update::Connections(connections) => self.connections = connections,
-            Update::Minion(minion) => self.minion = minion,
+            Update::Minion(minion) => {
+                self.minion = minion;
+                self.minion_read = true;
+                // The setup put off until now opens, unless Kelpy serves as a minion, which needs no AI.
+                if std::mem::take(&mut self.setup_deferred)
+                    && self.minion.is_none()
+                    && self.setup.is_none()
+                    && let (Some(info), Some(missing)) = (self.provider_info.clone(), self.lacked)
+                {
+                    let (opened, calls) = Setup::lacking(info, missing);
+                    return self.show_setup(opened, calls);
+                }
+            }
+            Update::Waiting(sessions) => self.waiting_approval = sessions,
             Update::Sessions { listing, sessions } => {
                 // A conversation added or deleted since the read began: the list read is out of date.
                 if listing != self.listing {
@@ -1132,6 +1169,7 @@ impl App {
             RuntimeEvent::ProviderChanged => return vec![Effect::LoadProvider],
             RuntimeEvent::ConnectionsChanged => return vec![Effect::LoadConnections],
             RuntimeEvent::MinionChanged => return vec![Effect::LoadMinion],
+            RuntimeEvent::ApprovalsWaiting { sessions } => self.waiting_approval = sessions,
             RuntimeEvent::Resync => {
                 let read = self.selected.map(|id| self.read(id));
                 return [
@@ -1334,7 +1372,10 @@ pub(crate) mod tests {
     fn the_setup_opens_by_itself_once_for_what_is_lacking_and_takes_the_keys() {
         let mut app = App::new(Banner::default(), true);
         let none = crate::setup::tests::info(json!(null), None);
+        // Not before Minion mode is known to be off: a minion needs no AI.
         assert!(app.apply(Update::Provider(none.clone())).is_empty());
+        assert!(app.setup.is_none());
+        assert!(app.apply(Update::Minion(None)).is_empty());
         assert!(app.setup.is_some());
         // Typing goes to the setup, never to the message: a key pasted stays out of the message box.
         app.key(key(KeyCode::Down));
@@ -1519,8 +1560,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_minion_without_ai_opens_no_setup_by_itself_and_points_to_an_approval_waiting_elsewhere() {
+        let mut app = App::new(Banner::default(), true);
+        let none = crate::setup::tests::info(json!(null), None);
+        app.apply(Update::Provider(none));
+        app.apply(Update::Minion(Some(Minion {
+            port: 7439,
+            token: "t".into(),
+            fingerprint: "AB".into(),
+            ca_pem: None,
+            urls: Vec::new(),
+            idle_close: None,
+            allowed: Vec::new(),
+        })));
+        assert!(app.setup.is_none());
+        assert!(app.provider.problem.is_some());
+
+        // A client's call waits in a conversation not open: pointed to, and marked in the list.
+        app.apply(Update::Sessions {
+            listing: 0,
+            sessions: vec![session(4, 1)],
+        });
+        app.apply(Update::Runtime(RuntimeEvent::ApprovalsWaiting {
+            sessions: vec![4],
+        }));
+        assert_eq!(app.waiting_elsewhere().map(|session| session.id), Some(4));
+        app.apply(Update::Runtime(RuntimeEvent::ApprovalsWaiting {
+            sessions: Vec::new(),
+        }));
+        assert!(app.waiting_elsewhere().is_none());
+        // Read with the list too.
+        app.apply(Update::Waiting(vec![4]));
+        assert!(app.waiting_elsewhere().is_some());
+    }
+
+    #[test]
     fn a_message_kelpy_would_refuse_is_kept_and_why_is_said() {
         let mut app = App::new(Banner::default(), true);
+        app.apply(Update::Minion(None));
         app.apply(Update::Provider(
             serde_json::from_value(json!({"configured": null})).unwrap(),
         ));
