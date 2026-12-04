@@ -1140,14 +1140,18 @@ impl App {
     }
 }
 
-/// A message's state, when it is not simply complete.
-pub fn status_note(message: &Message) -> Option<&'static str> {
-    match message.status {
-        Status::Complete | Status::Streaming => None,
-        Status::Interrupted => Some("interrupted"),
-        Status::Failed => Some("failed"),
-        Status::Refused => Some("refused by the service"),
-    }
+/// A message's state, when it is not simply complete, with why it ended short when Kelpy kept it.
+pub fn status_note(message: &Message) -> Option<String> {
+    let state = match message.status {
+        Status::Complete | Status::Streaming => return None,
+        Status::Interrupted => "interrupted",
+        Status::Failed => "failed",
+        Status::Refused => "refused by the service",
+    };
+    Some(match message.ending.as_deref() {
+        Some(why) if !why.is_empty() => format!("{state}: {why}"),
+        _ => state.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -1156,6 +1160,20 @@ pub(crate) mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_message_that_ended_short_says_why_when_kelpy_kept_it() {
+        let mut failed = message(1, Role::Assistant, "");
+        failed.status = Status::Failed;
+        assert_eq!(status_note(&failed).as_deref(), Some("failed"));
+        failed.ending = Some("the provider answered 500".into());
+        assert_eq!(
+            status_note(&failed).as_deref(),
+            Some("failed: the provider answered 500")
+        );
+        failed.status = Status::Complete;
+        assert_eq!(status_note(&failed), None);
     }
 
     fn control(char: char) -> KeyEvent {

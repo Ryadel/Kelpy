@@ -787,6 +787,7 @@ mod tests {
             context_estimate: None,
             input_tokens: None,
             actions,
+            ending: None,
         };
         let messages = [
             message(1, Role::User, "Disks?", Vec::new()),

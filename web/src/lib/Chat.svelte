@@ -922,12 +922,17 @@
                   </div>
                 {/if}
                 {#if statusLabels[message.status]}
-                  <div class="mt-2 flex items-center gap-2 text-sm">
-                    <Badge variant={message.status === 'interrupted' ? 'secondary' : 'destructive'}>
+                  <div class="mt-2 flex items-start gap-2 text-sm">
+                    <Badge
+                      class="shrink-0"
+                      variant={message.status === 'interrupted' ? 'secondary' : 'destructive'}
+                    >
                       {statusLabels[message.status]}
                     </Badge>
-                    {#if endings[message.id]}
-                      <span class="text-muted-foreground">{endings[message.id]}</span>
+                    {#if endings[message.id] ?? message.ending}
+                      <span class="text-muted-foreground min-w-0 [overflow-wrap:anywhere]"
+                        >{endings[message.id] ?? message.ending}</span
+                      >
                     {/if}
                   </div>
                 {/if}
@@ -1014,7 +1019,7 @@
       <div class="mx-auto w-full max-w-conversation px-4 pb-3">
         <LoreBand answering={running} waiting={waitingApproval} />
         {@render messageBox()}
-        <p class="text-muted-foreground mt-2 text-center text-xs">Enter sends, Shift+Enter starts a new line.</p>
+        <p class="text-muted-foreground mt-2 text-center text-xs">Press Enter to send, Shift+Enter for a new line.</p>
       </div>
     {/if}
   </div>

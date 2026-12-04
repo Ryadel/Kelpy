@@ -363,6 +363,7 @@ pub(super) mod tests {
             context_estimate: None,
             input_tokens: None,
             actions: Vec::new(),
+            ending: None,
         }
     }
 

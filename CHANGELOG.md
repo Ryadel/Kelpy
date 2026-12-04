@@ -3,6 +3,20 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.5 (2026-12-04)
+
+When an answer fails, Kelpy now says why and keeps it: the AI service's reason is read in full, stays after a
+reload and is noted in `logs/provider.log`.
+
+- **Why an answer ended short stays**: next to *Failed*, *Incomplete* or *Declined*, the reason now shows after a
+  reload too, in the Web UI and in the terminal UI. An answer cut short by Kelpy stopping says so.
+- **The AI service's reason read in full**: when a ChatGPT or OpenAI answer fails, Kelpy reads the reason wherever
+  the service puts it, with its code. When the service gives none, the error shows what it sent, no longer only
+  "the answer failed".
+- **`logs/provider.log`**: each answer that fails, or that the AI service ends early, is noted there with the time,
+  the conversation, the model and the reason, so that failures can be traced afterwards.
+- **Clearer hint under the message box**: "Press Enter to send, Shift+Enter for a new line."
+
 ## 0.6.4 (2026-12-01)
 
 Always approve covers only the reasons you approved, and Kelpy checks it. Waiting messages are no longer lost,

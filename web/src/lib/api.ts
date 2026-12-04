@@ -168,6 +168,8 @@ export interface Message {
   created_at: number;
   /** For an answer, what it did on the system, in order. */
   actions: Action[];
+  /** For an answer that ended short (failed, interrupted, declined), why. */
+  ending?: string;
 }
 
 export interface Conversation {

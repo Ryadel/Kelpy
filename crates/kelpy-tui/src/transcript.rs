@@ -140,9 +140,16 @@ pub(crate) fn stamp(
     band_row(time, Style::new().fg(theme.dim()), width, theme)
 }
 
-/// A message's state, when it did not simply complete.
-pub(crate) fn note(message: &Message, theme: Theme) -> Option<Line<'static>> {
-    status_note(message).map(|note| Line::from(format!("  ({note})")).fg(theme.bad()))
+/// A message's state, when it did not simply complete, with why: as many rows as it takes `width` columns wide.
+pub(crate) fn note(message: &Message, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    status_note(message)
+        .map(|note| {
+            wrap(&format!("({note})"), width.saturating_sub(2).max(1))
+                .into_iter()
+                .map(|row| Line::from(format!("  {row}")).fg(theme.bad()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A line of the administrator's message: on the surface, after Kelpy's bar, as wide as the conversation.
@@ -262,7 +269,7 @@ pub fn tail(
         if message.role == Role::User {
             lines.push(stamp(message, &now, width, theme));
         }
-        lines.extend(note(message, theme));
+        lines.extend(note(message, width, theme).into_iter().rev());
         let laid = transcript.laid(message, width);
         // Each action before the line of text it comes before; the text's lines are walked from the end.
         let mut slots: Vec<(usize, &Vec<Line<'static>>)> = laid

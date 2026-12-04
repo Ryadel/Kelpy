@@ -164,21 +164,55 @@ pub fn parse(data: &str, collected: &mut Collected) -> Result<Step, ProviderErro
                 }))
             }
         }
-        Some("response.failed") => return Err(api_error(&event["response"]["error"])),
-        Some("error") => return Err(api_error(&event)),
+        Some("response.failed") => {
+            let response = &event["response"];
+            // The response holds the whole request too (instructions, tools): only what says why goes on.
+            let shown = json!({
+                "status": response["status"],
+                "error": response["error"],
+                "incomplete_details": response["incomplete_details"],
+            });
+            return Err(api_error(&[&response["error"]], &shown));
+        }
+        // An error event says why at its top level, or inside `error`.
+        Some("error") => return Err(api_error(&[&event, &event["error"]], &event)),
         _ => Step::default(),
     })
 }
 
-/// An error object of the Responses API: a ChatGPT plan's refusal, its `message`, else its `code`.
-fn api_error(error: &Value) -> ProviderError {
-    let code = error["code"].as_str();
-    let message = code
-        .and_then(crate::plan_error)
-        .or_else(|| error["message"].as_str())
-        .or(code)
-        .unwrap_or("the answer failed")
-        .to_owned();
+/// The longest part of an event an error without a reason shows.
+const SHOWN_EVENT: usize = 400;
+
+/// An error of the Responses API, from the first of `places` that says why: a ChatGPT plan's refusal, its `message`
+/// with its `code` (or `type`), else the code alone. When none says why, the error shows `shown`, cut, so that what
+/// the provider sent can be read in the interfaces and in `logs/provider.log`.
+fn api_error(places: &[&Value], shown: &Value) -> ProviderError {
+    fn text(value: &Value) -> Option<&str> {
+        value.as_str().filter(|text| !text.trim().is_empty())
+    }
+    let message = places.iter().find_map(|error| {
+        let code =
+            text(&error["code"]).or_else(|| text(&error["type"]).filter(|kind| *kind != "error"));
+        if let Some(refusal) = code.and_then(crate::plan_error) {
+            return Some(refusal.to_owned());
+        }
+        match (text(&error["message"]), code) {
+            (Some(message), Some(code)) if !message.contains(code) => {
+                Some(format!("{message} ({code})"))
+            }
+            (Some(message), _) => Some(message.to_owned()),
+            (None, Some(code)) => Some(code.to_owned()),
+            (None, None) => None,
+        }
+    });
+    let message = message.unwrap_or_else(|| {
+        let mut event = shown.to_string();
+        if let Some((cut, _)) = event.char_indices().nth(SHOWN_EVENT) {
+            event.truncate(cut);
+            event.push('…');
+        }
+        format!("the answer failed without a reason; the provider sent {event}")
+    });
     ProviderError::Api {
         status: None,
         message,
@@ -318,7 +352,7 @@ mod tests {
 
         let failed = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error"}}}"#;
         assert!(
-            matches!(parse(failed), Err(ProviderError::Api { message, .. }) if message == "The server had an error")
+            matches!(parse(failed), Err(ProviderError::Api { message, .. }) if message == "The server had an error (server_error)")
         );
         let limit = r#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}"#;
         assert!(
@@ -326,8 +360,33 @@ mod tests {
         );
         let error = r#"{"type":"error","code":"invalid_model","message":"The model does not exist","param":"model"}"#;
         assert!(
-            matches!(parse(error), Err(ProviderError::Api { message, .. }) if message == "The model does not exist")
+            matches!(parse(error), Err(ProviderError::Api { message, .. }) if message == "The model does not exist (invalid_model)")
         );
+        // The reason inside `error`, as some services send it.
+        let nested = r#"{"type":"error","error":{"type":"server_error","code":null,"message":"Try again later"},"sequence_number":3}"#;
+        assert!(
+            matches!(parse(nested), Err(ProviderError::Api { message, .. }) if message == "Try again later (server_error)")
+        );
+        // No reason anywhere: what was sent shows, without the request the response repeats.
+        let silent = r#"{"type":"response.failed","response":{"status":"failed","error":null,"instructions":"secret plan","incomplete_details":null}}"#;
+        match parse(silent) {
+            Err(ProviderError::Api { message, .. }) => {
+                assert!(
+                    message.starts_with("the answer failed without a reason; the provider sent {"),
+                    "{message}"
+                );
+                assert!(message.contains(r#""status":"failed""#), "{message}");
+                assert!(!message.contains("secret plan"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let long = format!(r#"{{"type":"error","detail":"{}"}}"#, "x".repeat(1000));
+        match parse(&long) {
+            Err(ProviderError::Api { message, .. }) => {
+                assert!(message.ends_with('…') && message.len() < 600, "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
         let reasoning = r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#;
         assert_eq!(parse(reasoning).unwrap(), Step::default());
     }

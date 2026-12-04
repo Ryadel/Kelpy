@@ -199,6 +199,8 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (session_id, risk)
     );
 ",
+    // Why an answer ended short (failed, interrupted, declined), kept so that it shows after a reload too.
+    "ALTER TABLE messages ADD COLUMN ending TEXT;",
 ];
 
 /// The schema of the server's records in a database of their own, shared by the administrators of a computer: the
@@ -248,8 +250,7 @@ const ACTION_COLUMNS: &str = "id, message_id, step, position, call_id, tool, inp
      plan_id, plan_step, risk, risk_kind, always";
 const RECORD_COLUMNS: &str =
     "id, kind, subject, expected, content, action_id, recorded_at, secret, recorded_by";
-const MESSAGE_COLUMNS: &str =
-    "id, session_id, role, content, status, model, created_at, context_estimate, input_tokens";
+const MESSAGE_COLUMNS: &str = "id, session_id, role, content, status, model, created_at, context_estimate, input_tokens, ending";
 
 /// The title of a conversation until its first message names it.
 pub const UNTITLED: &str = "New conversation";
@@ -612,6 +613,9 @@ pub struct Message {
     pub input_tokens: Option<u64>,
     /// For an answer, what it did on the system, in order.
     pub actions: Vec<Action>,
+    /// For an answer that ended short (failed, interrupted, declined), why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
 }
 
 /// What the model reads in place of a conversation's older messages.
@@ -649,7 +653,8 @@ impl Store {
         migrate(&mut connection)?;
         // Answers that were being written when the previous runtime stopped will never be completed.
         connection.execute(
-            "UPDATE messages SET status = 'interrupted' WHERE status = 'streaming'",
+            "UPDATE messages SET status = 'interrupted', ending = 'Kelpy stopped before the answer ended'
+             WHERE status = 'streaming'",
             [],
         )?;
         // A change stopped in a phase may have changed part of the system: never run again by itself.
@@ -1400,6 +1405,24 @@ impl Store {
         Ok(())
     }
 
+    /// Ends an answer: its final `content` and `status`, and why it ended short, if it did.
+    pub fn end_message(
+        &self,
+        id: i64,
+        content: &str,
+        status: Status,
+        ending: Option<&str>,
+    ) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE messages SET content = ?2, status = ?3, ending = ?4 WHERE id = ?1",
+            params![id, content, status.as_str(), ending],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::MessageNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Records what an answer's request took: the tokens Kelpy estimated, and those the provider counted if it said.
     pub fn set_usage(
         &self,
@@ -1687,6 +1710,7 @@ fn insert_message(connection: &Connection, message: NewMessage<'_>) -> Result<Me
         context_estimate: None,
         input_tokens: None,
         actions: Vec::new(),
+        ending: None,
     })
 }
 
@@ -1919,6 +1943,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
             .get::<_, Option<i64>>(8)?
             .map(|count| count.unsigned_abs()),
         actions: Vec::new(),
+        ending: row.get(9)?,
     })
 }
 
@@ -2548,6 +2573,25 @@ mod tests {
         let messages = store.messages(session_id).unwrap();
         assert_eq!(messages[1].status, Status::Interrupted);
         assert_eq!(messages[1].content, "partial");
+        assert_eq!(
+            messages[1].ending.as_deref(),
+            Some("Kelpy stopped before the answer ended")
+        );
+        // An answer that ends says why it ended short, or nothing.
+        store
+            .end_message(
+                messages[1].id,
+                "partial",
+                Status::Failed,
+                Some("the provider answered 500"),
+            )
+            .unwrap();
+        let ended = &store.messages(session_id).unwrap()[1];
+        assert_eq!(ended.ending.as_deref(), Some("the provider answered 500"));
+        store
+            .end_message(ended.id, "whole", Status::Complete, None)
+            .unwrap();
+        assert_eq!(store.messages(session_id).unwrap()[1].ending, None);
     }
 
     #[test]

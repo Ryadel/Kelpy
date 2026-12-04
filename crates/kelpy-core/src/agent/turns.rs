@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kelpy_common::lock;
+use kelpy_common::{lock, unix_now, utc};
 use kelpy_providers::{ChatRequest, Images, Outcome, Provider, Settings, StopReason, ToolSpec};
 use kelpy_storage::{
     Access, Action, Approval, Message, Modes, PartialSave, Session, Status, Storage, Summary,
@@ -382,6 +382,8 @@ pub(super) struct Turns {
     memory_shared: bool,
     /// Where the files the administrator uploads are.
     uploads: PathBuf,
+    /// Where an answer that failed, or that the provider ended early, is noted with why: `logs/provider.log`.
+    provider_log: PathBuf,
     /// The tools the model may call, and where they run.
     tools: Tools,
     executor: Executor,
@@ -556,6 +558,7 @@ impl Turns {
             memory_index: home.memory_dir().join("MEMORY.md"),
             memory_shared: home.shares_memory(),
             uploads: home.uploads_dir(),
+            provider_log: home.logs_dir().join("provider.log"),
             tools: Tools::new(executor.os()),
             executor,
             server,
@@ -1417,14 +1420,32 @@ impl Turns {
             End::Answered(Outcome { input_tokens, .. }) => *input_tokens,
             _ => None,
         };
-        let (id, content) = {
+        let (id, session_id, model, content) = {
             let current = answer.borrow();
-            (current.message.id, current.message.content.clone())
+            let message = &current.message;
+            (
+                message.id,
+                message.session_id,
+                message.model.clone(),
+                message.content.clone(),
+            )
         };
+        if matches!(
+            end,
+            End::Failed(_)
+                | End::Answered(Outcome {
+                    stop: StopReason::Incomplete(_),
+                    ..
+                })
+        ) && let Some(error) = &error
+        {
+            self.note_provider_end(session_id, id, model.as_deref(), status, error);
+        }
+        let ending = error.clone();
         let saved = self
             .store
             .call(move |store| {
-                store.update_message(id, &content, status)?;
+                store.end_message(id, &content, status, ending.as_deref())?;
                 if estimate > 0 {
                     store.set_usage(id, estimate, input_tokens)?;
                 }
@@ -1445,6 +1466,40 @@ impl Turns {
         }
     }
 
+    /// One line in `logs/provider.log` for an answer that failed or that the provider ended early, with why: the
+    /// interfaces show it too, but this stays when nobody was looking. Best effort, as a full disk must not stop the
+    /// answer from being saved.
+    fn note_provider_end(
+        &self,
+        session_id: i64,
+        id: i64,
+        model: Option<&str>,
+        status: Status,
+        why: &str,
+    ) {
+        let line = format!(
+            "{} conversation {session_id}, answer {id}, model {}: {}: {}\n",
+            utc(unix_now()),
+            model.unwrap_or("unknown"),
+            match status {
+                Status::Failed => "failed",
+                Status::Refused => "declined",
+                _ => "ended early",
+            },
+            why.replace(['\r', '\n'], " "),
+        );
+        if let Some(folder) = self.provider_log.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.provider_log)
+        {
+            let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        }
+    }
+
     /// Shows `answer` ended as `ending` says, to whoever follows it, with the `next` answer going on after it.
     fn close(
         answer: &watch::Sender<AnswerState>,
@@ -1455,6 +1510,7 @@ impl Turns {
     ) {
         answer.send_modify(|state| {
             state.message.status = ending.status;
+            state.message.ending.clone_from(&ending.error);
             state.summarised_through = summary.map(|summary| summary.through);
             if let Some((estimate, input_tokens)) = ending.usage {
                 state.message.context_estimate = Some(estimate);

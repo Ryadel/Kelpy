@@ -2207,6 +2207,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_answer_keeps_why_and_notes_it_in_the_provider_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = model("Never written.").await;
+        server.respond_once(
+            CHAT,
+            "500 Internal Server Error",
+            r#"{"error":{"message":"The model is overloaded"}}"#.to_owned(),
+        );
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let session = agent.create_session(None, Modes::default()).await.unwrap();
+
+        let events = collect(agent.send(session.id, "Hello", ()).await.unwrap().started()).await;
+        let (message, error) = done(&events);
+        assert_eq!(message.status, Status::Failed);
+        let error = error.unwrap().to_owned();
+        assert!(error.contains("The model is overloaded"), "{error}");
+        assert_eq!(message.ending.as_deref(), Some(error.as_str()));
+        // Kept: it shows after a reload too.
+        let id = session.id;
+        let stored = agent
+            .store
+            .call(move |store| store.messages(id))
+            .await
+            .unwrap();
+        assert_eq!(stored[1].ending.as_deref(), Some(error.as_str()));
+        let log = std::fs::read_to_string(
+            Home::init(dir.path())
+                .unwrap()
+                .logs_dir()
+                .join("provider.log"),
+        )
+        .unwrap();
+        assert!(
+            log.contains(&format!(
+                "conversation {id}, answer {}, model test: failed: {error}",
+                stored[1].id
+            )),
+            "{log}"
+        );
+
+        // An answer that ends well notes nothing.
+        let events = collect(agent.send(session.id, "Again", ()).await.unwrap().started()).await;
+        assert_eq!(done(&events).0.ending, None);
+        let after = std::fs::read_to_string(
+            Home::init(dir.path())
+                .unwrap()
+                .logs_dir()
+                .join("provider.log"),
+        )
+        .unwrap();
+        assert_eq!(after.lines().count(), 1);
+    }
+
+    #[tokio::test]
     async fn an_action_that_cannot_be_saved_ends_the_answer_as_failed() {
         let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let home = Home::init(dir.path()).unwrap();

@@ -198,7 +198,7 @@ fn print(
         return false;
     }
     text(printed, lines, content.len());
-    lines.extend(note(message, theme));
+    lines.extend(note(message, width, theme));
     printed.done = true;
     true
 }
