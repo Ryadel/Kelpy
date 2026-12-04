@@ -50,6 +50,11 @@ struct Cli {
     #[arg(long, global = true, value_enum, value_name = "BACKGROUND")]
     theme: Option<Theme>,
 
+    /// The Web UI's port, on this computer only. Without it, the one in config.toml, else the last start's or one the
+    /// system chooses.
+    #[arg(long, value_name = "PORT")]
+    port: Option<u16>,
+
     /// Also start Kelpy's own SSH server, on this port or one the system chooses: its terminal UI, SFTP to the
     /// uploaded files and forwarding to the Web UI, each connection allowed by you first. Without another limit, Kelpy
     /// stops after 1h without activity.
@@ -59,6 +64,32 @@ struct Cli {
     /// With --ssh, let the key with this fingerprint (SHA256:...) connect without asking, for unattended use.
     #[arg(long, value_name = "FINGERPRINT", requires = "ssh")]
     allow_key: Vec<String>,
+
+    /// Also serve this Kelpy's tools to another Kelpy or an MCP client (Minion mode): MCP over HTTPS on its own
+    /// port, each client allowed by you first. Without another limit, Kelpy stops after 1h without activity.
+    #[arg(long)]
+    minion: bool,
+
+    /// The port of Minion mode, started with --minion or from the interfaces: the one to open in the firewall.
+    #[arg(long, value_name = "PORT", default_value_t = kelpy_minion::DEFAULT_PORT)]
+    minion_port: u16,
+
+    /// Let Minion mode's clients from this address, or network such as 192.0.2.0/24, connect without asking; they
+    /// still send the token (repeatable).
+    #[arg(long, value_name = "ADDRESS")]
+    minion_allow: Vec<kelpy_minion::Network>,
+
+    /// Your certificate chain (PEM) for Minion mode, in place of the minion's own CA; with --minion-key.
+    #[arg(long, value_name = "FILE", requires = "minion_key")]
+    minion_cert: Option<PathBuf>,
+
+    /// With --minion-cert, its private key (PEM).
+    #[arg(long, value_name = "FILE", requires = "minion_cert")]
+    minion_key: Option<PathBuf>,
+
+    /// A name or address clients reach this computer by, for Minion mode's certificate (repeatable).
+    #[arg(long, value_name = "NAME")]
+    minion_name: Vec<String>,
 
     /// Stop after this time, e.g. 30m, 2h or 1h30m. Work in progress is allowed to finish.
     #[arg(long, value_name = "DURATION", value_parser = duration::parse)]
@@ -176,17 +207,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 idle: cli.shutdown_idle,
             };
             // Reachable from outside, Kelpy never stays up unattended without an end.
-            if cli.ssh.is_some() && limits.after.is_none() && limits.idle.is_none() {
+            if (cli.ssh.is_some() || cli.minion) && limits.after.is_none() && limits.idle.is_none()
+            {
                 limits.idle = Some(runtime::EXPOSED_IDLE);
             }
             let launch = runtime::Launch {
                 open_browser: open_browser && !cli.no_browser,
                 terminal_ui: prompt::interactive(),
                 terminal,
+                port: cli.port,
                 ssh: cli.ssh.map(|port| runtime::Ssh {
                     port,
                     allowed_keys: cli.allow_key.clone(),
                 }),
+                minion: runtime::MinionLaunch {
+                    start: cli.minion,
+                    port: cli.minion_port,
+                    allowed: cli.minion_allow.clone(),
+                    certificate: cli.minion_cert.clone().zip(cli.minion_key.clone()),
+                    names: cli.minion_name.clone(),
+                },
             };
             runtime::run_foreground(&home, launch, limits).await
         }

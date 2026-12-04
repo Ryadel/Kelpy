@@ -16,6 +16,8 @@
 mod actions;
 mod fitting;
 mod interface;
+mod minion;
+pub use minion::MinionResult;
 mod seen;
 mod suggestion;
 
@@ -446,6 +448,8 @@ pub(super) struct Running {
     questions: HashMap<i64, Question>,
     halts: HashMap<i64, CancellationToken>,
     queue: VecDeque<Queued>,
+    /// Whose calls these are, when not the model's: a minion's client. Its notes in the memory say so.
+    author: Option<String>,
 }
 
 impl Running {
@@ -1430,14 +1434,16 @@ impl Turns {
                 message.content.clone(),
             )
         };
-        if matches!(
-            end,
-            End::Failed(_)
-                | End::Answered(Outcome {
-                    stop: StopReason::Incomplete(_),
-                    ..
-                })
-        ) && let Some(error) = &error
+        if model.as_deref() != Some(minion::MINION_MODEL)
+            && matches!(
+                end,
+                End::Failed(_)
+                    | End::Answered(Outcome {
+                        stop: StopReason::Incomplete(_),
+                        ..
+                    })
+            )
+            && let Some(error) = &error
         {
             self.note_provider_end(session_id, id, model.as_deref(), status, error);
         }

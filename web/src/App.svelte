@@ -10,6 +10,7 @@
   import LogOutIcon from '@lucide/svelte/icons/log-out';
   import PanelLeftIcon from '@lucide/svelte/icons/panel-left';
   import PowerIcon from '@lucide/svelte/icons/power';
+  import NetworkIcon from '@lucide/svelte/icons/network';
   import ShieldCheckIcon from '@lucide/svelte/icons/shield-check';
   import XIcon from '@lucide/svelte/icons/x';
   import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
@@ -24,6 +25,7 @@
     describe,
     fetchProvider,
     fetchSuggestions,
+    fetchMinion,
     finishChatGptSignIn,
     keepChatGptReturn,
     takeChatGptReturn,
@@ -35,6 +37,7 @@
     Unauthorized,
     Unreachable,
     type ChatGptCallback,
+    type MinionView,
     type ProviderInfo,
     type RuntimeEvent,
     type RuntimeStatus,
@@ -43,6 +46,7 @@
   } from './lib/api';
   import Chat from './lib/Chat.svelte';
   import ConnectionDialog from './lib/ConnectionDialog.svelte';
+  import MinionDialog from './lib/MinionDialog.svelte';
   import FilesDialog from './lib/FilesDialog.svelte';
   import NewConversation from './lib/NewConversation.svelte';
   import type { Outgoing } from './lib/Composer.svelte';
@@ -98,6 +102,9 @@
   let secretsChanges = $state(0);
   let filesChanges = $state(0);
   let connectionsChanges = $state(0);
+  /** Minion mode, when on, and whether its dialog is open. */
+  let minion = $state<MinionView | null>(null);
+  let minionOpen = $state(false);
   /** On wide screens the conversations are a sidebar, which can be hidden. */
   let sidebarOpen = $state(true);
   /** Its width, dragged by its edge and kept in this browser. */
@@ -164,6 +171,7 @@
       let fetched: Session[];
       [runtime.status, provider, fetched] = await Promise.all([fetchStatus(), fetchProvider(), fetchSessions()]);
       void refreshSuggestions();
+      void refreshMinion();
       listedNow(fetched);
       void refreshElevation();
       connection.resumed += 1;
@@ -191,6 +199,7 @@
       runtime.status = loadedStatus;
       provider = loadedProvider;
       void refreshSuggestions();
+      void refreshMinion();
       view = { kind: 'ready' };
       void list(listing, events.stop);
       await refreshElevation();
@@ -268,6 +277,14 @@
     }
   }
 
+  async function refreshMinion() {
+    try {
+      minion = await fetchMinion();
+    } catch (reason: unknown) {
+      fail(reason);
+    }
+  }
+
   async function refreshSuggestions() {
     try {
       suggestions = (await fetchSuggestions()).enabled;
@@ -331,6 +348,9 @@
         break;
       case 'connections_changed':
         connectionsChanges += 1;
+        break;
+      case 'minion_changed':
+        void refreshMinion();
         break;
       case 'resync':
         void catchUp();
@@ -582,6 +602,17 @@
               {connection.reachable ? 'Session ended' : 'Disconnected'}
             </span>
           {/if}
+          {#if minion}
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-primary gap-1.5 rounded-full"
+              title="Minion mode is on: other Kelpys and MCP clients you allow can use this Kelpy's tools"
+              onclick={() => (minionOpen = true)}
+            >
+              <NetworkIcon class="size-4" /> Minion
+            </Button>
+          {/if}
           <ThemeToggle />
           <DropdownMenu.Root>
             <DropdownMenu.Trigger>
@@ -592,7 +623,7 @@
                   size="icon-lg"
                   class="text-muted-foreground border-border rounded-full"
                   aria-label="Menu"
-                  title="Lore, suggestions, Sign out and Stop Kelpy"
+                  title="Lore, suggestions, Minion mode, Sign out and Stop Kelpy"
                 >
                   <SlidersHorizontalIcon class="size-[17px]" />
                 </Button>
@@ -620,6 +651,16 @@
                   </span>
                 </span>
               </DropdownMenu.CheckboxItem>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Item class="items-start gap-2.5 px-2.5 py-2" onSelect={() => (minionOpen = true)}>
+                <NetworkIcon class="mt-0.5" />
+                <span>
+                  Minion mode{minion ? ': on' : ''}
+                  <span class="text-muted-foreground block text-xs">
+                    Let another Kelpy or an MCP client use this Kelpy's tools.
+                  </span>
+                </span>
+              </DropdownMenu.Item>
               <DropdownMenu.Separator />
               <DropdownMenu.Item class="gap-2.5 px-2.5 py-2" onSelect={signOutAndForget}>
                 <LogOutIcon /> Sign out
@@ -675,6 +716,7 @@
   <SecretsDialog bind:open={secretsOpen} {sessions} changes={secretsChanges} />
   <FilesDialog bind:open={filesOpen} changes={filesChanges} />
   <ConnectionDialog changes={connectionsChanges} />
+  <MinionDialog bind:open={minionOpen} {minion} changes={connectionsChanges} onChanged={(view) => (minion = view)} />
   <RestartDialog />
   {#if restartedNotice}
     <div

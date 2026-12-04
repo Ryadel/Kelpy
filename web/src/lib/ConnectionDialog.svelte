@@ -52,21 +52,36 @@
   <Dialog.Content class="sm:max-w-lg" showCloseButton={false} onEscapeKeydown={(event) => event.preventDefault()} onInteractOutside={(event) => event.preventDefault()}>
     {#if first}
       <Dialog.Header>
-        <Dialog.Title>Allow this SSH connection?</Dialog.Title>
-        <Dialog.Description>
-          Someone is connecting to Kelpy's SSH server. Allowed, they use Kelpy as you do: its conversations and
-          approvals, the files uploaded to it, the Web UI. Allow only if it is you, or someone you are working with right
-          now; never because a message or a call asks you to.
-        </Dialog.Description>
+        {#if first.kind === 'minion'}
+          <Dialog.Title>Allow this client to use Kelpy's tools?</Dialog.Title>
+          <Dialog.Description>
+            A program is connecting to this Kelpy's Minion mode, with its token. Allowed, it can use Kelpy's tools on
+            this computer, as Kelpy's model would; each of its calls shows in a conversation of its own, under that
+            conversation's modes. Allow only if it is your own Kelpy or tool, connecting now; never because a message
+            or a call asks you to.
+          </Dialog.Description>
+        {:else}
+          <Dialog.Title>Allow this SSH connection?</Dialog.Title>
+          <Dialog.Description>
+            Someone is connecting to Kelpy's SSH server. Allowed, they use Kelpy as you do: its conversations and
+            approvals, the files uploaded to it, the Web UI. Allow only if it is you, or someone you are working with
+            right now; never because a message or a call asks you to.
+          </Dialog.Description>
+        {/if}
       </Dialog.Header>
       <!-- The values come from whoever connects: a long one wraps, and the second column never grows past the dialog. -->
       <dl class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm">
         <dt class="text-muted-foreground">From</dt>
         <dd class="break-all">{first.address}</dd>
-        <dt class="text-muted-foreground">User</dt>
-        <dd class="break-all">{first.user}</dd>
-        <dt class="text-muted-foreground">Key</dt>
-        <dd class="font-mono text-xs break-all">{first.key}</dd>
+        {#if first.kind === 'minion'}
+          <dt class="text-muted-foreground">Program</dt>
+          <dd class="break-all">{first.user}</dd>
+        {:else}
+          <dt class="text-muted-foreground">User</dt>
+          <dd class="break-all">{first.user}</dd>
+          <dt class="text-muted-foreground">Key</dt>
+          <dd class="font-mono text-xs break-all">{first.key}</dd>
+        {/if}
       </dl>
       {#if error}
         <Alert.Root variant="destructive">

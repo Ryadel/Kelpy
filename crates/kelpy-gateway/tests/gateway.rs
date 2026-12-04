@@ -43,7 +43,21 @@ fn router(status: RuntimeStatus, port: u16, activity: Arc<Activity>, auth: Arc<A
         agent(),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     )
+}
+
+/// Minion mode, off until turned on, for `agent`.
+fn switch(agent: &Arc<Agent>) -> Arc<kelpy_minion::Switch> {
+    kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
+        port: 0,
+        allowed: Vec::new(),
+        data_dir: tempfile::tempdir().unwrap().keep(),
+        certificate: None,
+        names: Vec::new(),
+        agent: Arc::clone(agent),
+        busy: Arc::new(|| Box::new(())),
+    })
 }
 
 /// Restarting as administrator, impossible here: what most tests need.
@@ -289,6 +303,7 @@ async fn interfaces_receive_every_change_until_kelpy_stops() {
         Arc::clone(&agent),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent),
     );
     let anonymous = call(&app, Request::get("/api/events"), Body::empty()).await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
@@ -344,6 +359,7 @@ async fn a_stop_needs_credentials_and_says_where_it_came_from() {
         agent(),
         Arc::clone(&stop),
         no_elevation(),
+        switch(&agent()),
     );
     let anonymous = Request::post("/api/shutdown");
     assert_eq!(
@@ -374,6 +390,7 @@ async fn a_restart_as_administrator_is_asked_once_and_can_be_cancelled_while_the
         kelpy,
         Arc::new(StopRequest::new()),
         Arc::clone(&elevation),
+        switch(&agent()),
     );
     let read = async || {
         let response = call(
@@ -447,6 +464,7 @@ async fn choosing_the_other_memory_restarts_kelpy_as_administrator_only_for_the_
         kelpy,
         Arc::new(StopRequest::new()),
         Arc::clone(&elevation),
+        switch(&agent()),
     );
     let response = call(
         &app,
@@ -662,6 +680,7 @@ async fn a_stop_from_the_web_ui_is_reported_as_such() {
         agent(),
         Arc::clone(&stop),
         no_elevation(),
+        switch(&agent()),
     );
     let session = session(&app, &auth).await;
     let request = with_session(Request::post("/api/shutdown"), &session);
@@ -785,6 +804,7 @@ async fn a_conversation_streams_its_answer_and_keeps_it() {
         agent(),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     );
 
     let response = call(
@@ -889,6 +909,7 @@ async fn a_message_sent_while_an_answer_is_written_waits_and_can_be_taken_back()
         agent(),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     );
     let provider = serde_json::json!({
         "kind": "ollama", "model": "test",
@@ -973,6 +994,7 @@ async fn a_conversation_can_be_created_with_explanations() {
         agent(),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     );
 
     let response = call(
@@ -1022,6 +1044,7 @@ async fn ollama_reports_its_models_and_streams_a_download_to_its_end() {
         agent(),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     );
 
     let path = format!("/api/ollama?base_url={}/v1", ollama.url);
@@ -1097,6 +1120,7 @@ async fn a_code_sign_in_streams_the_code_then_the_account() {
         agent_signing_in_at(endpoints),
         Arc::new(StopRequest::new()),
         no_elevation(),
+        switch(&agent()),
     );
     let response = call(
         &app,
@@ -1311,4 +1335,76 @@ async fn files_are_uploaded_listed_downloaded_and_deleted() {
     )
     .await;
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
+    let auth = auth();
+    let agent = agent();
+    let switch = switch(&agent);
+    let mut events = agent.subscribe();
+    let app = kelpy_gateway::router(
+        status(),
+        PORT,
+        Arc::new(Activity::new()),
+        Arc::clone(&auth),
+        Arc::clone(&agent),
+        Arc::new(StopRequest::new()),
+        no_elevation(),
+        Arc::clone(&switch),
+    );
+    let get = |path: &str| authorized(Request::get(path), &auth);
+    let set = |on: bool| {
+        (
+            authorized(Request::post("/api/minion"), &auth)
+                .header(header::CONTENT_TYPE, "application/json"),
+            Body::from(serde_json::json!({ "on": on }).to_string()),
+        )
+    };
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await,
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        call(&app, get("/api/minion/ca.pem"), Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let (request, body) = set(true);
+    let on = json_body(call(&app, request, body).await).await;
+    assert!(on["port"].as_u64().unwrap() > 0);
+    assert_eq!(on["token"].as_str().unwrap().len(), 64);
+    assert_eq!(on["idle_close"], 3600);
+    assert!(
+        on["urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|url| url.as_str().unwrap().starts_with("https://localhost:"))
+    );
+    let shown = json_body(call(&app, get("/api/minion"), Body::empty()).await).await;
+    assert_eq!(shown, on);
+    let ca = call(&app, get("/api/minion/ca.pem"), Body::empty()).await;
+    assert_eq!(ca.status(), StatusCode::OK);
+    let pem = axum::body::to_bytes(ca.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(pem.starts_with(b"-----BEGIN CERTIFICATE-----"));
+
+    let (request, body) = set(false);
+    assert_eq!(
+        json_body(call(&app, request, body).await).await,
+        serde_json::Value::Null
+    );
+    let mut seen = 0;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(100), events.next()).await
+    {
+        if event.name() == "minion_changed" {
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2);
 }

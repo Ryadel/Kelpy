@@ -93,6 +93,11 @@ impl Turns {
         let secrets = self.server.secrets(session_id);
         let prepared = async {
             let mut prepared = self.tools.prepare(&call.name, &call.arguments)?;
+            if let Work::Remember { by, .. } = &mut prepared.work {
+                *by = self
+                    .running(session_id, |running| running.author.clone())
+                    .flatten();
+            }
             self.executor.resolve(&mut prepared)?;
             self.executor.plan(&mut prepared, &secrets).await?;
             Ok::<_, ToolError>(prepared)

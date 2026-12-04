@@ -80,6 +80,8 @@ pub enum Event {
     FilesChanged,
     /// A remote connection asks to be allowed, was decided, or ended: the interfaces read them again.
     ConnectionsChanged,
+    /// Minion mode was turned on or off, or closed by itself: the interfaces read it again.
+    MinionChanged,
     /// The provider, or what it needs to answer (a sign-in, a key), changed: the interfaces read it again.
     ProviderChanged,
     /// Restarting Kelpy as administrator became possible, started, waits, or failed: the interfaces read it again.
@@ -107,6 +109,7 @@ impl Event {
             Self::SecretsChanged => "secrets_changed",
             Self::FilesChanged => "files_changed",
             Self::ConnectionsChanged => "connections_changed",
+            Self::MinionChanged => "minion_changed",
             Self::ProviderChanged => "provider_changed",
             Self::ElevationChanged => "elevation_changed",
             Self::Resync => "resync",

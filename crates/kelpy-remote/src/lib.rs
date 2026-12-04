@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use kelpy_common::lock;
-use kelpy_core::connections::{APPROVAL_WAIT, Connections, Open, Request};
+use kelpy_core::connections::{APPROVAL_WAIT, ConnectionKind, Connections, Open, Request};
 use kelpy_core::files::Files;
 use kelpy_core::private_file;
 use kelpy_tui::{Api, Background, Banner, Options, RemoteInput, RemoteTerminal, Screen};
@@ -357,6 +357,7 @@ impl Handler for Connection {
             format!("{} {fingerprint} ({comment})", public.algorithm().as_str())
         };
         let request = Request {
+            kind: ConnectionKind::Ssh,
             address: self.address.to_string(),
             user: user.to_owned(),
             key: label,

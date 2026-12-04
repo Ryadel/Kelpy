@@ -3,6 +3,23 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- **Terminal UI quit shortcut**. Press Ctrl+Q to quit. Ctrl+C is available to the terminal for copying.
+- **Next message suggestion**. In the Web UI, the suggestion returns when you clear the message box.
+- **Minion mode**: another Kelpy, or an MCP client such as Claude Code or Codex, can use this Kelpy's tools on this
+  computer, as its model would. Turn it on with `--minion`, from the Web UI menu, *Minion mode*, or with F7 in the
+  terminal UI: MCP over HTTPS on port 7439, or the one of `--minion-port`, with a token, and each client waits for
+  your approval like an SSH connection, unless it connects from an address of `--minion-allow`. Each client's
+  calls show in a conversation of its own, with the same System access, Approval mode and rules as any other: you
+  set them there. An action that asks for approval asks on this computer and, when the client can ask you (Claude
+  Code can), there too: the first answer counts. The client can read Kelpy's memory of this computer, and its notes
+  in it are signed with its name. The certificate comes from a CA of the minion's own, to download and trust once,
+  or is yours with `--minion-cert` and `--minion-key`. Turned on from the Web UI or the terminal UI, it closes after
+  an hour without calls.
+- **`--port`** sets the Web UI's port for one start, in place of the one in `config.toml`. Without either, Kelpy
+  takes the port of the last start, or one the system chooses.
+
 ## 0.6.5 (2026-12-04)
 
 When an answer fails, Kelpy now says why and keeps it: the AI service's reason is read in full, stays after a

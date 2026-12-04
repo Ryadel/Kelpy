@@ -77,6 +77,8 @@ async fn writing_within(folder: &Path, wait: Duration) -> std::io::Result<Writin
 
 /// The index of the pages.
 pub const INDEX: &str = "MEMORY.md";
+/// The index as a page's name.
+pub const INDEX_PAGE: &str = "MEMORY";
 /// The page Kelpy writes from its records.
 pub const SERVER_PAGE: &str = "server";
 /// The most a note may hold.

@@ -425,7 +425,7 @@ async fn delegate(
                 let home = Home::open(root)?;
                 let Some(hold) = runtime::hold(&home)? else {
                     bail!(
-                        "Kelpy is running from {}. Stop it first (Ctrl+C in its window), then run this again.",
+                        "Kelpy is running from {}. Quit it in its terminal, then run this again.",
                         root.display()
                     );
                 };

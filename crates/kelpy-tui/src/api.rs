@@ -4,7 +4,7 @@ use futures_util::Stream;
 use kelpy_client::{Client, ClientError, Method};
 use serde_json::json;
 
-use crate::model::{Connections, Conversation, ProviderInfo, Session};
+use crate::model::{Connections, Conversation, Minion, ProviderInfo, Session};
 
 #[derive(serde::Deserialize)]
 struct Suggestions {
@@ -102,6 +102,18 @@ impl Api {
         );
         let body = json!({ "interface": "terminal" });
         self.0.act(Method::POST, &path, Some(&body)).await
+    }
+
+    /// Minion mode, if on.
+    pub(crate) async fn minion(&self) -> Result<Option<Minion>, ClientError> {
+        self.0.get("/api/minion").await
+    }
+
+    /// Turns Minion mode on or off: on, it is what it is now.
+    pub(crate) async fn set_minion(&self, on: bool) -> Result<Option<Minion>, ClientError> {
+        self.0
+            .send(Method::POST, "/api/minion", &json!({ "on": on }))
+            .await
     }
 
     pub(crate) async fn cancel(&self, session: i64) -> Result<(), ClientError> {

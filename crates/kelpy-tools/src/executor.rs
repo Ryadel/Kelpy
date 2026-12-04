@@ -349,12 +349,12 @@ impl Executor {
                 output.text(&within(memory::read(memory()?, page)).await?);
                 None
             }
-            Work::Remember { page, note } => {
+            Work::Remember { page, note, by } => {
                 let today = kelpy_common::utc(kelpy_common::unix_now());
                 let today = today.split(' ').next().unwrap_or_default();
                 // A secret the model saw by mistake is not kept.
                 let note = secrets.redact(note);
-                let by = self.author();
+                let by = by.as_deref().or(self.author());
                 output.line(&within(memory::remember(memory()?, page, &note, today, by)).await?);
                 None
             }

@@ -186,7 +186,7 @@ fn the_start_screen_tells_what_runs_where_and_the_conversations_to_continue() {
                 "Ctrl+R all conversations",
                 "› █ Write, or press a number to continue",
                 " Read-only   Approval: Ask   Shift+Tab",
-                "Ctrl+C stop Kelpy",
+                "Ctrl+Q stop Kelpy",
             ],
         );
     }
@@ -342,7 +342,7 @@ fn inline_the_footer_has_the_message_box_and_the_status_line() {
     let rows: Vec<String> = text(&screen).lines().map(str::to_owned).collect();
     assert_eq!(
         rows[9].trim_end(),
-        " web-01 · Read-only · Ask   Ctrl+P AI · Ctrl+R conversations · Ctrl+C stop Kelpy"
+        " web-01 · Read-only · Ask   Ctrl+P AI · Ctrl+R conversations · Ctrl+Q stop Kelpy"
     );
     assert!(rows[4].starts_with("─"), "{rows:#?}");
     assert_eq!(rows[3].trim_end(), "  Checking the");

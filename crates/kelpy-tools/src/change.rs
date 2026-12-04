@@ -338,7 +338,7 @@ pub async fn plan(
 }
 
 /// Why a change of an existing file that may hold secrets always asks.
-pub(crate) const BLIND: &str = "Changes to a file that may hold secrets require explicit approval, even in Auto mode: the AI never sees it.";
+pub(crate) const BLIND: &str = "Changes to a file that may hold secrets require explicit approval, even in Auto mode: its content is not sent to the AI service.";
 
 /// The diff of a replacement in a file that may hold secrets: the text replaced and its replacement, at each line
 /// where it occurred, and nothing around them. `old` is shown as the model wrote it, its secrets by their names.

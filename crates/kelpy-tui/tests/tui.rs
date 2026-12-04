@@ -73,6 +73,15 @@ async fn runtime_with(
             None,
             Arc::clone(&agent),
         )),
+        kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
+            port: 0,
+            allowed: Vec::new(),
+            data_dir: home.data_dir(),
+            certificate: None,
+            names: Vec::new(),
+            agent: Arc::clone(&agent),
+            busy: Arc::new(|| Box::new(())),
+        }),
     );
     tokio::spawn(kelpy_gateway::serve(
         listener,
@@ -289,4 +298,40 @@ async fn a_conversation_from_another_interface_shows_and_kelpy_stopping_ends_the
         .unwrap();
     assert_eq!(exit, Exit::Stopped);
     assert!(screen(&terminal).contains("From the Web UI"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn f7_turns_minion_mode_on_and_shows_how_to_connect() {
+    let (api, _agent) = runtime(&[]).await;
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, 30)).unwrap();
+    let options = Options {
+        banner: Banner {
+            version: "0.0.0-test".into(),
+            web_ui: "http://127.0.0.1".into(),
+            ..Banner::default()
+        },
+        stops_runtime: true,
+        screen: Screen::Full,
+        background: Background::Dark,
+        open: None,
+    };
+    let keys = paced(
+        vec![
+            (Duration::from_millis(500), vec![key(KeyCode::F(7))]),
+            (Duration::from_millis(300), vec![key(KeyCode::Enter)]),
+        ],
+        Duration::from_secs(3),
+    );
+    kelpy_tui::run(&mut terminal, keys, api.clone(), options)
+        .await
+        .unwrap();
+    let shown = screen(&terminal);
+    for expected in [
+        "Minion mode on",
+        "Address      https://",
+        "Token        ",
+        "Enter turn Minion mode off",
+    ] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
 }

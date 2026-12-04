@@ -93,6 +93,8 @@ pub enum RuntimeEvent {
     },
     ProviderChanged,
     ConnectionsChanged,
+    /// Minion mode was turned on or off, or closed by itself.
+    MinionChanged,
     Resync,
     Stopping,
     /// Changes the terminal UI does not show, such as the secrets or the administrator's own operations.
@@ -104,6 +106,9 @@ pub enum RuntimeEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Connection {
     pub id: u64,
+    /// `ssh`, or `minion` for a client of Minion mode.
+    #[serde(default)]
+    pub kind: String,
     pub address: String,
     pub user: String,
     pub key: String,
@@ -112,6 +117,24 @@ pub struct Connection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Connections {
     pub waiting: Vec<Connection>,
+}
+
+/// Minion mode, while on: where clients connect, with what, and how they trust the certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Minion {
+    pub port: u16,
+    pub token: String,
+    pub fingerprint: String,
+    /// The minion's CA, as PEM; none with a certificate of the owner's.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    pub urls: Vec<String>,
+    /// Closes after this many seconds without calls, if it does.
+    #[serde(default)]
+    pub idle_close: Option<u64>,
+    /// Where clients connect from without asking.
+    #[serde(default)]
+    pub allowed: Vec<String>,
 }
 
 /// The provider as the terminal UI shows it: its name and model, and what keeps it from answering, if anything.

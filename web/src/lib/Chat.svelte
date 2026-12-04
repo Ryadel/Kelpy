@@ -173,7 +173,7 @@
   let suggestion = $state<{ after: number; text: string } | null>(null);
   /** Shown while that answer is still the last message and no other is being written. */
   const suggested = $derived(
-    suggestion !== null && !running && messages.at(-1)?.id === suggestion.after ? suggestion : null,
+    suggestion !== null && !running && messages.at(-1)?.id === suggestion.after ? suggestion.text : null,
   );
 
   $effect(() => {

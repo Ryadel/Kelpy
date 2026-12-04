@@ -12,6 +12,7 @@ mod connections;
 mod elevation;
 mod events;
 mod files;
+pub mod minion;
 mod ollama;
 mod secrets;
 mod security;
@@ -95,7 +96,7 @@ async fn bind_avoiding(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "browsers refuse to open port {}: choose another port in config.toml",
+                "browsers refuse to open port {}: choose another with --port or in config.toml",
                 address.port()
             ),
         ));
@@ -114,6 +115,7 @@ async fn bind_avoiding(
 
 /// Builds the routes for a server listening on `port`, protected by `auth`, with conversations served by `agent`.
 /// Accepted requests and answers being written are recorded in `activity`; requests to stop Kelpy go to `stop`.
+#[allow(clippy::too_many_arguments)]
 pub fn router(
     status: RuntimeStatus,
     port: u16,
@@ -122,6 +124,7 @@ pub fn router(
     agent: Arc<Agent>,
     stop: Arc<StopRequest>,
     elevation: Arc<Elevation>,
+    minion: Arc<kelpy_minion::Switch>,
 ) -> Router {
     let allowed = Arc::new(security::AllowedHosts::for_port(port));
     let chatgpt = chatgpt::ChatGptState {
@@ -147,6 +150,7 @@ pub fn router(
         .merge(secrets::routes().with_state(Arc::clone(&agent)))
         .merge(files::routes().with_state(Arc::clone(&agent)))
         .merge(connections::routes().with_state(Arc::clone(&agent)))
+        .merge(minion::routes().with_state(minion))
         .merge(events::routes().with_state(agent))
         .merge(chatgpt::routes().with_state(chatgpt))
         .merge(ollama::routes().with_state(ollama))

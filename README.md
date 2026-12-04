@@ -15,7 +15,7 @@ local server and Web UI are built in: no Node.js, Python, Docker or external dat
     <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="brand/kelpy-usage-mobile-dark.svg">
     <source media="(max-width: 600px)" srcset="brand/kelpy-usage-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="brand/kelpy-usage-dark.svg">
-    <img src="brand/kelpy-usage-light.svg" alt="Copy one file onto the server: no installer, no runtime or external dependencies. Run kelpy and work in the Web UI or the CLI. Ask in plain words; commands wait for your approval. Stop it with Ctrl+C: nothing keeps running, context and conversations stay." width="880">
+    <img src="brand/kelpy-usage-light.svg" alt="Copy one file onto the server, with no installer or external dependencies. Run kelpy and work in the Web UI or the CLI. Ask in plain words. Commands wait for your approval. Stop it with kelpy stop. Context and conversations stay." width="880">
   </picture>
 </p>
 
@@ -126,7 +126,7 @@ kept as incomplete. Kelpy never runs in the background: it lives in the terminal
 The terminal UI shows the same conversations as the Web UI: each action as one line, what waits for a decision
 whole, and from 120 columns a side panel with the conversation's state. Enter sends, Ctrl+Y and Ctrl+N approve or
 deny an action, Shift+Tab, F2 and F4 change the conversation's modes, Ctrl+P sets up how Kelpy connects to AI, and
-Ctrl+C quits, stopping Kelpy if that terminal UI started it. Over SSH it draws inline: the conversation goes into
+Ctrl+Q quits, stopping Kelpy if that terminal UI started it. Over SSH it draws inline: the conversation goes into
 the terminal's own history and only a footer is redrawn. See [Terminal UI](https://github.com/Ryadel/Kelpy/wiki/Terminal-UI).
 
 ### AI provider
@@ -166,10 +166,10 @@ Options:
 | `--shutdown-after <DURATION>` | Stop after this time, e.g. `30m`, `2h`, `1h30m` |
 | `--shutdown-idle <DURATION>` | Stop after this long without activity; work in progress always counts as activity |
 
-Kelpy never runs as a service. It stops on Ctrl+C, when its terminal session ends, or at one of the limits above;
-in every case new work is refused at once, answers being written are stopped and saved, and open connections get
-at most 10 seconds to close. To keep it available on a schedule,
-start it from cron or Task Scheduler with a limit:
+To stop Kelpy, press Ctrl+Q in the terminal UI or Ctrl+C in the plain console. It also stops when its terminal
+session ends or it reaches one of the limits above. On shutdown it refuses new work, stops and saves answers in
+progress, and gives open connections at most 10 seconds to close. To keep it available on a schedule, start it from
+cron or Task Scheduler with a limit.
 
 ```sh
 kelpy --home /root/Kelpy --shutdown-idle 30m

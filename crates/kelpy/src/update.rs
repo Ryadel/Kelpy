@@ -136,7 +136,7 @@ pub async fn command(home: &Home, assume_yes: bool) -> Result<ExitCode> {
     }
     let running = || {
         anyhow::anyhow!(
-            "Kelpy is running from {}. Stop it first (Ctrl+C in its window), then run this again.",
+            "Kelpy is running from {}. Quit it in its terminal, then run this again.",
             home.root().display()
         )
     };

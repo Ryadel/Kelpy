@@ -50,7 +50,7 @@ pub use server::{
     AgentKeyView, DifferenceView, GeneratedSecret, Operated, SecretsView, SharedSecret,
 };
 use turns::Turns;
-pub use turns::{AnswerEvents, ChatEvent, QueuedMessage, Sent};
+pub use turns::{AnswerEvents, ChatEvent, MinionResult, QueuedMessage, Sent};
 
 /// How long deleting a conversation waits for its answer to stop. Stopping takes one database write.
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -265,6 +265,51 @@ impl Agent {
             .unwrap_or(Err(AgentError::NotStarted))
     }
 
+    /// The tools a minion serves to its clients (Minion mode): those the model has, but for proposing a plan.
+    pub fn minion_tools(&self) -> Vec<kelpy_tools::Tool> {
+        self.turns.minion_tools()
+    }
+
+    /// Opens the conversation where the calls of the minion client `client` show, as an answer each, with the modes
+    /// of a new conversation: the administrator changes them there, as in any other.
+    pub async fn minion_conversation(&self, client: &str) -> Result<Session, AgentError> {
+        self.create_session(Some(&format!("Minion: {client}")), Modes::default())
+            .await
+    }
+
+    /// Carries out, for the minion client `client`, the call of the tool `name` with `arguments` (JSON), in its
+    /// conversation `session_id`: through the conversation's policy, as the model's own calls. Only the tools of
+    /// [`Agent::minion_tools`]; busy while an answer is written in that conversation. Should the action wait for
+    /// approval, it is sent to `waiting`: the client may be asked too, and [`Agent::decide`] given its answer.
+    pub async fn minion_call(
+        &self,
+        session_id: i64,
+        client: &str,
+        (name, arguments): (&str, String),
+        waiting: tokio::sync::oneshot::Sender<Action>,
+    ) -> Result<MinionResult, AgentError> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if !self.minion_tools().iter().any(|tool| tool.name == name) {
+            return Err(AgentError::Invalid(format!(
+                "{name} is not one of the tools this minion serves"
+            )));
+        }
+        let number = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let call = kelpy_providers::ToolCall {
+            id: format!("minion_{}_{number}", kelpy_common::unix_now()),
+            name: name.to_owned(),
+            arguments,
+        };
+        self.turns
+            .minion_call(
+                session_id,
+                (format!("{client} calls {name}"), client.to_owned()),
+                call,
+                waiting,
+            )
+            .await
+    }
+
     /// The operations the administrator asked for in a conversation, oldest first.
     pub async fn administrator_actions(&self, session_id: i64) -> Result<Vec<Action>, AgentError> {
         Ok(self
@@ -286,6 +331,11 @@ impl Agent {
     /// The changes from now on, until Kelpy stops: conversations, answers, the provider.
     pub fn subscribe(&self) -> Subscription {
         self.events.subscribe()
+    }
+
+    /// Where the changes are published, for the parts of Kelpy outside the agent, such as Minion mode.
+    pub fn events(&self) -> &Events {
+        &self.events
     }
 
     /// The administrator's secrets, those of the conversations and the vault.
@@ -2204,6 +2254,122 @@ mod tests {
         until(&mut answer, ActionState::Done).await;
         collect(answer).await;
         assert_eq!(agent.sessions().await.unwrap()[0].approval, Approval::Ask);
+    }
+
+    #[tokio::test]
+    async fn a_minion_call_runs_through_the_conversation_and_shows_as_its_action() {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(folder.path().join("seen.txt"), "x").unwrap();
+        let server = model("Never asked.").await;
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let mut events = agent.subscribe();
+        let served = |name: &str| agent.minion_tools().iter().any(|tool| tool.name == name);
+        assert!(served("list_directory") && served("write_file") && served("remember"));
+        assert!(!served("propose_plan"));
+
+        // A conversation like a new one: its modes are the administrator's to change.
+        let session = agent.minion_conversation("controller@pc").await.unwrap();
+        assert_eq!(session.title, "Minion: controller@pc");
+        assert_eq!(
+            (session.access, session.approval),
+            (Access::ReadOnly, Approval::Ask)
+        );
+        // A call asks, as the model's would: the waiting action is told, and the decision given back.
+        let conversation = session.id;
+        let call = |name: &'static str, arguments: String, approve: Option<bool>| {
+            let agent = Arc::clone(&agent);
+            async move {
+                let (waiting, waited) = tokio::sync::oneshot::channel();
+                let call = tokio::spawn({
+                    let agent = Arc::clone(&agent);
+                    async move {
+                        agent
+                            .minion_call(conversation, "controller@pc", (name, arguments), waiting)
+                            .await
+                    }
+                });
+                if let Some(approve) = approve {
+                    let action = waited.await.unwrap();
+                    assert_eq!(action.tool, name);
+                    agent
+                        .decide(conversation, action.id, approve, None, false)
+                        .await
+                        .unwrap();
+                }
+                call.await.unwrap()
+            }
+        };
+        let arguments = json!({ "reason": "Files", "path": folder.path() }).to_string();
+        let result = call("list_directory", arguments, Some(true)).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        assert!(result.text.contains("seen.txt"), "{}", result.text);
+        assert_eq!(result.action.state, ActionState::Done);
+
+        // Shown as an answer of its own, with the action, and no model asked.
+        let id = session.id;
+        let messages = agent
+            .store
+            .call(move |store| store.messages(id))
+            .await
+            .unwrap();
+        assert_eq!(messages[0].content, "controller@pc calls list_directory");
+        assert_eq!(messages[1].model.as_deref(), Some("minion"));
+        assert_eq!(messages[1].status, Status::Complete);
+        assert_eq!(messages[1].actions.len(), 1);
+        assert!(chat_requests(&server).is_empty());
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(100), events.next()).await
+        {
+            seen.push(event.name());
+        }
+        assert!(
+            seen.contains(&"answer_started") && seen.contains(&"answer_ended"),
+            "{seen:?}"
+        );
+
+        // Denied, it does not run.
+        let arguments = json!({ "reason": "Files", "path": folder.path() }).to_string();
+        let denied = call("list_directory", arguments, Some(false))
+            .await
+            .unwrap();
+        assert!(denied.is_error);
+        assert_eq!(denied.action.state, ActionState::Denied);
+
+        // A client's note says whose it is.
+        let note = json!({ "page": "nginx", "note": "The site is in /srv/www." }).to_string();
+        let noted = call("remember", note, Some(true)).await.unwrap();
+        assert!(!noted.is_error, "{noted:?}");
+        let page = json!({ "page": "nginx" }).to_string();
+        let read = call("read_memory", page, Some(true)).await.unwrap();
+        assert!(
+            read.text
+                .contains("by controller@pc: The site is in /srv/www."),
+            "{}",
+            read.text
+        );
+
+        // A change in Read-only is denied without asking, as the model's would be.
+        let path = folder.path().join("new.txt");
+        let write = json!({ "reason": "Test", "path": path, "content": "x" }).to_string();
+        let refused = call("write_file", write, None).await.unwrap();
+        assert_eq!(refused.action.state, ActionState::Denied, "{refused:?}");
+        assert!(!path.exists());
+
+        // A tool not served is refused.
+        let (waiting, _) = tokio::sync::oneshot::channel();
+        let unknown = agent
+            .minion_call(
+                session.id,
+                "controller@pc",
+                ("propose_plan", "{}".into()),
+                waiting,
+            )
+            .await;
+        assert!(
+            matches!(unknown, Err(AgentError::Invalid(_))),
+            "{unknown:?}"
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use crate::Banner;
 use crate::history::{self, Recall};
 use crate::model::{
     Action, ActionState, AlwaysApproved, ChatEvent, Connection, ContextUse, Conversation, Message,
-    ProviderInfo, ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status,
+    Minion, ProviderInfo, ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status,
     provider_state,
 };
 use crate::setup::{self, Call, Lack, Reply, Setup};
@@ -27,6 +27,10 @@ pub enum Effect {
     /// Turns suggesting the next message on or off, for every interface.
     SetSuggestions(bool),
     LoadConnections,
+    /// Reads whether Minion mode is on, and how to connect.
+    LoadMinion,
+    /// Turns Minion mode on or off, for every interface.
+    SetMinion(bool),
     DecideConnection {
         id: u64,
         allow: bool,
@@ -96,6 +100,8 @@ pub enum Update {
     Suggestions(bool),
     /// The remote connections waiting for a decision.
     Connections(Vec<Connection>),
+    /// Minion mode, if on.
+    Minion(Option<Minion>),
     Sessions {
         listing: u64,
         sessions: Vec<Session>,
@@ -213,6 +219,10 @@ pub struct App {
     /// The list of what the open conversation always approves, opened over the screen with F6: its highlighted
     /// line while open.
     pub always_list: Option<usize>,
+    /// Minion mode, if on.
+    pub minion: Option<Minion>,
+    /// Minion mode's window, opened over the screen with F7: Enter turns it on or off.
+    pub minion_window: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +286,8 @@ impl App {
             running_set: 0,
             queue_set: 0,
             always_list: None,
+            minion: None,
+            minion_window: false,
         }
     }
 
@@ -286,6 +298,7 @@ impl App {
             Effect::LoadSessions(self.listing),
             Effect::LoadConnections,
             Effect::LoadSuggestions,
+            Effect::LoadMinion,
         ]
     }
 
@@ -431,6 +444,10 @@ impl App {
             return Vec::new();
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The terminal may pass its copy shortcut through to us.
+        if control && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            return Vec::new();
+        }
         if self.confirming_quit {
             self.confirming_quit = false;
             return match key.code {
@@ -439,23 +456,24 @@ impl App {
             };
         }
         self.notice = None;
-        let quit = control && matches!(key.code, KeyCode::Char('c' | 'q'));
-        if self.setup.is_some() && !quit {
+        if control && matches!(key.code, KeyCode::Char('q' | 'Q')) {
+            if self.stops_runtime && !self.answering.is_empty() {
+                self.confirming_quit = true;
+                return Vec::new();
+            }
+            return vec![Effect::Exit(Exit::Quit)];
+        }
+        if self.setup.is_some() {
             return self.setup_key(key);
         }
-        if self.always_list.is_some() && !quit {
+        if self.always_list.is_some() {
             return self.always_key(key);
+        }
+        if self.minion_window {
+            return self.minion_key(key);
         }
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('c' | 'q') if control => {
-                if self.stops_runtime && !self.answering.is_empty() {
-                    self.confirming_quit = true;
-                    Vec::new()
-                } else {
-                    vec![Effect::Exit(Exit::Quit)]
-                }
-            }
             KeyCode::Char('p') if control => self.open_setup(),
             KeyCode::Char('y') if control => self.decide(true),
             KeyCode::Char('n') if control => self.decide(false),
@@ -507,6 +525,12 @@ impl App {
             }),
             KeyCode::F(4) => self.change_modes(|modes| modes.explanations = !modes.explanations),
             KeyCode::F(5) => vec![Effect::SetSuggestions(!self.suggestions)],
+            KeyCode::F(7) => {
+                self.minion_window = true;
+                self.focus = Focus::Message;
+                self.overlay = false;
+                Vec::new()
+            }
             KeyCode::PageUp => {
                 self.scroll += 10;
                 Vec::new()
@@ -569,6 +593,22 @@ impl App {
             _ => self.always_list = Some(cursor),
         }
         Vec::new()
+    }
+
+    /// The keys while Minion mode's window is open: Enter turns it on or off, Esc or F7 closes the window; a client
+    /// asking to connect is still allowed or refused.
+    fn minion_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('y') if control => self.decide(true),
+            KeyCode::Char('n') if control => self.decide(false),
+            KeyCode::Enter => vec![Effect::SetMinion(self.minion.is_none())],
+            KeyCode::Esc | KeyCode::F(7) => {
+                self.minion_window = false;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Closes the list of what the conversation always approves once it has nothing left, and keeps its
@@ -836,6 +876,7 @@ impl App {
             }
             Update::Suggestions(enabled) => self.suggestions = enabled,
             Update::Connections(connections) => self.connections = connections,
+            Update::Minion(minion) => self.minion = minion,
             Update::Sessions { listing, sessions } => {
                 // A conversation added or deleted since the read began: the list read is out of date.
                 if listing != self.listing {
@@ -1090,6 +1131,7 @@ impl App {
             }
             RuntimeEvent::ProviderChanged => return vec![Effect::LoadProvider],
             RuntimeEvent::ConnectionsChanged => return vec![Effect::LoadConnections],
+            RuntimeEvent::MinionChanged => return vec![Effect::LoadMinion],
             RuntimeEvent::Resync => {
                 let read = self.selected.map(|id| self.read(id));
                 return [
@@ -1097,6 +1139,7 @@ impl App {
                     Effect::LoadSessions(self.listing),
                     Effect::LoadConnections,
                     Effect::LoadSuggestions,
+                    Effect::LoadMinion,
                 ]
                 .into_iter()
                 .chain(read)
@@ -1378,8 +1421,48 @@ pub(crate) mod tests {
         let view = app.setup.as_ref().unwrap().view(false);
         assert_eq!(view.title, "How does Kelpy connect to AI?");
         assert!(format!("{view:?}").contains("In use: qwen3.5:9b (Ollama)."));
-        // Ctrl+C still quits.
-        assert_eq!(app.key(control('c')), [Effect::Exit(Exit::Quit)]);
+        assert!(app.key(control('c')).is_empty());
+        assert!(app.setup.is_some());
+        assert_eq!(app.key(control('q')), [Effect::Exit(Exit::Quit)]);
+    }
+
+    #[test]
+    fn f7_opens_minion_mode_where_enter_turns_it_on_and_off_and_a_client_is_still_let_in() {
+        let mut app = App::new(Banner::default(), true);
+        assert!(app.start().contains(&Effect::LoadMinion));
+        assert!(app.key(key(KeyCode::F(7))).is_empty());
+        assert!(app.minion_window);
+        assert_eq!(app.key(key(KeyCode::Enter)), [Effect::SetMinion(true)]);
+        app.apply(Update::Minion(Some(Minion {
+            port: 7439,
+            token: "t".into(),
+            fingerprint: "AB".into(),
+            ca_pem: Some("pem".into()),
+            urls: vec!["https://server:7439/mcp".into()],
+            idle_close: Some(3600),
+            allowed: Vec::new(),
+        })));
+        assert_eq!(app.key(key(KeyCode::Enter)), [Effect::SetMinion(false)]);
+        // A client asking meanwhile is decided from the window too; typing goes nowhere.
+        app.apply(Update::Connections(vec![Connection {
+            id: 3,
+            kind: "minion".into(),
+            address: "10.0.0.5".into(),
+            user: "claude-code/2.1".into(),
+            key: String::new(),
+        }]));
+        assert_eq!(
+            app.key(control('y')),
+            [Effect::DecideConnection { id: 3, allow: true }]
+        );
+        assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+        assert!(app.input.is_empty());
+        assert!(app.key(key(KeyCode::Esc)).is_empty());
+        assert!(!app.minion_window);
+        assert_eq!(
+            app.apply(Update::Runtime(RuntimeEvent::MinionChanged)),
+            [Effect::LoadMinion]
+        );
     }
 
     #[test]
@@ -1793,10 +1876,15 @@ pub(crate) mod tests {
     #[test]
     fn quitting_asks_only_while_an_answer_would_be_cut_short() {
         let mut app = App::new(Banner::default(), true);
-        assert_eq!(app.key(control('c')), [Effect::Exit(Exit::Quit)]);
+        assert!(app.key(control('c')).is_empty());
+        assert_eq!(app.key(control('q')), [Effect::Exit(Exit::Quit)]);
         app.apply(Update::Runtime(RuntimeEvent::AnswerStarted {
             session_id: 4,
         }));
+        assert!(app.key(control('c')).is_empty());
+        assert!(!app.confirming_quit);
+        assert!(app.key(control('q')).is_empty());
+        assert!(app.confirming_quit);
         assert!(app.key(control('c')).is_empty());
         assert!(app.confirming_quit);
         assert!(app.key(key(KeyCode::Char('n'))).is_empty());
@@ -1808,7 +1896,8 @@ pub(crate) mod tests {
         attached.apply(Update::Runtime(RuntimeEvent::AnswerStarted {
             session_id: 4,
         }));
-        assert_eq!(attached.key(control('c')), [Effect::Exit(Exit::Quit)]);
+        assert!(attached.key(control('c')).is_empty());
+        assert_eq!(attached.key(control('q')), [Effect::Exit(Exit::Quit)]);
         assert_eq!(
             attached.apply(Update::Runtime(RuntimeEvent::Stopping)),
             [Effect::Exit(Exit::Stopped)]
@@ -1852,6 +1941,7 @@ pub(crate) mod tests {
             [Effect::LoadConnections]
         );
         app.apply(Update::Connections(vec![Connection {
+            kind: "ssh".into(),
             id: 3,
             address: "203.0.113.5:51234".into(),
             user: "root".into(),
@@ -1896,7 +1986,7 @@ pub(crate) mod tests {
     #[test]
     fn a_list_read_before_a_conversation_was_added_or_deleted_is_read_again() {
         let mut app = App::new(Banner::default(), false);
-        let [_, read, _, _] = &app.start()[..] else {
+        let [_, read, ..] = &app.start()[..] else {
             panic!()
         };
         assert_eq!(read, &Effect::LoadSessions(0));

@@ -50,6 +50,9 @@ pub fn draw(frame: &mut Frame, app: &App, transcript: &mut Transcript, terminal:
     if app.always_list.is_some() {
         always_list(frame, app, terminal.theme, area);
     }
+    if app.minion_window {
+        minion_window(frame, app, terminal.theme, area);
+    }
     if let Some(setup) = &app.setup {
         // Over all but the last row, which says what else waits.
         let over = Rect {
@@ -83,8 +86,12 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
         conversations(frame, app, theme, area);
         return;
     }
-    if app.always_list.is_some() {
-        always_list(frame, app, theme, area);
+    if app.always_list.is_some() || app.minion_window {
+        if app.always_list.is_some() {
+            always_list(frame, app, theme, area);
+        } else {
+            minion_window(frame, app, theme, area);
+        }
         let last = Rect {
             y: area.bottom().saturating_sub(1),
             height: 1.min(area.height),
@@ -259,9 +266,9 @@ fn status_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         )
     } else {
         let quit = if app.stops_runtime {
-            "Ctrl+C stop Kelpy"
+            "Ctrl+Q stop Kelpy"
         } else {
-            "Ctrl+C quit"
+            "Ctrl+Q quit"
         };
         Span::styled(format!("Ctrl+P AI · Ctrl+R conversations · {quit}"), dim)
     };
@@ -996,11 +1003,19 @@ fn chips(modes: Modes, always: usize, theme: Theme) -> Vec<Span<'static>> {
 fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
     let line = if let Some(connection) = app.connections.first() {
         Line::styled(
-            format!(
-                " SSH: {} from {} with {} asks to connect. Allow only if it is you or someone you work with now: \
-                 Ctrl+Y allow · Ctrl+N deny",
-                connection.user, connection.address, connection.key
-            ),
+            if connection.kind == "minion" {
+                format!(
+                    " Minion mode: {} from {} asks to use Kelpy's tools. Allow only if it is your own Kelpy or tool, \
+                     now: Ctrl+Y allow · Ctrl+N deny",
+                    connection.user, connection.address
+                )
+            } else {
+                format!(
+                    " SSH: {} from {} with {} asks to connect. Allow only if it is you or someone you work with now: \
+                     Ctrl+Y allow · Ctrl+N deny",
+                    connection.user, connection.address, connection.key
+                )
+            },
             Style::new()
                 .fg(theme.on_chip())
                 .bg(theme.warn_chip())
@@ -1021,11 +1036,20 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             " ↑↓ choose · Enter revoke · Esc close",
             Style::new().fg(theme.dim()),
         )
+    } else if app.minion_window {
+        Line::styled(
+            if app.minion.is_some() {
+                " Enter turn Minion mode off · Esc close"
+            } else {
+                " Enter turn Minion mode on · Esc close"
+            },
+            Style::new().fg(theme.dim()),
+        )
     } else if app.setup.is_some() {
         let quit = if app.stops_runtime {
-            "Ctrl+C stop Kelpy"
+            "Ctrl+Q stop Kelpy"
         } else {
-            "Ctrl+C quit"
+            "Ctrl+Q quit"
         };
         Line::styled(
             format!(" Ctrl+P close the setup · {quit}"),
@@ -1066,13 +1090,18 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         } else {
             "F5 suggestions off"
         });
+        keys.push(if app.minion.is_some() {
+            "F7 Minion mode on"
+        } else {
+            "F7 Minion mode"
+        });
         if !app.starting() {
             keys.push("PgUp/PgDn scroll");
         }
         let quit = if app.stops_runtime {
-            "Ctrl+C stop Kelpy"
+            "Ctrl+Q stop Kelpy"
         } else {
-            "Ctrl+C quit"
+            "Ctrl+Q quit"
         };
         let room = usize::from(area.width).saturating_sub(2);
         let mut used = quit.width();
@@ -1193,6 +1222,127 @@ fn always_list(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         popup,
         &mut ListState::default().with_selected(app.always_list),
     );
+}
+
+/// Minion mode, over the screen: F7 opens it. On, what a client needs to connect; off, what it is.
+fn minion_window(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
+    let lines = minion_lines(app, theme);
+    let width = area.width.saturating_sub(4).min(100);
+    let inner = usize::from(width.saturating_sub(4)).max(1);
+    let wrapped: usize = lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(inner))
+        .sum();
+    let height = area
+        .height
+        .saturating_sub(2)
+        .min(u16::try_from(wrapped).unwrap_or(u16::MAX).saturating_add(2));
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let state = if app.minion.is_some() {
+        " on "
+    } else {
+        " off "
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(theme.accent()))
+        .title(Line::from(vec![
+            Span::raw(" Minion mode"),
+            Span::styled(state, Style::new().bold()),
+        ]))
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .style(Style::new().bg(theme.panel()));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// What Minion mode's window says.
+pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
+    let (text, dim) = (Style::new().fg(theme.text()), Style::new().fg(theme.dim()));
+    let field = |name: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("{name:<13}"), dim),
+            Span::styled(value, text),
+        ])
+    };
+    let Some(minion) = &app.minion else {
+        return vec![
+            Line::styled(
+                "Another Kelpy, or an MCP client such as Claude Code or Codex, uses this Kelpy's tools on this \
+                 computer, as Kelpy's model would. Each client sends a token and waits for your approval here; its \
+                 calls show in a conversation of its own, under that conversation's modes.",
+                text,
+            ),
+            Line::default(),
+            Line::styled(
+                "A port reachable from the network opens, set with --minion-port when Kelpy starts: let only the \
+                 computers that should connect reach it. Turned on here, it closes after an hour without calls.",
+                dim,
+            ),
+        ];
+    };
+    let mut lines: Vec<Line<'static>> = minion
+        .urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.clone()))
+        .collect();
+    lines.push(field("Token", minion.token.clone()));
+    lines.push(field(
+        "Certificate",
+        if minion.ca_pem.is_some() {
+            "the minion's CA: trust data/minion-ca.pem on the clients, or download it from the Web UI".to_owned()
+        } else {
+            "yours".to_owned()
+        },
+    ));
+    lines.push(field("SHA-256", minion.fingerprint.clone()));
+    if !minion.allowed.is_empty() {
+        lines.push(field(
+            "Allowed",
+            format!(
+                "clients from {} connect without asking, with the token",
+                minion.allowed.join(", ")
+            ),
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "Each client sends the token as Authorization: Bearer <token>, and waits for your approval here or in the \
+         Web UI.",
+        dim,
+    ));
+    if let Some(idle) = minion.idle_close {
+        lines.push(Line::styled(
+            format!("Closes after {} without calls.", span_of(idle)),
+            dim,
+        ));
+    }
+    lines
+}
+
+/// `seconds` as a span of time, such as `1 h` or `15 min`.
+fn span_of(seconds: u64) -> String {
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        let hours = seconds / 3600;
+        if hours == 1 {
+            "an hour".to_owned()
+        } else {
+            format!("{hours} hours")
+        }
+    } else {
+        format!("{} min", seconds.div_ceil(60))
+    }
 }
 
 pub fn access_name(access: Access) -> &'static str {

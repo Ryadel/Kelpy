@@ -386,6 +386,8 @@ export type RuntimeEvent =
   | { type: 'files_changed' }
   /** A remote connection asks to be allowed, was decided, or ended: read them again. */
   | { type: 'connections_changed' }
+  /** Minion mode was turned on or off, or closed by itself. */
+  | { type: 'minion_changed' }
   /** The provider, or what it needs to answer, changed: read it again. */
   | { type: 'provider_changed' }
   /** The administrator's likely next message, written after the answer `after`. */
@@ -1082,9 +1084,10 @@ export const deleteFile = (name: string) =>
 /** The content of the uploaded file `name`. */
 export const fetchFile = async (name: string) => (await request(`/api/files/${encodeURIComponent(name)}`)).blob();
 
-/** A remote connection, such as an SSH session to Kelpy's own server. */
+/** A remote connection: an SSH session to Kelpy's own server, or a client of Minion mode. */
 export interface RemoteConnection {
   id: number;
+  kind: 'ssh' | 'minion';
   /** Where it comes from, such as `203.0.113.5:51234`. */
   address: string;
   user: string;
@@ -1102,3 +1105,28 @@ export const fetchConnections = () =>
 /** Allows or refuses a connection waiting for a decision. */
 export const decideConnection = (id: number, allow: boolean) =>
   post(`/api/connections/${id}/${allow ? 'allow' : 'deny'}`, { interface: 'web' });
+
+/** Minion mode, when on: this Kelpy's tools served over MCP to another Kelpy or an MCP client. */
+export interface MinionView {
+  port: number;
+  /** What each client sends as `Authorization: Bearer <token>`. */
+  token: string;
+  /** The SHA-256 fingerprint of the minion's CA, or of the owner's certificate. */
+  fingerprint: string;
+  /** The minion's CA, as PEM, for clients to trust; none with the owner's certificate. */
+  ca_pem: string | null;
+  /** The addresses to connect to, one for each name the certificate is valid for. */
+  urls: string[];
+  /** Unix time, in seconds. */
+  since: number;
+  /** Closes after this many seconds without calls, if it does. */
+  idle_close: number | null;
+  /** Where clients connect from without asking (`--minion-allow`), as addresses or networks. */
+  allowed: string[];
+}
+
+export const fetchMinion = () => json<MinionView | null>('/api/minion');
+
+/** Turns Minion mode on (closing after an hour without calls) or off. */
+export const setMinion = (on: boolean) =>
+  json<MinionView | null>('/api/minion', { method: 'POST', body: JSON.stringify({ on }) });

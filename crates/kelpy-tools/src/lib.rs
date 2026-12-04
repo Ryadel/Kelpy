@@ -242,6 +242,8 @@ pub enum Work {
     Remember {
         page: String,
         note: String,
+        /// Who noted it, when not this Kelpy's own model: a minion's client.
+        by: Option<String>,
     },
     /// Changes proposed together: approving it runs nothing.
     Plan(Box<Proposal>),
@@ -568,8 +570,8 @@ impl Tools {
         });
         tools.push(tool(
             "read_memory",
-            "A page of Kelpy's memory of this server, listed in MEMORY.md. server.md is Kelpy's own page: what it \
-             changed on this server and expects to find, and what was changed outside it."
+            "A page of Kelpy's memory of this server, listed in MEMORY.md (the page MEMORY). server.md is Kelpy's own \
+             page: what it changed on this server and expects to find, and what was changed outside it."
                 .into(),
             &[("page", "The page's name, such as server or nginx.")],
             &[],
@@ -1027,7 +1029,13 @@ impl Tools {
                 (change.summary(), Work::Packages(Box::new(change)))
             }
             "read_memory" => {
-                let page = memory::page(&required("page")?)?;
+                let page = required("page")?;
+                // The index itself, for those who do not get it with each answer, such as a minion's clients.
+                let page = if page.trim().trim_end_matches(".md") == memory::INDEX_PAGE {
+                    memory::INDEX_PAGE.to_owned()
+                } else {
+                    memory::page(&page)?
+                };
                 (format!("Read memory/{page}.md"), Work::ReadMemory(page))
             }
             "remember" => {
@@ -1035,7 +1043,11 @@ impl Tools {
                 let note = memory::note(&required("note")?)?;
                 (
                     format!("Remember on memory/{page}.md: {note}"),
-                    Work::Remember { page, note },
+                    Work::Remember {
+                        page,
+                        note,
+                        by: None,
+                    },
                 )
             }
             "generate_secret" => {

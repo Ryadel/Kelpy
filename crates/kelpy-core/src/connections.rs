@@ -22,10 +22,22 @@ pub const APPROVAL_WAIT: Duration = Duration::from_secs(120);
 const MAX_USER: usize = 64;
 const MAX_KEY: usize = 200;
 
+/// What a connection is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    /// Kelpy's own SSH server: the terminal UI, files, the Web UI forwarded.
+    #[default]
+    Ssh,
+    /// Minion mode: another Kelpy, or an MCP client, using this Kelpy's tools.
+    Minion,
+}
+
 /// A connection, as the interfaces show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConnectionView {
     pub id: u64,
+    pub kind: ConnectionKind,
     /// Where it comes from, such as `203.0.113.5:51234`.
     pub address: String,
     /// The user name it gave.
@@ -69,6 +81,7 @@ struct State {
 
 /// What asks to connect.
 pub struct Request {
+    pub kind: ConnectionKind,
     pub address: String,
     pub user: String,
     pub key: String,
@@ -108,16 +121,7 @@ impl Connections {
         let (answer, answered) = oneshot::channel();
         let view = {
             let mut state = lock(&self.state);
-            state.next += 1;
-            let view = ConnectionView {
-                id: state.next,
-                address: request.address,
-                user: shown(&request.user, MAX_USER),
-                key: shown(&request.key, MAX_KEY),
-                fingerprint: request.fingerprint,
-                since: unix_now(),
-                allowed_by: None,
-            };
+            let view = Self::view_of(&mut state, request);
             if state.allowed.contains(&view.fingerprint) {
                 drop(state);
                 return Some(self.open(view, "--allow-key".into()));
@@ -142,6 +146,28 @@ impl Connections {
                 self.events.publish(Event::ConnectionsChanged);
                 None
             }
+        }
+    }
+
+    /// Opens `request` without asking, as allowed when Kelpy started by `by`, such as `--minion-allow`: logged and
+    /// shown like any other.
+    pub fn allow(self: &Arc<Self>, request: Request, by: &str) -> Open {
+        let view = Self::view_of(&mut lock(&self.state), request);
+        self.open(view, by.to_owned())
+    }
+
+    /// `request` as shown, numbered.
+    fn view_of(state: &mut State, request: Request) -> ConnectionView {
+        state.next += 1;
+        ConnectionView {
+            id: state.next,
+            kind: request.kind,
+            address: request.address,
+            user: shown(&request.user, MAX_USER),
+            key: shown(&request.key, MAX_KEY),
+            fingerprint: request.fingerprint,
+            since: unix_now(),
+            allowed_by: None,
         }
     }
 
@@ -249,6 +275,7 @@ mod tests {
 
     fn request(fingerprint: &str) -> Request {
         Request {
+            kind: ConnectionKind::Ssh,
             address: "203.0.113.5:51234".into(),
             user: "root".into(),
             key: format!("ssh-ed25519 {fingerprint} (laptop)"),

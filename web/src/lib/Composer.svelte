@@ -59,8 +59,8 @@
     onStop?: () => void;
     /** The messages sent in this conversation, oldest first: Up and Down bring them back. */
     history?: readonly string[];
-    /** The administrator's likely next message, after the answer `after`: in grey in the empty box, Tab takes it. */
-    suggestion?: { after: number; text: string } | null;
+    /** The administrator's likely next message: in grey in the empty box, Tab takes it. */
+    suggestion?: string | null;
   }
 
   let {
@@ -83,11 +83,7 @@
   }: Props = $props();
 
   let field = $state<HTMLTextAreaElement | null>(null);
-  /** The answer whose suggestion the administrator typed over: it does not come back when the box is emptied. */
-  let dismissed = $state<number | null>(null);
-  const suggested = $derived(
-    suggestion && suggestion.after !== dismissed && value === '' ? suggestion.text : null,
-  );
+  const suggested = $derived(value === '' ? suggestion : null);
   let picker = $state<HTMLInputElement | null>(null);
   /** The uploads under way: the conversation each is for, and whether it is an image, holding a place among them. */
   let uploading = $state.raw<{ owner: number | undefined; image: boolean }[]>([]);
@@ -342,10 +338,7 @@
     bind:value
     onkeydown={onKeydown}
     onpaste={onPaste}
-    oninput={() => {
-      recall.reset();
-      if (suggestion) dismissed = suggestion.after;
-    }}
+    oninput={() => recall.reset()}
     rows="1"
     placeholder={suggested ?? (running ? 'Write a message: Kelpy reads it at its next step' : 'Write a message')}
     title={suggested === null ? undefined : 'Tab: use the suggestion'}

@@ -147,8 +147,12 @@ pub struct Launch {
     pub terminal_ui: bool,
     /// How the terminal UI draws.
     pub terminal: TerminalUi,
+    /// The Web UI's port (`--port`), in place of the one in `config.toml`.
+    pub port: Option<u16>,
     /// Starts Kelpy's own SSH server.
     pub ssh: Option<Ssh>,
+    /// Minion mode: whether it starts with Kelpy, and how it runs when turned on.
+    pub minion: MinionLaunch,
 }
 
 /// How the terminal UI draws, as asked on the command line.
@@ -165,6 +169,34 @@ pub struct Ssh {
     pub port: u16,
     /// The fingerprints of keys that connect without asking (`--allow-key`).
     pub allowed_keys: Vec<String>,
+}
+
+/// Minion mode, as asked with `--minion` and the options that go with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinionLaunch {
+    /// Turned on as Kelpy starts (`--minion`), for as long as it runs.
+    pub start: bool,
+    /// The port (`--minion-port`); 0 lets the system choose.
+    pub port: u16,
+    /// Where clients connect from without asking (`--minion-allow`).
+    pub allowed: Vec<kelpy_minion::Network>,
+    /// The owner's certificate chain and key, in place of the minion's own CA.
+    pub certificate: Option<(PathBuf, PathBuf)>,
+    /// Names or addresses clients reach this computer by.
+    pub names: Vec<String>,
+}
+
+impl Default for MinionLaunch {
+    fn default() -> Self {
+        Self {
+            start: false,
+            port: kelpy_minion::DEFAULT_PORT,
+            allowed: Vec::new(),
+            certificate: None,
+            names: Vec::new(),
+        }
+    }
 }
 
 /// While Kelpy can be reached from outside, it stops by itself: after this long without activity, unless another
@@ -274,6 +306,7 @@ pub async fn take_over(home: &Home, channel: &str, from: u32) -> Result<ExitCode
     };
     let launch = Launch {
         ssh: handover.ssh.clone(),
+        minion: handover.minion.clone(),
         ..Launch::default()
     };
     let (ready, told) = tokio::sync::oneshot::channel();
@@ -570,17 +603,19 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         }
     });
 
+    // `--port` wins over `config.toml`; neither, the last start's port, else one the system chooses.
+    let web_port = launch.port.unwrap_or(config.server.port);
     let last_port_path = home.data_dir().join(LAST_PORT_FILE);
     let last_port = fs::read_to_string(&last_port_path)
         .ok()
         .and_then(|text| text.trim().parse::<u16>().ok())
-        .filter(|&port| port != 0 && config.server.port == 0);
+        .filter(|&port| port != 0 && web_port == 0);
     let listener = match port {
         // The same port as before: the pages open there reconnect by themselves.
         Some(port) => told(&mut ready, bind_released(config.server.host, port).await)?,
         None => told(
             &mut ready,
-            kelpy_gateway::bind(config.server.host, config.server.port, last_port)
+            kelpy_gateway::bind(config.server.host, web_port, last_port)
                 .await
                 .context("cannot start the local server"),
         )?,
@@ -602,6 +637,32 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         token: auth.token().to_owned(),
     };
     told(&mut ready, lock.announce(&info))?;
+
+    let activity = Arc::new(Activity::new());
+    // Minion mode: off until `--minion` or an interface turns it on.
+    let minion_launch = launch.minion.clone();
+    let minion = kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
+        port: minion_launch.port,
+        allowed: minion_launch.allowed.clone(),
+        data_dir: home.data_dir(),
+        certificate: minion_launch.certificate.clone(),
+        names: minion_launch.names.clone(),
+        agent: Arc::clone(&agent),
+        busy: {
+            let activity = Arc::clone(&activity);
+            Arc::new(move || Box::new(activity.busy()) as Box<dyn Send>)
+        },
+    });
+    if minion_launch.start {
+        // Kelpy itself stops after a while without activity: the minion stays as long as Kelpy runs.
+        told(
+            &mut ready,
+            minion
+                .enable(None)
+                .await
+                .context("cannot start Minion mode"),
+        )?;
+    }
 
     // Kelpy's own SSH server, until Kelpy stops.
     let remote = match &ssh {
@@ -646,6 +707,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
             &agent,
             &info,
             remote.as_ref(),
+            minion.view().as_ref(),
             last_port,
             &memory_line(home, &memory),
         )
@@ -683,7 +745,6 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         account: agent.account().label(),
         account_limits: agent.account().limits().map(str::to_owned),
     };
-    let activity = Arc::new(Activity::new());
     let stop_request = Arc::new(StopRequest::new());
     let router = kelpy_gateway::router(
         status,
@@ -693,6 +754,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         Arc::clone(&agent),
         Arc::clone(&stop_request),
         Arc::clone(&elevation),
+        Arc::clone(&minion),
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = kelpy_gateway::serve(listener, router, async {
@@ -762,7 +824,9 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
             if let Some(reason) = reason {
                 stop_now(&agent, &reason, stop, &mut server).await?;
             }
-            // The SSH sessions end before the lock goes: nothing reaches Kelpy once it says it stopped.
+            // The SSH sessions and the minion's clients end before the lock goes: nothing reaches Kelpy once it says
+            // it stopped.
+            minion.disable(SSH_GRACE).await;
             if let Some(remote) = remote
                 && !remote.stop(SSH_GRACE).await
             {
@@ -800,6 +864,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
     let _ = stop.send(());
     answers_saved.await;
     let _ = tokio::time::timeout_at(deadline, &mut server).await;
+    minion.disable(SSH_GRACE).await;
     if let Some(remote) = remote {
         remote.stop(SSH_GRACE).await;
     }
@@ -813,6 +878,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         stops_at: info.stops_at,
         idle_limit: info.idle_limit,
         ssh,
+        minion: launch.minion.clone(),
         memory: with_memory,
     };
     let sent = serde_json::to_vec(&handover)?;
@@ -906,6 +972,7 @@ async fn introduce(
     agent: &Agent,
     info: &RuntimeInfo,
     remote: Option<&kelpy_remote::Remote>,
+    minion: Option<&kelpy_minion::MinionView>,
     last_port: Option<u16>,
     memory: &str,
 ) -> Result<Option<kelpy_tui::Banner>> {
@@ -924,6 +991,7 @@ async fn introduce(
             login_name().as_deref().unwrap_or("you")
         )
     });
+    let serving = minion.map(minion_lines).unwrap_or_default();
     let vault = describe_vault(agent).await;
     let moved = last_port.filter(|&last| last != address.port()).map(|last| {
         format!("Port {last} of the last start was not available: open the new link, and set up an SSH tunnel again.")
@@ -956,6 +1024,7 @@ async fn introduce(
         header.push(format!("Memory: {memory}"));
         header.extend(agent.account().limits().map(str::to_owned));
         header.extend(reachable.iter().map(|line| format!("SSH: {line}")));
+        header.extend(serving.iter().map(|line| format!("Minion: {line}")));
         header.extend(moved);
         if let Some(command) = &tunnel {
             header.push(format!(
@@ -985,6 +1054,16 @@ async fn introduce(
         }
         if let Some(reachable) = &reachable {
             println!("SSH:      {reachable}");
+        }
+        for (index, line) in serving.iter().enumerate() {
+            println!(
+                "{}{line}",
+                if index == 0 {
+                    "Minion:   "
+                } else {
+                    "          "
+                }
+            );
         }
         if let Some(moved) = &moved {
             println!("{moved}");
@@ -1225,7 +1304,7 @@ pub async fn terminal_ui(
             open_browser,
             terminal_ui: true,
             terminal,
-            ssh: None,
+            ..Launch::default()
         };
         return run_foreground(home, launch, Limits::default()).await;
     }
@@ -1443,7 +1522,7 @@ pub async fn stop(home: &Home) -> Result<ExitCode> {
     };
     if let Err(error) = request_stop(&info).await {
         println!(
-            "Cannot ask Kelpy to stop ({error:#}). Press Ctrl+C in its window, or end process {}.",
+            "Cannot ask Kelpy to stop ({error:#}). Quit it in its terminal, or end process {}.",
             info.pid
         );
         return Ok(ExitCode::from(1));
@@ -1682,6 +1761,29 @@ fn browser() -> Option<fn(&str) -> std::io::Result<()>> {
             .any(set);
     (desktop && platform::ssh_connection().is_none())
         .then_some(webbrowser::open as fn(&str) -> std::io::Result<()>)
+}
+
+/// What the banner says of Minion mode: where to connect, the token, how to trust the certificate.
+fn minion_lines(minion: &kelpy_minion::MinionView) -> Vec<String> {
+    let mut lines = vec![format!(
+        "MCP at {}; each client waits for your approval here or in the Web UI",
+        minion.urls.first().map_or("?", String::as_str)
+    )];
+    lines.push(format!("Token: {}", minion.token));
+    if !minion.allowed.is_empty() {
+        lines.push(format!(
+            "Connecting without asking, with the token: clients from {}",
+            minion.allowed.join(", ")
+        ));
+    }
+    match &minion.ca_pem {
+        Some(_) => lines.push(format!(
+            "Certificate from the minion's CA (SHA-256 {}): download it from the Web UI, or data/minion-ca.pem",
+            minion.fingerprint
+        )),
+        None => lines.push(format!("Certificate: yours (SHA-256 {})", minion.fingerprint)),
+    }
+    lines
 }
 
 fn open_url(url: &str) {

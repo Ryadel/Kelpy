@@ -525,6 +525,12 @@ impl Runner {
             Effect::LoadConnections => {
                 self.spawn(async move { Ok(Update::Connections(api.connections().await?.waiting)) })
             }
+            Effect::LoadMinion => {
+                self.spawn(async move { Ok(Update::Minion(api.minion().await?)) })
+            }
+            Effect::SetMinion(on) => {
+                self.spawn(async move { Ok(Update::Minion(api.set_minion(on).await?)) })
+            }
             Effect::DecideConnection { id, allow } => {
                 self.spawn_quiet(async move { api.decide_connection(id, allow).await })
             }
