@@ -3,30 +3,34 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.6.6 (2026-12-06)
 
-- **Terminal UI quit shortcut**. Press Ctrl+Q to quit. Ctrl+C is available to the terminal for copying.
-- **Next message suggestion**. In the Web UI, the suggestion returns when you clear the message box.
-- **Minion mode**: another Kelpy, or an MCP client such as Claude Code or Codex, can use this Kelpy's tools on this
-  computer, as its model would. Turn it on with `--minion`, from the Web UI menu, *Minion mode*, or with F7 in the
-  terminal UI: MCP over HTTPS on port 7439, or the one of `--minion-port`, with a token, and each client waits for
-  your approval like an SSH connection, unless it connects from an address of `--minion-allow`. Each client's
-  calls show in a conversation of its own, with the same System access, Approval mode and rules as any other: you
-  set them there. An action that asks for approval asks on this computer and, when the client can ask you (Claude
-  Code can), there too: the first answer counts. The client can read Kelpy's memory of this computer, and its notes
-  in it are signed with its name, the one it gives over MCP (such as `inspector-cli/2.17.0`). The certificate comes
-  from a CA of the minion's own, to download and trust once, or is yours with `--minion-cert` and `--minion-key`.
-  Turned on from the Web UI or the terminal UI, it closes after an hour without calls.
-  The token stays the same from one start to the next, kept in `data/minion-token`: *New token* in the Web UI, or
-  `n` in the terminal UI's window, replaces it and drops the clients connected. A call the client cancels (Esc in
-  Claude Code) stops here too: an action waiting is not carried out, one running is stopped. A client with a wrong
-  token is told so, instead of being sent to sign in.
-  Serving as a minion, Kelpy does not open the AI setup by itself: a minion needs no AI.
+Minion mode: another Kelpy, or an MCP client such as Claude Code, can use this Kelpy's tools on this computer, with
+each client and each action approved by you.
+
+- **Minion mode**: another Kelpy, or an MCP client such as Claude Code or Codex, uses this Kelpy's tools on this
+  computer as its model would, with no AI service needed here. Turn it on with `--minion`, from the Web UI menu,
+  *Minion mode*, or with F7 in the terminal UI: MCP over HTTPS on port 7439, or the one of `--minion-port`. See the
+  [wiki](https://github.com/Ryadel/Kelpy/wiki/Minion-mode).
+- **Each client approved**: a client sends the minion's token and waits for your approval like an SSH connection,
+  unless it connects from an address of `--minion-allow`. It is named as it introduces itself, such as
+  `inspector-cli/2.17.0`. The token stays the same from one start to the next, in `data/minion-token`, until *New
+  token* in the Web UI or `n` in the terminal UI's window replaces it. A wrong token is refused with its reason.
+- **Calls as in any conversation**: each client's calls show in a conversation of its own, with the same System
+  access, Approval mode and rules as any other. An action that asks for approval asks here and, when the client can
+  ask you (Claude Code can), there too: the first answer counts. A call the client cancels (Esc in Claude Code)
+  stops here too. The client can read Kelpy's memory of this computer, and its notes in it are signed with its name.
+- **The minion's certificate**: from a CA of its own, to download and trust once, made for the name or address each
+  client connects by; `--minion-name` adds a public address behind NAT. Or yours, with `--minion-cert` and
+  `--minion-key`. Turned on from the Web UI or the terminal UI, Minion mode closes after an hour without calls. A
+  minion does not open the AI setup by itself.
 - **Approvals waiting in another conversation**: an action that waits for approval in a conversation not open now
   shows. In the Web UI, a dot marks it in the list and a notice opens it. In the terminal UI, the last row names it
   (Ctrl+R to open it) and the list marks it with `!`.
 - **`--port`** sets the Web UI's port for one start, in place of the one in `config.toml`. Without either, Kelpy
   takes the port of the last start, or one the system chooses.
+- **Terminal UI quit shortcut**: press Ctrl+Q to quit. Ctrl+C is left to the terminal for copying.
+- **Next message suggestion**: in the Web UI, the suggestion returns when you clear the message box.
 
 ## 0.6.5 (2026-12-04)
 

@@ -35,7 +35,7 @@ pub struct MinionView {
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
     pub ca_pem: Option<String>,
-    /// The addresses to connect to, one for each name the certificate is valid for.
+    /// The addresses to connect to, one for each name or address known.
     pub urls: Vec<String>,
     /// Unix time, in seconds.
     pub since: i64,

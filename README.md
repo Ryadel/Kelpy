@@ -82,7 +82,7 @@ account Kelpy runs as. In an interactive terminal they head the terminal UI, whi
 the Web UI; without a terminal Kelpy prints them:
 
 ```text
-Kelpy v0.6.5
+Kelpy v0.6.6
 
 Agent runtime started.
 Web UI:   http://127.0.0.1:54321/#code=K7QM-4ZP2
@@ -278,6 +278,11 @@ no command runs over it. Connections are logged in `logs/remote.log`, and Kelpy 
 ([wiki](https://github.com/Ryadel/Kelpy/wiki/Remote-access)).
 
 Both the code and the token are random and change at every start.
+
+With `--minion`, from the Web UI menu or with F7 in the terminal UI, Kelpy also serves its tools over MCP, on HTTPS
+port 7439, to another Kelpy or to an MCP client such as Claude Code: each client sends the minion's token and waits
+until it is allowed, then its calls go through the same approvals and rules as the model's, in a conversation of its
+own ([wiki](https://github.com/Ryadel/Kelpy/wiki/Minion-mode)).
 
 ## License
 

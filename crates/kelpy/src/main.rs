@@ -87,7 +87,8 @@ struct Cli {
     #[arg(long, value_name = "FILE", requires = "minion_cert")]
     minion_key: Option<PathBuf>,
 
-    /// A name or address clients reach this computer by, for Minion mode's certificate (repeatable).
+    /// An address clients reach this computer by that it cannot see itself, such as a public one behind NAT, for
+    /// Minion mode's certificate; names need none (repeatable).
     #[arg(long, value_name = "NAME")]
     minion_name: Vec<String>,
 

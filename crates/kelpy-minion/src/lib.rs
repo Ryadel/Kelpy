@@ -31,7 +31,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -111,7 +111,8 @@ pub struct Minion {
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
     pub ca_pem: Option<String>,
-    /// The names and addresses the certificate is valid for.
+    /// The names and addresses clients may reach the minion by, as known: with its own CA, any other name a client
+    /// uses gets a certificate too.
     pub names: Vec<String>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -235,7 +236,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         .route_service(MCP_PATH, mcp)
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), admit));
 
-    let acceptor = TlsAcceptor::from(Arc::clone(&certificate.config));
+    let tls = Arc::clone(&certificate.tls);
     let (serving, stopping) = (tasks.clone(), stop.clone());
     tasks.spawn(async move {
         loop {
@@ -246,10 +247,21 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
                     Err(_) => continue,
                 },
             };
-            let (acceptor, router, stopping) = (acceptor.clone(), router.clone(), stopping.clone());
+            let (tls, router, stopping) = (Arc::clone(&tls), router.clone(), stopping.clone());
             serving.spawn(async move {
-                let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await
-                else {
+                // The certificate is chosen once the client has said which name it connects by.
+                let local = stream.local_addr().ok().map(|local| local.ip());
+                let handshake = async {
+                    let start =
+                        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                            .await
+                            .ok()?;
+                    let config = tls
+                        .config_for(start.client_hello().server_name(), local)
+                        .ok()?;
+                    start.into_stream(config).await.ok()
+                };
+                let Ok(Some(stream)) = tokio::time::timeout(HANDSHAKE, handshake).await else {
                     return;
                 };
                 let service = tower::ServiceExt::map_request(

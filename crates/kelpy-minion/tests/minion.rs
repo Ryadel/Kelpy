@@ -58,6 +58,10 @@ async fn minion_allowing(
 
 /// An HTTPS client that trusts the minion's CA and nothing else.
 fn client(minion: &Minion) -> reqwest::Client {
+    client_builder(minion).build().unwrap()
+}
+
+fn client_builder(minion: &Minion) -> reqwest::ClientBuilder {
     let mut roots = rustls::RootCertStore::empty();
     for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(
         minion.ca_pem.as_deref().unwrap().as_bytes(),
@@ -74,8 +78,6 @@ fn client(minion: &Minion) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .user_agent("minion-test/1.0")
-        .build()
-        .unwrap()
 }
 
 /// Allows on the minion every client that asks, from now on.
@@ -492,4 +494,27 @@ async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
     let third = minion(&dir, &agent, None).await;
     assert_eq!(third.token(), renewed);
     assert!(third.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_client_reaches_the_minion_by_a_name_it_was_not_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    assert!(!minion.names.iter().any(|name| name == "minion.test"));
+    // The name resolves to this computer, as through DNS: the certificate is signed for it when the client connects.
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], minion.port));
+    let http = client_builder(&minion)
+        .resolve("minion.test", address)
+        .build()
+        .unwrap();
+    let answer = http
+        .post(minion.url("minion.test"))
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("the certificate is valid for the name");
+    assert_eq!(answer.status(), 403);
+    assert!(minion.stop(Duration::from_secs(5)).await);
 }

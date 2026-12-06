@@ -1119,7 +1119,7 @@ export interface MinionView {
   fingerprint: string;
   /** The minion's CA, as PEM, for clients to trust; none with the owner's certificate. */
   ca_pem: string | null;
-  /** The addresses to connect to, one for each name the certificate is valid for. */
+  /** The addresses to connect to, one for each name or address known. */
   urls: string[];
   /** Unix time, in seconds. */
   since: number;
