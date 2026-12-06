@@ -55,7 +55,7 @@ impl Server {
             ));
         };
         let path = PathBuf::from(&difference.record.subject);
-        let summary = format!("Put back {} as Kelpy last wrote it", path.display());
+        let summary = format!("Revert {} to Kelpy's version", path.display());
         let operated = self
             .operate(
                 session_id,

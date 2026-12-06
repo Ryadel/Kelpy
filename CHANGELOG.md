@@ -3,6 +3,22 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.7 (2026-12-06)
+
+Minion mode explains itself to its clients, and serves this computer only with `--minion-local`. The bar of changes
+made outside Kelpy is clearer, and Kelpy's own commands no longer show in it.
+
+- **Changed outside Kelpy**: the bar that lists what was changed after Kelpy is clearer. Its buttons say what they
+  do: *Keep modified file* (*Keep current state* for a service or a package) and *Revert to Kelpy's version*, and
+  *Keep all* keeps every change at once. The lines with `-` are Kelpy's version, those with `+` what is there now.
+- **Kelpy's own commands are not changes made outside it**: what a command run by Kelpy changes among the files,
+  services and packages it recorded is recorded as left by that command, no longer listed as changed outside Kelpy.
+- **`--minion-local`**: Minion mode on this computer only, over plain HTTP and without a certificate, for clients
+  that come through an SSH tunnel: no CA to trust, no port to open.
+- **Minion mode explains itself**: a client is told, as it connects, which computer this is and the account
+  commands run as, how its calls are approved, how to work as Kelpy's own model does, Kelpy's memory index, and what
+  was changed outside Kelpy.
+
 ## 0.6.6 (2026-12-06)
 
 Minion mode: another Kelpy, or an MCP client such as Claude Code, can use this Kelpy's tools on this computer, with

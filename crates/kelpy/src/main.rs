@@ -92,6 +92,11 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     minion_name: Vec<String>,
 
+    /// Serve Minion mode on this computer only (127.0.0.1), over plain HTTP and without a certificate, for clients
+    /// that come through an SSH tunnel.
+    #[arg(long, conflicts_with_all = ["minion_cert", "minion_key", "minion_name"])]
+    minion_local: bool,
+
     /// Stop after this time, e.g. 30m, 2h or 1h30m. Work in progress is allowed to finish.
     #[arg(long, value_name = "DURATION", value_parser = duration::parse)]
     shutdown_after: Option<Duration>,
@@ -227,6 +232,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     allowed: cli.minion_allow.clone(),
                     certificate: cli.minion_cert.clone().zip(cli.minion_key.clone()),
                     names: cli.minion_name.clone(),
+                    local: cli.minion_local,
                 },
             };
             runtime::run_foreground(&home, launch, limits).await

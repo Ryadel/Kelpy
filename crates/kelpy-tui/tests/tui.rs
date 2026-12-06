@@ -79,6 +79,7 @@ async fn runtime_with(
             data_dir: home.data_dir(),
             certificate: None,
             names: Vec::new(),
+            local: false,
             agent: Arc::clone(&agent),
             busy: Arc::new(|| Box::new(())),
         }),

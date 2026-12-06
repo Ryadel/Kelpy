@@ -336,7 +336,7 @@ fn report(
             })
             .collect();
         report.push_str(&format!(
-            "\n## Unexpected changes, not settled\n\n{}\n",
+            "\n## Changed outside Kelpy, not settled\n\n{}\n",
             lines.join("\n")
         ));
     }

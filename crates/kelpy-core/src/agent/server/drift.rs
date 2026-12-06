@@ -193,6 +193,79 @@ impl Server {
         Ok(())
     }
 
+    /// The records with a difference open: before a command, what was changed outside Kelpy until then.
+    pub(in crate::agent) async fn differing(&self) -> std::collections::HashSet<i64> {
+        self.store
+            .call(|store| store.differences())
+            .await
+            .map(|differences| {
+                differences
+                    .iter()
+                    .map(|difference| difference.record.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// After a command Kelpy ran for the action `action_id`: what it changed among Kelpy's records is Kelpy's own
+    /// change, recorded as that action left it, never a change made outside Kelpy. The records `outside`, differing
+    /// already when the command started (see [`Server::differing`]), stay as they are; a difference found since, by
+    /// a check that ran meanwhile, is the command's and is replaced.
+    pub(in crate::agent) async fn absorb(
+        &self,
+        action_id: i64,
+        outside: &std::collections::HashSet<i64>,
+    ) -> Result<(), AgentError> {
+        let _checking = self.checking.lock().await;
+        let records = self.store.call(|store| store.records()).await?;
+        let page = self
+            .memory
+            .join(format!("{}.md", kelpy_tools::memory::SERVER_PAGE))
+            .to_string_lossy()
+            .into_owned();
+        let mut changed = Vec::new();
+        for record in records {
+            if outside.contains(&record.id) || record.subject == page {
+                continue;
+            }
+            let (state, content) = match self
+                .executor
+                .observe(recorded_kind(record.kind), &record.subject)
+                .await
+            {
+                Ok(observed) => (observed.state, observed.content),
+                // As `check` notes it, so that the next check finds it as expected.
+                Err(error) => (format!("unreadable: {error}"), None),
+            };
+            if state != record.expected {
+                let content = content.filter(|_| record.content.is_some());
+                changed.push((record, state, content));
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .call(move |store| {
+                for (record, state, content) in &changed {
+                    store.record(
+                        record.kind,
+                        &record.subject,
+                        state,
+                        content.as_deref(),
+                        record.secret,
+                        Some(action_id),
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.events.publish(Event::DifferencesChanged);
+        drop(_checking);
+        self.write_page().await;
+        Ok(())
+    }
+
     /// The turn of an observation of the record `id` about to start; `None` if the record is gone or the turn could
     /// not be taken: then nothing is noted of it this time.
     async fn turn(&self, id: i64) -> Option<i64> {
@@ -219,7 +292,8 @@ impl Server {
             "## Changes made outside Kelpy\n\nKelpy found these differences from what it last changed and checked \
              on this server. Someone or something changed them outside Kelpy: tell the administrator when it \
              matters to the request, explain what changed and what it may mean, and do not undo them unless the \
-             administrator asks. The administrator settles them in the Web UI (Accept or Put back).\n",
+             administrator asks. The administrator settles them in the Web UI (keep the change, or revert to Kelpy's \
+             version).\n",
         );
         for difference in &differences {
             let view = view(difference);
@@ -315,7 +389,7 @@ fn page(records: &[&Record], differences: &[Difference]) -> String {
             })
             .collect();
         page.push_str(&format!(
-            "\n## Unexpected changes, not settled\n\n{}\n",
+            "\n## Changed outside Kelpy, not settled\n\n{}\n",
             lines.join("\n")
         ));
     }

@@ -41,12 +41,23 @@ async fn minion_allowing(
     idle: Option<Duration>,
     allowed: Vec<kelpy_minion::Network>,
 ) -> Minion {
+    minion_with(dir, agent, idle, allowed, false).await
+}
+
+async fn minion_with(
+    dir: &tempfile::TempDir,
+    agent: &Arc<Agent>,
+    idle: Option<Duration>,
+    allowed: Vec<kelpy_minion::Network>,
+    local: bool,
+) -> Minion {
     kelpy_minion::start(MinionOptions {
         port: 0,
         allowed,
         data_dir: dir.path().join("data"),
         certificate: None,
         names: Vec::new(),
+        local,
         agent: Arc::clone(agent),
         connections: Arc::clone(agent.connections()),
         idle,
@@ -144,6 +155,14 @@ impl ClientHandler for User {
 
 use rustls::pki_types::pem::PemObject;
 
+/// What the minion told the client about itself as it connected.
+fn told<H: ClientHandler>(service: &rmcp::service::RunningService<RoleClient, H>) -> String {
+    service
+        .peer_info()
+        .and_then(|info| info.instructions.clone())
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,6 +207,17 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     let served = |name: &str| tools.iter().any(|tool| tool.name == name);
     assert!(served("list_directory") && served("write_file") && served("remember"));
     assert!(!served("propose_plan"));
+    // Told this computer, how its calls are approved, how to work and Kelpy's memory, as it connected.
+    let told = told(&service);
+    assert!(told.starts_with("# Kelpy on "), "{told}");
+    for part in [
+        "Read-only and Ask",
+        "edit_file",
+        "read_memory",
+        "The memory index",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
 
     // The client cannot ask its user: the call waits for approval on the minion.
     let approving = approve_all(&agent);
@@ -341,6 +371,7 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
         StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
     let service = user.clone().serve(transport).await.unwrap();
+    assert!(told(&service).contains("## Approvals"));
 
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("seen.txt"), "x").unwrap();
@@ -516,5 +547,54 @@ async fn a_client_reaches_the_minion_by_a_name_it_was_not_told() {
         .await
         .expect("the certificate is valid for the name");
     assert_eq!(answer.status(), 403);
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_local_minion_serves_plain_http_on_this_computer_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(&dir, &agent, None, Vec::new(), true).await;
+    assert!(minion.local && minion.ca_pem.is_none() && minion.fingerprint.is_empty());
+    let url = minion.url("localhost");
+    assert!(url.starts_with("http://localhost:"), "{url}");
+    assert!(!dir.path().join("data").join("minion-ca.pem").exists());
+
+    // Plain HTTP, the token still required, the client still allowed first.
+    let http = reqwest::Client::builder()
+        .user_agent("minion-test/1.0")
+        .build()
+        .unwrap();
+    let refused = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let allowing = allow_all(&agent);
+    let transport = StreamableHttpClientTransport::with_client(
+        http,
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+    );
+    let service = ().serve(transport).await.unwrap();
+    assert!(!service.list_all_tools().await.unwrap().is_empty());
+    assert_eq!(agent.connections().view().open.len(), 1);
+
+    // Not reachable on this computer's other addresses.
+    let elsewhere = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+        socket.connect("192.0.2.1:9")?;
+        socket.local_addr()
+    });
+    if let Ok(elsewhere) = elsewhere
+        && !elsewhere.ip().is_loopback()
+        && !elsewhere.ip().is_unspecified()
+    {
+        let address = std::net::SocketAddr::new(elsewhere.ip(), minion.port);
+        assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_err());
+    }
+    allowing.abort();
+    let _ = service.cancel().await;
     assert!(minion.stop(Duration::from_secs(5)).await);
 }

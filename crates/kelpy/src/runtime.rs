@@ -185,6 +185,8 @@ pub struct MinionLaunch {
     pub certificate: Option<(PathBuf, PathBuf)>,
     /// Names or addresses clients reach this computer by.
     pub names: Vec<String>,
+    /// On this computer only, over plain HTTP (`--minion-local`).
+    pub local: bool,
 }
 
 impl Default for MinionLaunch {
@@ -195,6 +197,7 @@ impl Default for MinionLaunch {
             allowed: Vec::new(),
             certificate: None,
             names: Vec::new(),
+            local: false,
         }
     }
 }
@@ -647,6 +650,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         data_dir: home.data_dir(),
         certificate: minion_launch.certificate.clone(),
         names: minion_launch.names.clone(),
+        local: minion_launch.local,
         agent: Arc::clone(&agent),
         busy: {
             let activity = Arc::clone(&activity);
@@ -1777,6 +1781,9 @@ fn minion_lines(minion: &kelpy_minion::MinionView) -> Vec<String> {
         ));
     }
     match &minion.ca_pem {
+        _ if minion.local => lines.push(
+            "On this computer only, over plain HTTP: clients reach it through an SSH tunnel".to_owned(),
+        ),
         Some(_) => lines.push(format!(
             "Certificate from the minion's CA (SHA-256 {}): download it from the Web UI, or data/minion-ca.pem",
             minion.fingerprint

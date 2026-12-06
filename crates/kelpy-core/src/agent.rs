@@ -270,6 +270,12 @@ impl Agent {
         self.turns.minion_tools()
     }
 
+    /// What a minion's clients are told when they connect: this computer, how their calls are approved, how to work,
+    /// Kelpy's memory index and what was changed outside Kelpy.
+    pub async fn minion_guide(&self) -> String {
+        self.turns.minion_guide().await
+    }
+
     /// Opens the conversation where the calls of the minion client `client` show, as an answer each, with the modes
     /// of a new conversation: the administrator changes them there, as in any other.
     pub async fn minion_conversation(&self, client: &str) -> Result<Session, AgentError> {
@@ -4112,6 +4118,71 @@ mod tests {
         agent.accept_difference(id).await.unwrap();
         agent.check_server().await.unwrap();
         assert!(agent.differences().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_kelpys_own_command_changes_is_not_a_change_made_outside_kelpy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, theirs) = (dir.path().join("mine.conf"), dir.path().join("theirs.conf"));
+        let server = model("Done.").await;
+        for (path, content) in [(&mine, "listen 80;\n"), (&theirs, "listen 90;\n")] {
+            let write = json!({ "reason": "Site", "path": path, "content": content });
+            server.respond_once(CHAT, "200 OK", calling("write_file", &write));
+        }
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let session = agent
+            .create_session(None, full(Approval::Ask))
+            .await
+            .unwrap();
+        let approve = async |answer: &mut AnswerEvents| {
+            let waiting = until(answer, ActionState::Waiting).await;
+            agent
+                .decide(session.id, waiting.id, true, None, false)
+                .await
+                .unwrap();
+            until(answer, ActionState::Done).await
+        };
+        let mut answer = agent
+            .send(session.id, "Write them", ())
+            .await
+            .unwrap()
+            .started();
+        approve(&mut answer).await;
+        approve(&mut answer).await;
+        collect(answer).await;
+
+        // Changed outside Kelpy before the command: still a difference after it.
+        fs::write(&theirs, "listen 91;\n").unwrap();
+        let command = json!({
+            "reason": "Change the port",
+            "command": "echo changed > mine.conf",
+            "directory": dir.path(),
+        });
+        server.respond_once(CHAT, "200 OK", calling("run_command", &command));
+        let mut answer = agent
+            .send(session.id, "Change mine", ())
+            .await
+            .unwrap()
+            .started();
+        let ran = approve(&mut answer).await;
+        collect(answer).await;
+        // PowerShell writes it as UTF-16.
+        assert_ne!(fs::read(&mine).unwrap(), b"listen 80;\n");
+
+        agent.check_server().await.unwrap();
+        let differences = agent.differences().await.unwrap();
+        // Kelpy may name the folder in its long form.
+        assert_eq!(differences.len(), 1, "{differences:?}");
+        assert!(differences[0].subject.ends_with("theirs.conf"));
+        // The command's change is recorded as left by it.
+        let page = fs::read_to_string(dir.path().join("memory").join("server.md")).unwrap();
+        assert!(page.contains("mine.conf"), "{page}");
+        let records = agent.store.call(|store| store.records()).await.unwrap();
+        let record = records
+            .iter()
+            .find(|record| record.subject.ends_with("mine.conf"))
+            .unwrap();
+        assert_eq!(record.action_id, Some(ran.id));
     }
 
     #[tokio::test]

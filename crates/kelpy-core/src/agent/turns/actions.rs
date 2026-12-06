@@ -275,6 +275,14 @@ impl Turns {
             self.save(&action, answer).await?;
         }
 
+        // A command may change what Kelpy recorded: what changed outside Kelpy is found first, so that only what
+        // changes from here on is taken as the command's.
+        let outside = if script {
+            let _ = self.server.check(true).await;
+            self.server.differing().await
+        } else {
+            Default::default()
+        };
         let halt = CancellationToken::new();
         self.running(session_id, |running| {
             running.halts.insert(action.id, halt.clone())
@@ -347,6 +355,10 @@ impl Turns {
         }
         // What the change left, as Kelpy expects to find it: a record missed only loses a later difference.
         let _ = self.server.record(action.id, records).await;
+        // What the command changed among Kelpy's records is Kelpy's own change, whatever its end.
+        if script {
+            let _ = self.server.absorb(action.id, &outside).await;
+        }
         if stopped { Err(End::Stopped) } else { Ok(()) }
     }
 

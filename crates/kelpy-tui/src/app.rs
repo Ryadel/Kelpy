@@ -1481,6 +1481,7 @@ pub(crate) mod tests {
         assert_eq!(app.key(key(KeyCode::Enter)), [Effect::SetMinion(true)]);
         app.apply(Update::Minion(Some(Minion {
             port: 7439,
+            local: false,
             token: "t".into(),
             fingerprint: "AB".into(),
             ca_pem: Some("pem".into()),
@@ -1572,6 +1573,7 @@ pub(crate) mod tests {
         app.apply(Update::Provider(none));
         app.apply(Update::Minion(Some(Minion {
             port: 7439,
+            local: false,
             token: "t".into(),
             fingerprint: "AB".into(),
             ca_pem: None,

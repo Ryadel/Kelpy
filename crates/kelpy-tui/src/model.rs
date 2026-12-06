@@ -127,6 +127,9 @@ pub struct Connections {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Minion {
     pub port: u16,
+    /// On this computer only, over plain HTTP (`--minion-local`): no certificate.
+    #[serde(default)]
+    pub local: bool,
     pub token: String,
     pub fingerprint: String,
     /// The minion's CA, as PEM; none with a certificate of the owner's.

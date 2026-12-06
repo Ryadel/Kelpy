@@ -15,10 +15,11 @@ use kelpy_core::agent::{Agent, AgentError};
 use kelpy_core::storage::{Action, Approval, StoreError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
-    ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, EnumSchema,
-    Implementation, InputRequest, InputRequests, InputRequiredResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion, RequestStateCodec,
-    SealOptions, ServerCapabilities, ServerConfig, Tool,
+    DiscoverResult, ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema,
+    EnumSchema, Implementation, InitializeRequestParams, InitializeResult, InputRequest,
+    InputRequests, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProtocolVersion, RequestStateCodec, SealOptions, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -28,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clients::Client;
 
-/// What the server tells clients about itself.
+/// What the server tells clients about itself where nothing more can be read: when they connect, they are told
+/// this computer, how to work and Kelpy's memory index ([`Agent::minion_guide`]).
 const INSTRUCTIONS: &str = "A Kelpy minion: Kelpy's tools on this computer (its system, services, packages, files, \
 logs, network, and changes to them). Each call is carried out by Kelpy on this computer, under its rules, and shows \
 there in a conversation of this client, whose modes the person at this computer sets: a call may wait for their \
@@ -79,6 +81,31 @@ impl ServerHandler for Handler {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    /// Up to protocol 2025-11-25: the client is told this computer and how to work when it connects.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(self.agent.minion_guide().await);
+        Ok(result)
+    }
+
+    /// From protocol 2026-07-28, which has no `initialize`: the same, when the client asks.
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        let mut info = self.get_info();
+        info.instructions = Some(self.agent.minion_guide().await);
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
     }
 
     async fn list_tools(

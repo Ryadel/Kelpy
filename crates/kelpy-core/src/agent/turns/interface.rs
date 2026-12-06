@@ -94,8 +94,9 @@ you ran in this conversation. There, Restore puts a file back as it was before o
 backup: that is the administrator's own action, told to you with their next message. Report gives the handover \
 report of the conversation (what changed, what did not complete, where secrets went, what stays on the server), \
 and Export the operations that succeeded, with their arguments. When Kelpy finds that something it changed was \
-changed outside it, a bar above the conversation says so, and the administrator settles each difference with Accept \
-or Put back. Stop, beside the message box, ends your answer. The administrator may write while you work: such a \
+changed outside it, a bar above the conversation says so, and the administrator settles each difference with Keep \
+modified file (Keep current state for a service or a package), or Revert to Kelpy's version; Keep all \
+settles them all. Stop, beside the message box, ends your answer. The administrator may write while you work: such a \
 message waits, then reaches you at your next step, after the results of your actions, or once you answer; take it \
 into account from there. Stop gives the messages still waiting back to the administrator. After an answer, the message box may show in grey the administrator's likely next message, written by a separate request to the model; Tab takes it, and Suggest the next message, in the menu of the top bar, turns this on or off for every conversation. The AI provider menu in the top bar changes the service \
 and the model (Change provider); in the terminal UI, Ctrl+P opens the same setup. Files, in the top bar, uploads files to the server and lists them; the paperclip in the \
@@ -197,7 +198,13 @@ mod tests {
             assert!(log.contains(label), "{label}");
         }
         let differences = web("lib/Differences.svelte");
-        for label in [">Accept<", ">Put back<", "Unexpected changes"] {
+        for label in [
+            "'Keep modified file'",
+            "'Keep current state'",
+            "Revert to Kelpy's version",
+            ">Keep all<",
+            "Changed outside Kelpy",
+        ] {
             assert!(differences.contains(label), "{label}");
         }
         let app = web("App.svelte");

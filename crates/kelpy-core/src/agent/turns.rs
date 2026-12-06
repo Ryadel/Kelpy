@@ -132,6 +132,19 @@ pub(super) const MEMORY_TOOLS: &str = "Kelpy's memory of this server is in memor
 (`server` lists what Kelpy changed here and what was changed outside it), and note lasting facts with `remember`, \
 one a call, never a secret.";
 
+/// What a minion's clients are told of how their calls are approved (Minion mode).
+const MINION_APPROVALS: &str = "Your calls show on this computer in a conversation of your own, \"Minion: <your \
+client> at <your address>\", whose System access and Approval mode the administrator there sets; a new one is \
+Read-only and Ask. While it is Read-only, only what changes nothing runs: for a change, give the exact commands or \
+file changes, or ask the administrator to switch that conversation to System access Full. A call that needs approval \
+waits for the administrator at this computer and, when your client can ask its user, for your user too: the first \
+answer counts. It may wait minutes: do not call it again meanwhile. If a call is denied, do not ask for it again \
+unless told to. Every tool takes a `reason`, one short sentence in the user's language, read before approving. There \
+are no plans here: each change is approved on its own, and one call runs at a time.";
+
+/// The most of the memory index a minion's clients are told when they connect: the rest is read with `read_memory`.
+const MINION_INDEX: usize = 16 << 10;
+
 /// What the model is told besides [`CHANGING`] in the Approval mode Plan.
 pub(super) const PLANNING: &str = "The Approval mode is Plan: when a task needs changes, look first at what you \
 need, then propose them all with `propose_plan`, each step as the exact call you will make. Once the administrator \
@@ -1541,6 +1554,52 @@ impl Turns {
             state.error.clone_from(&ending.error);
             state.next = next;
         });
+    }
+
+    /// What a minion's clients are told when they connect (Minion mode): this computer and the account commands run
+    /// as, how their calls are approved, how to work as Kelpy's model is told, Kelpy's memory index, and what was
+    /// changed outside Kelpy.
+    pub(super) async fn minion_guide(&self) -> String {
+        let account = self.executor.account();
+        let limits = account
+            .limits()
+            .map(|limits| format!(" {limits}"))
+            .unwrap_or_default();
+        let mut guide = format!(
+            "# Kelpy on {host}\n\nThis is Kelpy {version}, an assistant for system administrators, on {host} \
+             ({system}, {arch}). Its tools look at this computer and change it: Kelpy carries out each call here, \
+             under its own rules, and runs commands as {account}.{limits}\n\n## Approvals\n\n{MINION_APPROVALS}\n\n\
+             ## How to work\n\n{CHANGING}\n\n## Memory\n\n{MEMORY_TOOLS} Notes you add are signed with your \
+             client's name.",
+            host = kelpy_common::host_name(),
+            version = env!("CARGO_PKG_VERSION"),
+            system = kelpy_common::system_name(),
+            arch = std::env::consts::ARCH,
+            account = account.label(),
+        );
+        match self.memory().await {
+            Some(index) => {
+                guide.push_str("\n\nThe memory index (`read_memory` with page MEMORY):\n\n");
+                if index.len() > MINION_INDEX {
+                    let mut end = MINION_INDEX;
+                    while !index.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    guide.push_str(&index[..end]);
+                    guide.push_str(
+                        "\n\n(Cut here: `read_memory` with page MEMORY gives all of it.)",
+                    );
+                } else {
+                    guide.push_str(&index);
+                }
+            }
+            None => guide.push_str(" Kelpy's memory of this computer is empty so far."),
+        }
+        if let Some(notes) = self.server.notes().await {
+            guide.push_str("\n\n");
+            guide.push_str(&notes);
+        }
+        guide
     }
 
     /// The memory index, at most [`MAX_MEMORY_INDEX`] bytes of it, if there is one. Read once for each answer. An

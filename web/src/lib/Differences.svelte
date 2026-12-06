@@ -1,6 +1,6 @@
 <script lang="ts">
   import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
-  import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
+  import FilePenIcon from '@lucide/svelte/icons/file-pen';
   import { Button } from '$lib/components/ui/button';
   import { cn } from '$lib/utils';
   import OperationDialog from './OperationDialog.svelte';
@@ -26,6 +26,12 @@
   let dialog = $state(false);
 
   const kinds: Record<Difference['kind'], string> = { file: 'File', service: 'Service', package: 'Package' };
+  /** What keeping it says, for its kind: a file is modified, a service or a package is in another state. */
+  const keeping: Record<Difference['kind'], string> = {
+    file: 'Keep modified file',
+    service: 'Keep current state',
+    package: 'Keep current state',
+  };
 
   /** A digest is shortened; a state is shown as it is. */
   const shown = (state: string) => (state.startsWith('sha256:') ? `content ${state.slice(7, 19)}…` : state);
@@ -39,6 +45,24 @@
     } catch (reason: unknown) {
       error = describe(reason);
     } finally {
+      busy = false;
+    }
+  }
+
+  /** Keeps every difference as it is now, one after another: one that fails stops the rest. */
+  async function keepAll() {
+    busy = true;
+    error = null;
+    let left = differences;
+    try {
+      for (const difference of differences) {
+        await acceptDifference(difference.id);
+        left = left.filter((other) => other.id !== difference.id);
+      }
+    } catch (reason: unknown) {
+      error = describe(reason);
+    } finally {
+      onChanged(left);
       busy = false;
     }
   }
@@ -63,27 +87,29 @@
 
 {#if differences.length > 0}
   <div class="mx-auto w-full max-w-conversation px-5 pt-3">
-    <div class="rounded-xl border border-amber-500/40 bg-amber-500/5 text-sm">
+    <div class="bg-muted/40 rounded-xl border text-sm">
       <button
         type="button"
         class="flex w-full items-center gap-2 px-4 py-2.5 text-left"
         aria-expanded={open}
         onclick={() => (open = !open)}
       >
-        <TriangleAlertIcon class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-        <span class="font-medium">Unexpected changes</span>
+        <FilePenIcon class="text-muted-foreground size-4 shrink-0" />
+        <span class="font-medium">Changed outside Kelpy</span>
         <span class="text-muted-foreground">
           {differences.length === 1
-            ? 'One thing Kelpy changed is no longer as it left it.'
-            : `${differences.length} things Kelpy changed are no longer as it left them.`}
+            ? 'One thing Kelpy changed was changed again since.'
+            : `${differences.length} things Kelpy changed were changed again since.`}
         </span>
         <ChevronDownIcon class={cn('text-muted-foreground ml-auto size-4 shrink-0 transition-transform', open && 'rotate-180')} />
       </button>
       {#if open}
-        <div class="max-h-[45vh] space-y-3 overflow-y-auto border-t border-amber-500/30 px-4 py-3">
+        <div class="max-h-[45vh] space-y-3 overflow-y-auto border-t px-4 py-3">
           <p class="text-muted-foreground text-xs">
-            Kelpy never reverts these by itself, and tells the AI model about them. Accept keeps what is there now;
-            Put back writes Kelpy's version again, after a backup.
+            Someone or something changed these after Kelpy. Kelpy never reverts them by itself, and tells the AI model
+            about them. Keep what is there now if the change was wanted: Kelpy then expects it. Revert to Kelpy's
+            version writes it again, after a backup. The lines with <span class="font-mono">-</span> are Kelpy's
+            version, those with <span class="font-mono">+</span> what is there now.
           </p>
           {#each differences as difference (difference.id)}
             <div class="bg-card rounded-lg border px-3 py-2.5">
@@ -103,14 +129,21 @@
                 </p>
               {/if}
               <div class="mt-2 flex gap-2">
-                <Button size="sm" variant="outline" disabled={busy} onclick={() => accept(difference)}>Accept</Button>
+                <Button size="sm" variant="outline" disabled={busy} onclick={() => accept(difference)}>
+                  {keeping[difference.kind]}
+                </Button>
                 {#if difference.can_put_back}
-                  <Button size="sm" variant="outline" disabled={busy} onclick={() => askPutBack(difference)}>Put back</Button>
+                  <Button size="sm" variant="outline" disabled={busy} onclick={() => askPutBack(difference)}>
+                    Revert to Kelpy's version
+                  </Button>
                 {/if}
               </div>
             </div>
           {/each}
-          <div class="flex items-center gap-3">
+          <div class="flex flex-wrap items-center gap-3">
+            {#if differences.length > 1}
+              <Button size="sm" disabled={busy} onclick={keepAll}>Keep all</Button>
+            {/if}
             <Button variant="link" size="sm" class="h-auto p-0 text-xs" disabled={busy} onclick={check}>Check again</Button>
             {#if error}<span class="text-destructive text-xs">{error}</span>{/if}
           </div>
@@ -124,8 +157,8 @@
   {@const difference = putting}
   <OperationDialog
     bind:open={dialog}
-    title="Put back Kelpy's version?"
-    confirm="Put back"
+    title="Revert to Kelpy's version?"
+    confirm="Revert"
     operate={(fingerprint) => putBack(sessionId, difference.id, fingerprint)}
     onDone={(action) => {
       onOperated(action);

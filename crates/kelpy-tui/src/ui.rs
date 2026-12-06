@@ -1316,15 +1316,24 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
         .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.clone()))
         .collect();
     lines.push(field("Token", minion.token.clone()));
-    lines.push(field(
-        "Certificate",
-        if minion.ca_pem.is_some() {
-            "the minion's CA: trust data/minion-ca.pem on the clients, or download it from the Web UI".to_owned()
-        } else {
-            "yours".to_owned()
-        },
-    ));
-    lines.push(field("SHA-256", minion.fingerprint.clone()));
+    if minion.local {
+        lines.push(field(
+            "Certificate",
+            "none: on this computer only, over plain HTTP; clients come through an SSH tunnel"
+                .to_owned(),
+        ));
+    } else {
+        lines.push(field(
+            "Certificate",
+            if minion.ca_pem.is_some() {
+                "the minion's CA: trust data/minion-ca.pem on the clients, or download it from the Web UI"
+                    .to_owned()
+            } else {
+                "yours".to_owned()
+            },
+        ));
+        lines.push(field("SHA-256", minion.fingerprint.clone()));
+    }
     if !minion.allowed.is_empty() {
         lines.push(field(
             "Allowed",

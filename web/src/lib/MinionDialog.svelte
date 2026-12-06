@@ -150,6 +150,12 @@
         </div>
         <div class="grid min-w-0 gap-1">
           <span class="text-muted-foreground text-xs font-medium">Certificate</span>
+          {#if minion.local}
+            <p class="text-muted-foreground text-xs">
+              None: on this computer only, over plain HTTP, as started with --minion-local. Clients reach it through an
+              SSH tunnel, which encrypts the connection, such as <code>ssh -L {minion.port}:127.0.0.1:{minion.port}</code>.
+            </p>
+          {:else}
           <p class="font-mono text-xs break-all">SHA-256 {minion.fingerprint}</p>
           {#if minion.ca_pem}
             <div class="flex flex-wrap items-center gap-2">
@@ -163,6 +169,7 @@
             </div>
           {:else}
             <p class="text-muted-foreground text-xs">Your own certificate, as given with --minion-cert.</p>
+          {/if}
           {/if}
         </div>
         <div class="grid min-w-0 gap-1">

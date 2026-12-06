@@ -55,6 +55,7 @@ fn switch(agent: &Arc<Agent>) -> Arc<kelpy_minion::Switch> {
         data_dir: tempfile::tempdir().unwrap().keep(),
         certificate: None,
         names: Vec::new(),
+        local: false,
         agent: Arc::clone(agent),
         busy: Arc::new(|| Box::new(())),
     })

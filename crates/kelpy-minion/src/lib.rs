@@ -96,6 +96,9 @@ pub struct MinionOptions {
     pub certificate: Option<(PathBuf, PathBuf)>,
     /// Names or addresses clients reach this computer by, besides those found.
     pub names: Vec<String>,
+    /// On this computer only (127.0.0.1), over plain HTTP, without a certificate: for clients that come through an
+    /// SSH tunnel, which encrypts already.
+    pub local: bool,
     pub agent: Arc<Agent>,
     pub connections: Arc<Connections>,
     /// Closes the minion after this long without calls.
@@ -107,7 +110,9 @@ pub struct MinionOptions {
 /// A minion serving, until stopped.
 pub struct Minion {
     pub port: u16,
-    /// The certificate's fingerprint: of the minion's CA, or of the owner's certificate.
+    /// On this computer only, over plain HTTP (see [`MinionOptions::local`]).
+    pub local: bool,
+    /// The certificate's fingerprint: of the minion's CA, or of the owner's certificate; empty when local.
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
     pub ca_pem: Option<String>,
@@ -142,7 +147,8 @@ impl Minion {
             Ok(IpAddr::V6(address)) => format!("[{address}]"),
             _ => name.to_owned(),
         };
-        format!("https://{host}:{}{MCP_PATH}", self.port)
+        let scheme = if self.local { "http" } else { "https" };
+        format!("{scheme}://{host}:{}{MCP_PATH}", self.port)
     }
 
     /// Signalled once the minion stopped: asked to, or closed after a while without calls.
@@ -179,20 +185,27 @@ struct Peer(SocketAddr);
 
 /// Starts a minion as `options` say.
 pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
-    let names = tls::names(&options.names);
-    let certificate = match &options.certificate {
-        Some((cert, key)) => tls::theirs(cert, key)?,
-        None => tls::ours(&options.data_dir, names.clone())?,
+    let (names, certificate) = if options.local {
+        (vec!["localhost".to_owned(), "127.0.0.1".to_owned()], None)
+    } else {
+        let names = tls::names(&options.names);
+        let certificate = match &options.certificate {
+            Some((cert, key)) => tls::theirs(cert, key)?,
+            None => tls::ours(&options.data_dir, names.clone())?,
+        };
+        (names, Some(certificate))
     };
-    let listener = TcpListener::bind(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        options.port,
-    ))
-    .await
-    .map_err(|error| MinionError::Listen {
-        port: options.port,
-        error,
-    })?;
+    let address = if options.local {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(address), options.port))
+        .await
+        .map_err(|error| MinionError::Listen {
+            port: options.port,
+            error,
+        })?;
     let port = listener.local_addr()?.port();
     let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
     let clients = Arc::new(Clients::new(
@@ -236,7 +249,9 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         .route_service(MCP_PATH, mcp)
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), admit));
 
-    let tls = Arc::clone(&certificate.tls);
+    let tls = certificate
+        .as_ref()
+        .map(|certificate| Arc::clone(&certificate.tls));
     let (serving, stopping) = (tasks.clone(), stop.clone());
     tasks.spawn(async move {
         loop {
@@ -247,8 +262,12 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
                     Err(_) => continue,
                 },
             };
-            let (tls, router, stopping) = (Arc::clone(&tls), router.clone(), stopping.clone());
+            let (tls, router, stopping) = (tls.clone(), router.clone(), stopping.clone());
             serving.spawn(async move {
+                let Some(tls) = tls else {
+                    serve(stream, router, peer, stopping).await;
+                    return;
+                };
                 // The certificate is chosen once the client has said which name it connects by.
                 let local = stream.local_addr().ok().map(|local| local.ip());
                 let handshake = async {
@@ -261,22 +280,8 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
                         .ok()?;
                     start.into_stream(config).await.ok()
                 };
-                let Ok(Some(stream)) = tokio::time::timeout(HANDSHAKE, handshake).await else {
-                    return;
-                };
-                let service = tower::ServiceExt::map_request(
-                    router,
-                    move |mut request: http::Request<hyper::body::Incoming>| {
-                        request.extensions_mut().insert(Peer(peer));
-                        request
-                    },
-                );
-                let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                let connection = builder
-                    .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
-                tokio::select! {
-                    _ = connection => {}
-                    () = stopping.cancelled() => {}
+                if let Ok(Some(stream)) = tokio::time::timeout(HANDSHAKE, handshake).await {
+                    serve(stream, router, peer, stopping).await;
                 }
             });
         }
@@ -302,21 +307,47 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
             }
         });
     }
+    let (fingerprint, ca_pem, names) = match certificate {
+        Some(certificate) if !certificate.names.is_empty() => (
+            certificate.fingerprint,
+            certificate.ca_pem,
+            certificate.names,
+        ),
+        Some(certificate) => (certificate.fingerprint, certificate.ca_pem, names),
+        None => (String::new(), None, names),
+    };
     Ok(Minion {
         port,
-        fingerprint: certificate.fingerprint,
-        ca_pem: certificate.ca_pem,
-        names: if certificate.names.is_empty() {
-            names
-        } else {
-            certificate.names
-        },
+        local: options.local,
+        fingerprint,
+        ca_pem,
+        names,
         stop,
         tasks,
         clients,
         shared,
         data_dir: options.data_dir,
     })
+}
+
+/// Serves HTTP on the connection `io` from `peer`, until it ends or the minion stops.
+async fn serve<IO>(io: IO, router: axum::Router, peer: SocketAddr, stopping: CancellationToken)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = tower::ServiceExt::map_request(
+        router,
+        move |mut request: http::Request<hyper::body::Incoming>| {
+            request.extensions_mut().insert(Peer(peer));
+            request
+        },
+    );
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let connection = builder.serve_connection(TokioIo::new(io), TowerToHyperService::new(service));
+    tokio::select! {
+        _ = connection => {}
+        () = stopping.cancelled() => {}
+    }
 }
 
 /// Lets a request through only with the minion's token, from a client allowed on the minion, which goes with it to

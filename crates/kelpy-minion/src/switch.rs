@@ -21,6 +21,8 @@ pub struct SwitchOptions {
     pub data_dir: PathBuf,
     pub certificate: Option<(PathBuf, PathBuf)>,
     pub names: Vec<String>,
+    /// On this computer only, over plain HTTP (see [`MinionOptions::local`]).
+    pub local: bool,
     pub agent: Arc<Agent>,
     pub busy: Busy,
 }
@@ -29,9 +31,11 @@ pub struct SwitchOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MinionView {
     pub port: u16,
+    /// On this computer only, over plain HTTP, for clients through an SSH tunnel: no certificate.
+    pub local: bool,
     /// What clients send as `Authorization: Bearer <token>`.
     pub token: String,
-    /// The fingerprint of the minion's CA, or of the owner's certificate.
+    /// The fingerprint of the minion's CA, or of the owner's certificate; empty when local.
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
     pub ca_pem: Option<String>,
@@ -85,6 +89,7 @@ impl Switch {
                 data_dir: options.data_dir.clone(),
                 certificate: options.certificate.clone(),
                 names: options.names.clone(),
+                local: options.local,
                 agent: Arc::clone(&options.agent),
                 connections: Arc::clone(options.agent.connections()),
                 idle,
@@ -94,6 +99,7 @@ impl Switch {
         );
         let view = MinionView {
             port: minion.port,
+            local: minion.local,
             token: minion.token(),
             fingerprint: minion.fingerprint.clone(),
             ca_pem: minion.ca_pem.clone(),
