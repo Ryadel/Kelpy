@@ -9,6 +9,7 @@ mod handler;
 mod switch;
 pub mod tls;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -57,6 +58,15 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// No browser page may call a minion: an `Origin` never matches this.
 const NO_ORIGIN: &str = "https://kelpy-minion.invalid:443";
+
+/// The most a request may send, as for the MCP service itself.
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// The header naming the MCP session of a request, up to protocol 2025-11-25.
+const SESSION_HEADER: &str = "mcp-session-id";
+
+/// The most MCP sessions whose client is remembered: past it they are forgotten, and their clients start again.
+const MAX_SESSIONS: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MinionError {
@@ -158,6 +168,8 @@ struct Shared {
     /// When the last request came, in Unix seconds, and how many are under way: the idle close waits for both.
     last: AtomicI64,
     busy: AtomicUsize,
+    /// The client of each MCP session, as it named itself when the session began: its later requests do not say.
+    sessions: Mutex<HashMap<String, String>>,
 }
 
 /// The address a request came from.
@@ -194,6 +206,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         clients: Arc::clone(&clients),
         last: AtomicI64::new(unix_now()),
         busy: AtomicUsize::new(0),
+        sessions: Mutex::default(),
     });
 
     let agent = Arc::clone(&options.agent);
@@ -296,32 +309,58 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
 
 /// Lets a request through only with the minion's token, from a client allowed on the minion, which goes with it to
 /// the handler.
-async fn admit(State(shared): State<Arc<Shared>>, mut request: Request, next: Next) -> Response {
+async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
     shared.last.store(unix_now(), Ordering::Relaxed);
-    let sent = request
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
+    // Read first: the request is not held across the waits below.
+    let [sent, session, user_agent] = [
+        http::header::AUTHORIZATION.as_str(),
+        SESSION_HEADER,
+        http::header::USER_AGENT.as_str(),
+    ]
+    .map(|name| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    });
+    let sent = sent.unwrap_or_default();
+    let sent = sent.strip_prefix("Bearer ").unwrap_or_default();
     let token = lock(&shared.token).clone();
     if !bool::from(sent.as_bytes().ct_eq(token.as_bytes())) {
+        // 403, not 401: MCP clients take a 401 as a request to sign in with OAuth, which a minion does not use, and
+        // then fail without saying that the token is wrong.
         return (
-            StatusCode::UNAUTHORIZED,
-            "Send the minion's token as Authorization: Bearer <token>. It is shown where the minion was turned on.",
+            StatusCode::FORBIDDEN,
+            "Wrong or missing token: send the minion's token as Authorization: Bearer <token>. It is shown where the minion was turned on.",
         )
             .into_response();
     }
     let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let agent = request
-        .headers()
-        .get(http::header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let client: Arc<Client> = match shared.clients.admit(peer.ip(), &agent).await {
+    let user_agent = user_agent.unwrap_or_default();
+    let ending = request.method() == http::Method::DELETE;
+    // The body is read here to find who the client says it is, then handed on as it came.
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request is too large for the minion.",
+        )
+            .into_response();
+    };
+    let agent = match (clients::named(&body), &session) {
+        (Some(named), _) => named,
+        (None, Some(session)) => match lock(&shared.sessions).get(session) {
+            Some(agent) => agent.clone(),
+            // As the MCP service would answer: the client starts a new session.
+            None => return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response(),
+        },
+        (None, None) => clients::shown(&user_agent),
+    };
+    let mut request = Request::from_parts(parts, axum::body::Body::from(body));
+    let client: Arc<Client> = match shared.clients.admit(peer.ip(), agent.clone()).await {
         Ok(client) => client,
         Err(Refused::Refused) => {
             return (
@@ -344,6 +383,21 @@ async fn admit(State(shared): State<Arc<Shared>>, mut request: Request, next: Ne
     let response = next.run(request).await;
     shared.busy.fetch_sub(1, Ordering::Relaxed);
     shared.last.store(unix_now(), Ordering::Relaxed);
+    let begun = response
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let mut sessions = lock(&shared.sessions);
+    if let Some(begun) = begun.filter(|begun| session.as_deref() != Some(begun)) {
+        if sessions.len() >= MAX_SESSIONS {
+            sessions.clear();
+        }
+        sessions.insert(begun.to_owned(), agent);
+    }
+    if let Some(session) = session.filter(|_| ending) {
+        sessions.remove(&session);
+    }
+    drop(sessions);
     response
 }
 

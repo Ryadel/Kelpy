@@ -150,7 +150,8 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     let url = minion.url("localhost");
     let http = client(&minion);
 
-    // Without the token: nothing, and nobody is asked.
+    // Without the token: nothing, and nobody is asked. Not 401, which MCP clients take as a request to sign in with
+    // OAuth.
     let refused = http
         .post(&url)
         .header("Content-Type", "application/json")
@@ -158,15 +159,29 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
         .send()
         .await
         .unwrap();
-    assert_eq!(refused.status(), 401);
+    assert_eq!(refused.status(), 403);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .starts_with("Wrong or missing token")
+    );
     assert!(agent.connections().view().waiting.is_empty());
 
+    // Named by what it says over MCP, not by its User-Agent, in every request of its session.
     let allowing = allow_all(&agent);
     let transport = StreamableHttpClientTransport::with_client(
         http,
         StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
-    let service = ().serve(transport).await.unwrap();
+    let service = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("Test Client", "2.0"),
+    )
+    .serve(transport)
+    .await
+    .unwrap();
     let tools = service.list_all_tools().await.unwrap();
     let served = |name: &str| tools.iter().any(|tool| tool.name == name);
     assert!(served("list_directory") && served("write_file") && served("remember"));
@@ -190,11 +205,11 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     // On the minion: the client listed as connected, its call in a conversation of its own.
     let open = agent.connections().view().open;
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].user, "minion-test/1.0");
+    assert_eq!(open[0].user, "Test Client/2.0");
     let sessions = agent.sessions().await.unwrap();
     let session = sessions
         .iter()
-        .find(|session| session.title.starts_with("Minion: minion-test/1.0 at "))
+        .find(|session| session.title.starts_with("Minion: Test Client/2.0 at "))
         .unwrap();
     let messages = agent.messages(session.id).await.unwrap();
     let action = &messages[1].actions[0];
@@ -246,7 +261,7 @@ async fn a_client_from_an_allowed_address_connects_without_asking_but_with_the_t
         .send()
         .await
         .unwrap();
-    assert_eq!(without_token.status(), 401);
+    assert_eq!(without_token.status(), 403);
 
     // Nobody allows it: it is let in by its address, listed and logged as such.
     let transport = StreamableHttpClientTransport::with_client(
@@ -472,7 +487,7 @@ async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(with_old.status(), 401);
+    assert_eq!(with_old.status(), 403);
     assert!(second.stop(Duration::from_secs(5)).await);
     let third = minion(&dir, &agent, None).await;
     assert_eq!(third.token(), renewed);

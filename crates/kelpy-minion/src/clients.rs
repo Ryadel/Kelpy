@@ -1,4 +1,5 @@
-//! The clients of a minion. Each one, told apart by its address and the program it says it is, is asked about once
+//! The clients of a minion. Each one, told apart by its address and the program it says it is (the name and version
+//! it gives over MCP, or else its `User-Agent`), is asked about once
 //! on the minion's interfaces, like an SSH connection, unless its address was allowed when Kelpy started; allowed, it
 //! stays allowed until the minion stops, refused, it stays refused. Its calls show in a conversation of its own, made at its first call, one call at a time.
 
@@ -79,18 +80,15 @@ impl Clients {
         }
     }
 
-    /// The client at `address` that says it is `agent` (its `User-Agent`), once allowed: asked about on the minion
-    /// the first time, waiting up to [`ADMIT_WAIT`] for the decision, unless its address is allowed.
+    /// The client at `address` that says it is `agent` (as [`named`] or [`shown`] give it), once allowed: asked
+    /// about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision, unless its address is
+    /// allowed.
     pub async fn admit(
         self: &Arc<Self>,
         address: IpAddr,
-        agent: &str,
+        agent: String,
     ) -> Result<Arc<Client>, Refused> {
-        let agent = shown(agent);
-        let key = Key {
-            address,
-            agent: agent.clone(),
-        };
+        let key = Key { address, agent };
         let mut decided = {
             let mut entries = lock(&self.entries);
             match entries.get(&key) {
@@ -233,23 +231,59 @@ impl std::fmt::Display for Network {
     }
 }
 
-/// The program a client says it is, as it can be shown: its first word (such as `claude-code/2.1.300`), control
-/// characters as `?`, cut.
-fn shown(agent: &str) -> String {
+/// The program a client says it is in its `User-Agent`, as it can be shown: its first word (such as
+/// `claude-code/2.1.300`), control characters as `?`, cut.
+pub fn shown(agent: &str) -> String {
     let first = agent.split_whitespace().next().unwrap_or_default();
-    let mut shown: String = first
+    if first.is_empty() {
+        "an MCP client".to_owned()
+    } else {
+        cleaned(first)
+    }
+}
+
+/// The program a client says it is over MCP, as `name/version` (such as `mcp-inspector/2.17.0`), if `body` gives
+/// it: in `initialize` up to protocol 2025-11-25, in each request's `_meta` from 2026-07-28. Node.js clients, among
+/// others, send only `node` as their `User-Agent`.
+pub fn named(body: &[u8]) -> Option<String> {
+    let sent: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = match sent {
+        serde_json::Value::Array(messages) => messages,
+        message => vec![message],
+    };
+    messages.iter().find_map(|message| {
+        let params = message.get("params")?;
+        let info = params.get("clientInfo").or_else(|| {
+            params
+                .get("_meta")?
+                .get("io.modelcontextprotocol/clientInfo")
+        })?;
+        let name = info.get("name")?.as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(
+            match info.get("version").and_then(|version| version.as_str()) {
+                Some(version) if !version.trim().is_empty() => {
+                    cleaned(&format!("{name}/{}", version.trim()))
+                }
+                _ => cleaned(name),
+            },
+        )
+    })
+}
+
+/// `text` as it can be shown: control characters as `?`, cut.
+fn cleaned(text: &str) -> String {
+    let mut shown: String = text
         .chars()
         .take(MAX_AGENT)
         .map(|char| if char.is_control() { '?' } else { char })
         .collect();
-    if first.chars().nth(MAX_AGENT).is_some() {
+    if text.chars().nth(MAX_AGENT).is_some() {
         shown.push('…');
     }
-    if shown.is_empty() {
-        "an MCP client".to_owned()
-    } else {
-        shown
-    }
+    shown
 }
 
 #[cfg(test)]
@@ -286,5 +320,24 @@ mod tests {
         assert_eq!(shown(""), "an MCP client");
         assert_eq!(shown("a\u{1b}b"), "a?b");
         assert_eq!(shown(&"x".repeat(100)).chars().count(), MAX_AGENT + 1);
+    }
+
+    #[test]
+    fn a_client_is_named_by_what_it_says_over_mcp() {
+        let initialize = br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25",
+            "capabilities":{},"clientInfo":{"name":"mcp-inspector","version":"2.17.0"}}}"#;
+        assert_eq!(named(initialize).as_deref(), Some("mcp-inspector/2.17.0"));
+        let modern = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{
+            "io.modelcontextprotocol/clientInfo":{"name":"Claude Code","version":" "}}}}"#;
+        assert_eq!(named(modern).as_deref(), Some("Claude Code"));
+        let batch = br#"[{"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"a\u001bb","version":"1"}}}]"#;
+        assert_eq!(named(batch).as_deref(), Some("a?b/1"));
+        assert_eq!(
+            named(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+            None
+        );
+        assert_eq!(named(br#"{"params":{"clientInfo":{"name":" "}}}"#), None);
+        assert_eq!(named(b""), None);
     }
 }
