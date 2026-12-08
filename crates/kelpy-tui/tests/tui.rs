@@ -334,11 +334,12 @@ async fn f7_turns_minion_mode_on_and_shows_how_to_connect() {
         .await
         .unwrap();
     let shown = screen(&terminal);
-    // On, its console takes the screen.
+    // On, its console takes the screen. A long host name puts the first address under its label.
     for expected in [
         " MINION ",
         "each client's own model decides what to do.",
-        "Address  https://",
+        "Address",
+        "https://localhost:",
         "Token",
         "New clients start with",
         "No client yet",
