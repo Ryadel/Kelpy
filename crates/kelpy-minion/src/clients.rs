@@ -1,7 +1,8 @@
 //! The clients of a minion. Each one, told apart by its address and the program it says it is (the name and version
 //! it gives over MCP, or else its `User-Agent`), is asked about once
 //! on the minion's interfaces, like an SSH connection, unless its address was allowed when Kelpy started; allowed, it
-//! stays allowed until the minion stops, refused, it stays refused. Its calls show in a conversation of its own, made at its first call, one call at a time.
+//! stays allowed until the minion stops or the administrator disconnects it, refused or disconnected, it stays
+//! refused until the minion starts again or its token is renewed. Its calls show in a conversation of its own, made at its first call, one call at a time.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -31,7 +32,28 @@ pub struct Client {
     pub conversation: Arc<tokio::sync::Mutex<Option<i64>>>,
     /// Its calls whose question about an approval went back to it, by number, until it answers.
     pub pending: Mutex<HashMap<u64, Pending>>,
-    _open: Open,
+    /// Cancelled when it is disconnected or its token renewed: each of its calls stops with it, running, waiting
+    /// for approval or queued behind another (see [`Client::call_stop`]).
+    revoked: CancellationToken,
+    /// Its connection's number, as the interfaces list it.
+    connection: u64,
+    /// Listed as connected while held: given up when the administrator disconnects it, even while one of its
+    /// requests still holds the client.
+    open: Mutex<Option<Open>>,
+}
+
+impl Client {
+    /// What stops one of its calls: cancelled when the client gives the call up, and when the client is revoked.
+    pub fn call_stop(&self) -> CancellationToken {
+        self.revoked.child_token()
+    }
+
+    /// Its conversation, as the interfaces list it with its connection.
+    pub fn attach(&self, session_id: i64) {
+        if let Some(open) = lock(&self.open).as_ref() {
+            open.set_session(session_id);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -50,18 +72,30 @@ enum Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// Refused on the minion, or nobody decided in time.
-    Refused,
+    Denied,
     /// Nobody decided yet: it may connect again.
     Waiting,
+    /// The token it came with was renewed meanwhile.
+    Renewed,
 }
 
 pub struct Clients {
     connections: Arc<Connections>,
     /// Where clients connect from without asking.
     allowed: Vec<Network>,
-    entries: Mutex<HashMap<Key, Entry>>,
+    entries: Mutex<Entries>,
     tasks: TaskTracker,
     stop: CancellationToken,
+}
+
+/// The clients known with the token as it is: a decision is kept only for the token it was asked with.
+#[derive(Default)]
+struct Entries {
+    known: HashMap<Key, Entry>,
+    /// Which token they are for: one more at each renewal.
+    generation: u64,
+    /// Ends the questions still waiting when the token is renewed.
+    renewed: CancellationToken,
 }
 
 impl Clients {
@@ -80,20 +114,32 @@ impl Clients {
         }
     }
 
+    /// Which token the clients are known for: read together with the token (see [`Clients::admit`]).
+    pub fn generation(&self) -> u64 {
+        lock(&self.entries).generation
+    }
+
     /// The client at `address` that says it is `agent` (as [`named`] or [`shown`] give it), once allowed: asked
     /// about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision, unless its address is
-    /// allowed.
+    /// allowed. `generation` is [`Clients::generation`] as it was when the request's token was found right: with the
+    /// token renewed since, the request is refused.
     pub async fn admit(
         self: &Arc<Self>,
         address: IpAddr,
         agent: String,
+        generation: u64,
     ) -> Result<Arc<Client>, Refused> {
         let key = Key { address, agent };
         let mut decided = {
             let mut entries = lock(&self.entries);
+            if entries.generation != generation {
+                return Err(Refused::Renewed);
+            }
+            let renewed = entries.renewed.clone();
+            let entries = &mut entries.known;
             match entries.get(&key) {
                 Some(Entry::Allowed(client)) => return Ok(Arc::clone(client)),
-                Some(Entry::Refused) => return Err(Refused::Refused),
+                Some(Entry::Refused) => return Err(Refused::Denied),
                 Some(Entry::Waiting(decided)) => decided.clone(),
                 None if self.allowed.iter().any(|network| network.contains(address)) => {
                     let open = self.connections.allow(request(&key), "--minion-allow");
@@ -104,39 +150,83 @@ impl Clients {
                 None => {
                     let (tell, decided) = watch::channel(());
                     entries.insert(key.clone(), Entry::Waiting(decided.clone()));
-                    self.ask(key.clone(), tell);
+                    self.ask(key.clone(), tell, generation, renewed);
                     decided
                 }
             }
         };
         let _ = tokio::time::timeout(ADMIT_WAIT, decided.changed()).await;
-        match lock(&self.entries).get(&key) {
+        let entries = lock(&self.entries);
+        if entries.generation != generation {
+            return Err(Refused::Renewed);
+        }
+        match entries.known.get(&key) {
             Some(Entry::Allowed(client)) => Ok(Arc::clone(client)),
-            Some(Entry::Refused) => Err(Refused::Refused),
+            Some(Entry::Refused) => Err(Refused::Denied),
             _ => Err(Refused::Waiting),
         }
     }
 
-    /// Asks about `key` on the minion's interfaces, in a task of its own: the decision outlives the request.
-    fn ask(self: &Arc<Self>, key: Key, tell: watch::Sender<()>) {
+    /// Asks about `key` on the minion's interfaces, in a task of its own: the decision outlives the request, not
+    /// the token it was asked with (`generation`, until `renewed`).
+    fn ask(
+        self: &Arc<Self>,
+        key: Key,
+        tell: watch::Sender<()>,
+        generation: u64,
+        renewed: CancellationToken,
+    ) {
         let clients = Arc::clone(self);
         self.tasks.spawn(async move {
             let decided = tokio::select! {
                 () = clients.stop.cancelled() => None,
+                () = renewed.cancelled() => return,
                 decided = clients.connections.ask(request(&key)) => decided,
             };
             let entry = match decided {
                 Some(open) => Entry::Allowed(client(&key, open)),
                 None => Entry::Refused,
             };
-            lock(&clients.entries).insert(key, entry);
-            let _ = tell.send(());
+            let mut entries = lock(&clients.entries);
+            // Decided just as the token was renewed: the client is asked about again with the new one.
+            if entries.generation == generation {
+                entries.known.insert(key, entry);
+                drop(entries);
+                let _ = tell.send(());
+            }
         });
     }
 
-    /// Forgets every client: they are no longer listed as connected.
+    /// Disconnects the allowed client whose connection is `connection`: no longer listed as connected, its calls
+    /// stopped, and refused from now on, even from an address allowed without asking, until the minion starts again
+    /// or the token is renewed. Returns its label, if it was connected.
+    pub fn disconnect(&self, connection: u64) -> Option<String> {
+        let mut entries = lock(&self.entries);
+        let (key, client) = entries.known.iter().find_map(|(key, entry)| match entry {
+            Entry::Allowed(client) if client.connection == connection => {
+                Some((key.clone(), Arc::clone(client)))
+            }
+            _ => None,
+        })?;
+        entries.known.insert(key, Entry::Refused);
+        drop(entries);
+        client.revoked.cancel();
+        lock(&client.open).take();
+        Some(client.label.clone())
+    }
+
+    /// Forgets every client, for a token renewed: they are no longer listed as connected, their calls stop, the
+    /// questions still waiting end, and a request that came with the old token is refused.
     pub fn clear(&self) {
-        lock(&self.entries).clear();
+        let mut entries = lock(&self.entries);
+        entries.generation += 1;
+        for entry in entries.known.values() {
+            if let Entry::Allowed(client) = entry {
+                client.revoked.cancel();
+            }
+        }
+        entries.known.clear();
+        std::mem::take(&mut entries.renewed).cancel();
     }
 }
 
@@ -157,7 +247,9 @@ fn client(key: &Key, open: Open) -> Arc<Client> {
         label: format!("{} at {}", key.agent, key.address),
         conversation: Arc::default(),
         pending: Mutex::default(),
-        _open: open,
+        revoked: CancellationToken::new(),
+        connection: open.id(),
+        open: Mutex::new(Some(open)),
     })
 }
 

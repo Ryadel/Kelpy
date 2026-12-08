@@ -4,7 +4,7 @@ use futures_util::Stream;
 use kelpy_client::{Client, ClientError, Method};
 use serde_json::json;
 
-use crate::model::{Connections, Conversation, Minion, ProviderInfo, Session};
+use crate::model::{Connections, Conversation, Minion, ProviderInfo, Session, StartingModes};
 
 /// A conversation as listed, with whether an action of it waits for approval.
 #[derive(serde::Deserialize)]
@@ -140,6 +140,33 @@ impl Api {
         self.0
             .send(Method::POST, "/api/minion/token", &json!({}))
             .await
+    }
+
+    /// What Minion mode's new clients' conversations start with, on or off.
+    pub(crate) async fn minion_modes(&self) -> Result<StartingModes, ClientError> {
+        self.0.get("/api/minion/modes").await
+    }
+
+    /// Changes what Minion mode's new clients' conversations start with: those made keep theirs.
+    pub(crate) async fn set_minion_modes(
+        &self,
+        access: kelpy_core::agent::Access,
+        approval: kelpy_core::agent::Approval,
+    ) -> Result<StartingModes, ClientError> {
+        self.0
+            .send(
+                Method::PUT,
+                "/api/minion/modes",
+                &json!({ "access": access, "approval": approval }),
+            )
+            .await
+    }
+
+    /// Drops the minion's client `id`, as listed among the open connections: it cannot connect again until Minion
+    /// mode starts again or the token is renewed.
+    pub(crate) async fn disconnect_client(&self, id: u64) -> Result<(), ClientError> {
+        let path = format!("/api/minion/clients/{id}/disconnect");
+        self.0.act(Method::POST, &path, None::<&()>).await
     }
 
     pub(crate) async fn cancel(&self, session: i64) -> Result<(), ClientError> {

@@ -5,7 +5,15 @@
   import { cn } from '$lib/utils';
   import OperationDialog from './OperationDialog.svelte';
   import { diffLine, diffLines } from './actions';
-  import { acceptDifference, checkDifferences, describe, putBack, type Action, type Difference } from './api';
+  import {
+    acceptDifference,
+    checkDifferences,
+    describe,
+    fetchDifferences,
+    putBack,
+    type Action,
+    type Difference,
+  } from './api';
   import { dateTime } from './dates';
 
   interface Props {
@@ -14,10 +22,14 @@
     sessionId: number;
     /** An operation ran: it joins the Command log. */
     onOperated: (action: Action) => void;
-    onChanged: (differences: Difference[]) => void;
+    /**
+     * Reads the differences with `read` and shows them, or what `otherwise` gives should it fail, unless a read started
+     * since, such as one after an event, was shown already.
+     */
+    read: (read: () => Promise<Difference[]>, otherwise?: () => Difference[]) => Promise<void>;
   }
 
-  let { differences, sessionId, onOperated, onChanged }: Props = $props();
+  let { differences, sessionId, onOperated, read }: Props = $props();
 
   let open = $state(false);
   let busy = $state(false);
@@ -36,12 +48,20 @@
   /** A digest is shortened; a state is shown as it is. */
   const shown = (state: string) => (state.startsWith('sha256:') ? `content ${state.slice(7, 19)}…` : state);
 
+  /**
+   * The differences as Kelpy has them now, after settling some: one found meanwhile stays listed. Without an answer,
+   * those shown less the ones `settled`. Like every read of them, it does not put back a list older than one shown.
+   */
+  async function reread(settled: number[]) {
+    await read(fetchDifferences, () => differences.filter((other) => !settled.includes(other.id)));
+  }
+
   async function accept(difference: Difference) {
     busy = true;
     error = null;
     try {
       await acceptDifference(difference.id);
-      onChanged(differences.filter((other) => other.id !== difference.id));
+      await reread([difference.id]);
     } catch (reason: unknown) {
       error = describe(reason);
     } finally {
@@ -49,20 +69,23 @@
     }
   }
 
-  /** Keeps every difference as it is now, one after another: one that fails stops the rest. */
+  /**
+   * Keeps every difference shown, as it is now, one after another: one that fails stops the rest. One found meanwhile
+   * is not kept unseen: it stays listed.
+   */
   async function keepAll() {
     busy = true;
     error = null;
-    let left = differences;
+    const settled: number[] = [];
     try {
       for (const difference of differences) {
         await acceptDifference(difference.id);
-        left = left.filter((other) => other.id !== difference.id);
+        settled.push(difference.id);
       }
     } catch (reason: unknown) {
       error = describe(reason);
     } finally {
-      onChanged(left);
+      await reread(settled);
       busy = false;
     }
   }
@@ -71,7 +94,7 @@
     busy = true;
     error = null;
     try {
-      onChanged(await checkDifferences());
+      await read(checkDifferences);
     } catch (reason: unknown) {
       error = describe(reason);
     } finally {
@@ -163,7 +186,7 @@
     onDone={(action) => {
       onOperated(action);
       if (action.state === 'done') {
-        onChanged(differences.filter((other) => other.id !== difference.id));
+        void reread([difference.id]);
       }
     }}
   />

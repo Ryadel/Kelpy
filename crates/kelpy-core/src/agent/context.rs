@@ -120,7 +120,7 @@ pub(super) fn assumed_window(kind: Kind, model: &str) -> u64 {
         .map_or(
             match kind {
                 Kind::Anthropic => 200_000,
-                Kind::OpenAi | Kind::ChatGpt => 128_000,
+                Kind::OpenAi | Kind::ChatGpt | Kind::Copilot => 128_000,
                 Kind::OpenAiCompatible => 32_000,
                 Kind::Ollama => 4_096,
             },

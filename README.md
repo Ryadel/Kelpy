@@ -26,8 +26,8 @@ Typical uses:
 - Diagnose failing services using their status, logs and configuration.
 - Investigate port conflicts, disk-space problems and resource usage.
 
-Kelpy supports OpenAI and ChatGPT (Codex CLI or agent sign-in), Anthropic's Claude API, any OpenAI-compatible
-service, and local models served by Ollama.
+Kelpy supports OpenAI and ChatGPT (Codex CLI or agent sign-in), GitHub Copilot plans, Anthropic's Claude API, any
+OpenAI-compatible service, and local models served by Ollama.
 
 The [wiki](https://github.com/Ryadel/Kelpy/wiki) covers installation, the AI services, the command line, security
 and troubleshooting.
@@ -82,7 +82,7 @@ account Kelpy runs as. In an interactive terminal they head the terminal UI, whi
 the Web UI; without a terminal Kelpy prints them:
 
 ```text
-Kelpy v0.6.7
+Kelpy v0.7.0
 
 Agent runtime started.
 Web UI:   http://127.0.0.1:54321/#code=K7QM-4ZP2
@@ -137,12 +137,13 @@ Choose the provider and model in the Web UI or the terminal UI (Ctrl+P), which a
 | Way | Services |
 |---|---|
 | ChatGPT plan | sign in as Codex CLI, with a code, or as an agent |
+| GitHub Copilot plan | sign in as VS Code's Copilot or with Kelpy's GitHub app, both with a code; GitHub.com or GitHub Enterprise |
 | Free online service | Google Gemini, Groq, OpenRouter, Mistral, within their limits |
 | API key | Anthropic (`ANTHROPIC_API_KEY`), OpenAI (`OPENAI_API_KEY`), any OpenAI-compatible service |
 | Local model | Ollama (installed, models listed, suggested and downloaded by Kelpy), any OpenAI-compatible server |
 
 Models are listed by the service. The choice is saved in `config.toml`. An API key entered in the Web UI or the
-terminal is kept in memory only, until Kelpy stops; a ChatGPT sign-in too, unless you save it on
+terminal is kept in memory only, until Kelpy stops; a ChatGPT or Copilot sign-in too, unless you save it on
 this computer. The [wiki](https://github.com/Ryadel/Kelpy/wiki/Connecting-to-AI) describes each way. Answers are streamed as they are
 written and keep going if you close the page; *Stop* interrupts them. Every open page shows what is done in the
 others as it happens: new conversations, messages and answers, the provider. Conversations are stored in

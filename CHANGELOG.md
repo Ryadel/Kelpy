@@ -3,6 +3,45 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.0 (2026-12-08)
+
+Kelpy connects to AI through a GitHub Copilot plan too, and Minion mode has a console of its own in the Web UI and
+the terminal UI, where its clients and their calls are followed, approved and disconnected.
+
+- **GitHub Copilot plan**: a fifth way to connect Kelpy to AI. Sign in to GitHub.com or GitHub Enterprise with a
+  short code, as VS Code's Copilot or with Kelpy's own GitHub app, *Kelpy AI*, which asks for no permission. Kelpy
+  lists the plan's models with their price in credits per million tokens, and the credits used this month, in the
+  setup and in the provider menu. In the Web UI, the terminal UI and `kelpy provider`.
+- **Signed Windows executable**: `kelpy-windows-x86_64.exe` is signed by Ryadel with Azure Artifact Signing.
+- **Kelpy's own commands, by evidence only**: a change found after a command Kelpy ran is taken as the command's
+  only if the command names what changed where it writes it (the file it writes, moves or removes, the service it
+  starts or stops, the package it installs or removes); a file only read, or named as a value, does not count.
+  A change the command does not name, made meanwhile by someone else or by the command itself, stays listed as
+  changed outside Kelpy, for you to keep or revert.
+- **Auto only from this computer**: a Minion mode client approves or denies one action; it can no longer switch its
+  conversation to Auto. Only the administrator on the minion changes its modes.
+- **`--minion-access` and `--minion-approval`**: the System access (`read-only` or `full`) and Approval mode (`ask`
+  or `auto`) a new Minion mode client starts with, Read-only and Ask unless given. With `full` and `auto`, a client
+  that can ask its user, such as Claude Code, gets the remaining approvals there: nobody needs to answer on the
+  minion. The client is told what it starts with, and the Web UI and the terminal UI show it.
+- **Minion mode's console**: while Minion mode is on, the Web UI and the terminal UI show a console of its own, in
+  violet, in place of the conversations: how to connect, what new clients start with, the clients with their own
+  System access and Approval mode (changed on their row), and every call live with the reason the client gave for
+  it. Actions waiting for approval are decided there, shown as in a conversation: the client that asks, what the
+  action would do and why. Kelpy's own conversations stay one link (F7 in the terminal UI) away. Turning Minion
+  mode on asks what new clients start with. A client's conversation stays its own when renamed.
+- **Disconnect a minion's client**: from its row in the console. Its calls under way, waiting or queued stop, and it
+  cannot connect again until Minion mode starts again or the token is renewed.
+- **Restart as administrator keeps Minion mode as it is**: on or off, with the modes new clients start with and its
+  idle close, as they are at the restart, not as Kelpy started.
+- **A renewed minion token ends what the old one started**: clients still waiting to be allowed are no longer asked
+  about, a decision taken for the old token lets nobody in, and a client sending it is told that the token was
+  renewed.
+- **Web UI**: an approval notice is no longer lost when the list of conversations arrives late, and after *Keep
+  all* or a revert the list of changes made outside Kelpy is read again, keeping one found meanwhile.
+- **`--minion-local`** does not turn Minion mode on by itself: its help and the wiki now say so (`--minion
+  --minion-local`).
+
 ## 0.6.7 (2026-12-06)
 
 Minion mode explains itself to its clients, and serves this computer only with `--minion-local`. The bar of changes

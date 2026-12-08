@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kelpy_common::{lock, unix_now};
-use kelpy_core::agent::Agent;
+use kelpy_core::agent::{Access, Agent, Approval, Modes};
 use kelpy_core::events::Event;
 use serde::Serialize;
 
@@ -23,6 +23,8 @@ pub struct SwitchOptions {
     pub names: Vec<String>,
     /// On this computer only, over plain HTTP (see [`MinionOptions::local`]).
     pub local: bool,
+    /// What a new client's conversation starts with (see [`MinionOptions::modes`]).
+    pub modes: Modes,
     pub agent: Arc<Agent>,
     pub busy: Busy,
 }
@@ -47,6 +49,9 @@ pub struct MinionView {
     pub idle_close: Option<u64>,
     /// Where clients connect from without asking, as addresses or networks.
     pub allowed: Vec<String>,
+    /// What a new client's conversation starts with.
+    pub access: Access,
+    pub approval: Approval,
 }
 
 pub struct Switch {
@@ -54,11 +59,14 @@ pub struct Switch {
     /// The minion serving, if any, with what the interfaces show of it. A tokio mutex: starting one awaits.
     current: tokio::sync::Mutex<Option<Arc<Minion>>>,
     shown: Mutex<Option<MinionView>>,
+    /// What new clients start with: from the options, then as the administrator changes it.
+    modes: Mutex<Modes>,
 }
 
 impl Switch {
     pub fn new(options: SwitchOptions) -> Arc<Self> {
         Arc::new(Self {
+            modes: Mutex::new(options.modes),
             options,
             current: tokio::sync::Mutex::new(None),
             shown: Mutex::new(None),
@@ -68,6 +76,32 @@ impl Switch {
     /// Minion mode now, if on.
     pub fn view(&self) -> Option<MinionView> {
         lock(&self.shown).clone()
+    }
+
+    /// What new clients' conversations start with, on or off.
+    pub fn modes(&self) -> Modes {
+        *lock(&self.modes)
+    }
+
+    /// Changes what new clients' conversations start with, now if on and at the next start: those made keep
+    /// theirs. Only the System access and the Approval mode count.
+    pub async fn set_modes(&self, access: Access, approval: Approval) {
+        let current = self.current.lock().await;
+        let modes = Modes {
+            access,
+            approval,
+            ..Modes::default()
+        };
+        *lock(&self.modes) = modes;
+        if let Some(minion) = current.as_ref() {
+            minion.set_modes(modes);
+        }
+        if let Some(view) = lock(&self.shown).as_mut() {
+            view.access = access;
+            view.approval = approval;
+        }
+        drop(current);
+        self.changed();
     }
 
     /// Turns Minion mode on, closing after `idle` without calls if given. On already, it stays as it is.
@@ -90,6 +124,7 @@ impl Switch {
                 certificate: options.certificate.clone(),
                 names: options.names.clone(),
                 local: options.local,
+                modes: self.modes(),
                 agent: Arc::clone(&options.agent),
                 connections: Arc::clone(options.agent.connections()),
                 idle,
@@ -107,6 +142,8 @@ impl Switch {
             since: unix_now(),
             idle_close: idle.map(|idle| idle.as_secs()),
             allowed: options.allowed.iter().map(ToString::to_string).collect(),
+            access: self.modes().access,
+            approval: self.modes().approval,
         };
         *lock(&self.shown) = Some(view.clone());
         *current = Some(Arc::clone(&minion));
@@ -148,6 +185,16 @@ impl Switch {
         drop(current);
         self.changed();
         Ok(view)
+    }
+
+    /// Disconnects the client of the connection `connection`, as the interfaces list it: it is refused until
+    /// Minion mode starts again or the token is renewed, and its calls stop, as when the client gives them up: the
+    /// one under way and those queued behind it. Tells whether it was connected.
+    pub async fn disconnect(&self, connection: u64) -> bool {
+        let current = self.current.lock().await;
+        current
+            .as_ref()
+            .is_some_and(|minion| minion.disconnect(connection).is_some())
     }
 
     /// Turns Minion mode off: the port closes and every client is dropped, within `grace`.

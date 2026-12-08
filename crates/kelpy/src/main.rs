@@ -93,9 +93,19 @@ struct Cli {
     minion_name: Vec<String>,
 
     /// Serve Minion mode on this computer only (127.0.0.1), over plain HTTP and without a certificate, for clients
-    /// that come through an SSH tunnel.
+    /// that come through an SSH tunnel; started with --minion or from the interfaces.
     #[arg(long, conflicts_with_all = ["minion_cert", "minion_key", "minion_name"])]
     minion_local: bool,
+
+    /// The System access a new Minion mode client's conversation starts with: read-only (changes nothing) or full;
+    /// you change each client's afterwards in its conversation.
+    #[arg(long, value_name = "ACCESS", value_enum, default_value_t = MinionAccess::ReadOnly)]
+    minion_access: MinionAccess,
+
+    /// The Approval mode a new Minion mode client's conversation starts with: ask (every call waits for approval)
+    /// or auto (only risky changes do). Approvals are asked on the client too, when it can.
+    #[arg(long, value_name = "MODE", value_enum, default_value_t = MinionApproval::Ask)]
+    minion_approval: MinionApproval,
 
     /// Stop after this time, e.g. 30m, 2h or 1h30m. Work in progress is allowed to finish.
     #[arg(long, value_name = "DURATION", value_parser = duration::parse)]
@@ -107,6 +117,20 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// What a minion's new client may do, as `--minion-access` gives it.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MinionAccess {
+    ReadOnly,
+    Full,
+}
+
+/// When a minion's new client's calls ask, as `--minion-approval` gives it. No plans: a minion does not serve them.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MinionApproval {
+    Ask,
+    Auto,
 }
 
 /// A terminal's background, as `--theme` gives it.
@@ -228,11 +252,22 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }),
                 minion: runtime::MinionLaunch {
                     start: cli.minion,
+                    idle_close: None,
                     port: cli.minion_port,
                     allowed: cli.minion_allow.clone(),
                     certificate: cli.minion_cert.clone().zip(cli.minion_key.clone()),
                     names: cli.minion_name.clone(),
                     local: cli.minion_local,
+                    modes: runtime::MinionModes {
+                        access: match cli.minion_access {
+                            MinionAccess::ReadOnly => kelpy_core::agent::Access::ReadOnly,
+                            MinionAccess::Full => kelpy_core::agent::Access::Full,
+                        },
+                        approval: match cli.minion_approval {
+                            MinionApproval::Ask => kelpy_core::agent::Approval::Ask,
+                            MinionApproval::Auto => kelpy_core::agent::Approval::Auto,
+                        },
+                    },
                 },
             };
             runtime::run_foreground(&home, launch, limits).await

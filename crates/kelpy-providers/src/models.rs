@@ -49,6 +49,10 @@ impl Provider {
         let key = settings.api_key.as_deref().filter(|key| !key.is_empty());
         match settings.kind {
             Kind::ChatGpt => Ok(None),
+            Kind::Copilot => Ok(self
+                .copilot_model(settings)
+                .await?
+                .and_then(|model| model.window)),
             Kind::Ollama => self.ollama_window(base_url, &settings.model).await,
             kind => Ok(self
                 .list(kind, base_url, key)
@@ -59,21 +63,23 @@ impl Provider {
         }
     }
 
-    /// Whether the model `settings` name can call tools, when its service says: only Ollama does, in the model's
-    /// capabilities. `None` when unknown; a service that refuses tools is then told apart by
-    /// [`Outcome::tools_refused`](crate::Outcome::tools_refused).
+    /// Whether the model `settings` name can call tools, when its service says: Ollama does, in the model's
+    /// capabilities, and Copilot in its list. `None` when unknown; a service that refuses tools is then told apart
+    /// by [`Outcome::tools_refused`](crate::Outcome::tools_refused).
     pub async fn supports_tools(&self, settings: &Settings) -> Result<Option<bool>, ProviderError> {
         match settings.kind {
             Kind::Ollama => {
                 self.ollama_tools(settings.base_url()?, &settings.model)
                     .await
             }
+            Kind::Copilot => Ok(self.copilot_model(settings).await?.map(|model| model.tools)),
             _ => Ok(None),
         }
     }
 
     /// Whether the model `settings` name can see images: ChatGPT's, OpenAI's and Anthropic's models do, an Ollama
-    /// model when its capabilities list `vision`. `None` when unknown, for an OpenAI-compatible service: one that
+    /// model when its capabilities list `vision`, a Copilot model when its plan's list says. `None` when unknown, for
+    /// an OpenAI-compatible service: one that
     /// refuses images is then told apart by [`Outcome::images_refused`](crate::Outcome::images_refused).
     pub async fn sees_images(&self, settings: &Settings) -> Result<Option<bool>, ProviderError> {
         match settings.kind {
@@ -82,6 +88,10 @@ impl Provider {
                     .await
             }
             Kind::OpenAiCompatible => Ok(None),
+            Kind::Copilot => Ok(self
+                .copilot_model(settings)
+                .await?
+                .map(|model| model.vision)),
             Kind::ChatGpt | Kind::OpenAi | Kind::Anthropic => Ok(Some(true)),
         }
     }
@@ -207,6 +217,8 @@ mod tests {
                 base_url: Some(format!("{}/v1", server.url)),
                 api_key: None,
                 headers: Vec::new(),
+                protocol: None,
+                max_output: None,
             };
             let provider = provider.clone();
             async move { provider.context_window(&settings).await.unwrap() }

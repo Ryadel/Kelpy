@@ -19,6 +19,7 @@ use kelpy_core::agent::{Agent, KeySource, Needed, ProviderInfo};
 use kelpy_core::config::{Config, MemoryUse};
 use kelpy_core::home::{self, Home};
 use kelpy_core::private_file;
+use kelpy_core::providers::Kind;
 use kelpy_core::providers::chatgpt::Endpoints;
 use kelpy_core::server_folder::ServerFolder;
 use kelpy_core::storage::Store;
@@ -177,6 +178,9 @@ pub struct Ssh {
 pub struct MinionLaunch {
     /// Turned on as Kelpy starts (`--minion`), for as long as it runs.
     pub start: bool,
+    /// Turned on as Kelpy starts, it closes after this many seconds without calls: as it was when handed over,
+    /// turned on from an interface.
+    pub idle_close: Option<u64>,
     /// The port (`--minion-port`); 0 lets the system choose.
     pub port: u16,
     /// Where clients connect from without asking (`--minion-allow`).
@@ -187,17 +191,41 @@ pub struct MinionLaunch {
     pub names: Vec<String>,
     /// On this computer only, over plain HTTP (`--minion-local`).
     pub local: bool,
+    /// What a new client's conversation starts with (`--minion-access`, `--minion-approval`): Read-only and Ask
+    /// unless chosen otherwise.
+    pub modes: MinionModes,
+}
+
+/// The System access and Approval mode a minion's new clients start with, kept across a restart as
+/// administrator.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinionModes {
+    pub access: kelpy_core::agent::Access,
+    pub approval: kelpy_core::agent::Approval,
+}
+
+impl From<MinionModes> for kelpy_core::agent::Modes {
+    fn from(modes: MinionModes) -> Self {
+        Self {
+            access: modes.access,
+            approval: modes.approval,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for MinionLaunch {
     fn default() -> Self {
         Self {
             start: false,
+            idle_close: None,
             port: kelpy_minion::DEFAULT_PORT,
             allowed: Vec::new(),
             certificate: None,
             names: Vec::new(),
             local: false,
+            modes: MinionModes::default(),
         }
     }
 }
@@ -651,6 +679,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         certificate: minion_launch.certificate.clone(),
         names: minion_launch.names.clone(),
         local: minion_launch.local,
+        modes: minion_launch.modes.into(),
         agent: Arc::clone(&agent),
         busy: {
             let activity = Arc::clone(&activity);
@@ -662,7 +691,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         told(
             &mut ready,
             minion
-                .enable(None)
+                .enable(minion_launch.idle_close.map(Duration::from_secs))
                 .await
                 .context("cannot start Minion mode"),
         )?;
@@ -868,6 +897,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
     let _ = stop.send(());
     answers_saved.await;
     let _ = tokio::time::timeout_at(deadline, &mut server).await;
+    let minion_now = handed_over_minion(&launch.minion, minion.view().as_ref(), minion.modes());
     minion.disable(SSH_GRACE).await;
     if let Some(remote) = remote {
         remote.stop(SSH_GRACE).await;
@@ -882,7 +912,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         stops_at: info.stops_at,
         idle_limit: info.idle_limit,
         ssh,
-        minion: launch.minion.clone(),
+        minion: minion_now,
         memory: with_memory,
     };
     let sent = serde_json::to_vec(&handover)?;
@@ -949,6 +979,8 @@ async fn stop_now(
             "OpenAI did not confirm that the ChatGPT session was revoked; it ends on its own within 30 days."
         );
     }
+    // GitHub revokes a token only for the app's secret: a Copilot session not saved is forgotten.
+    agent.copilot().close();
     match tokio::time::timeout_at(deadline, server.as_mut()).await {
         Ok(result) => result.context("the local server failed")?,
         Err(_) => println!(
@@ -1652,6 +1684,17 @@ fn describe_access(agent: &Agent, info: &ProviderInfo) -> (bool, String) {
             false,
             "no API key: Ctrl+P in the terminal UI, the Web UI or `kelpy provider`".to_owned(),
         ),
+        (None, _) if provider.kind == Kind::Copilot => {
+            let status = agent.copilot().status();
+            (
+                true,
+                format!(
+                    "signed in to GitHub Copilot as @{} {}",
+                    status.signed_in.as_deref().unwrap_or("?"),
+                    wizard::lifetime(status.kept)
+                ),
+            )
+        }
         (None, _) if provider.kind.signs_in() => {
             let status = agent.chatgpt().status();
             let account = status.signed_in.and_then(|account| account.email);
@@ -1767,13 +1810,53 @@ fn browser() -> Option<fn(&str) -> std::io::Result<()>> {
         .then_some(webbrowser::open as fn(&str) -> std::io::Result<()>)
 }
 
+fn access_name(access: kelpy_core::agent::Access) -> &'static str {
+    match access {
+        kelpy_core::agent::Access::None => "None",
+        kelpy_core::agent::Access::ReadOnly => "Read-only",
+        kelpy_core::agent::Access::Full => "Full",
+    }
+}
+
+fn approval_name(approval: kelpy_core::agent::Approval) -> &'static str {
+    match approval {
+        kelpy_core::agent::Approval::Ask => "Ask",
+        kelpy_core::agent::Approval::Plan => "Plan",
+        kelpy_core::agent::Approval::Auto => "Auto",
+    }
+}
+
 /// What the banner says of Minion mode: where to connect, the token, how to trust the certificate.
+/// Minion mode as the new Kelpy of a restart takes it: as it is now (`serving`, if on, and its new clients'
+/// `modes`), not as Kelpy started. On or off as the administrator left it, and the modes as last chosen, never
+/// wider than they are.
+fn handed_over_minion(
+    launch: &MinionLaunch,
+    serving: Option<&kelpy_minion::MinionView>,
+    modes: kelpy_core::agent::Modes,
+) -> MinionLaunch {
+    MinionLaunch {
+        start: serving.is_some(),
+        idle_close: serving.and_then(|serving| serving.idle_close),
+        modes: MinionModes {
+            access: modes.access,
+            approval: modes.approval,
+        },
+        ..launch.clone()
+    }
+}
+
 fn minion_lines(minion: &kelpy_minion::MinionView) -> Vec<String> {
     let mut lines = vec![format!(
         "MCP at {}; each client waits for your approval here or in the Web UI",
         minion.urls.first().map_or("?", String::as_str)
     )];
     lines.push(format!("Token: {}", minion.token));
+    lines.push(format!(
+        "New clients start with System access {} and Approval mode {}",
+        access_name(minion.access),
+        approval_name(minion.approval)
+    ));
     if !minion.allowed.is_empty() {
         lines.push(format!(
             "Connecting without asking, with the token: clients from {}",
@@ -1863,6 +1946,53 @@ async fn stop_requested() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kelpy_core::agent::{Access, Approval, Modes};
+
+    #[test]
+    fn a_restart_hands_over_minion_mode_as_it_is_not_as_it_started() {
+        let started = MinionLaunch {
+            start: true,
+            modes: MinionModes {
+                access: Access::Full,
+                approval: Approval::Auto,
+            },
+            ..MinionLaunch::default()
+        };
+        let narrowed = Modes {
+            access: Access::ReadOnly,
+            approval: Approval::Ask,
+            ..Modes::default()
+        };
+        let serving = kelpy_minion::MinionView {
+            port: 7439,
+            local: false,
+            token: "token".to_owned(),
+            fingerprint: String::new(),
+            ca_pem: None,
+            urls: Vec::new(),
+            since: 0,
+            idle_close: Some(3600),
+            allowed: Vec::new(),
+            access: Access::ReadOnly,
+            approval: Approval::Ask,
+        };
+
+        // Narrowed in the console: the new Kelpy starts it narrowed.
+        let on = handed_over_minion(&started, Some(&serving), narrowed);
+        assert!(on.start);
+        assert_eq!(on.idle_close, Some(3600));
+        assert_eq!(
+            (on.modes.access, on.modes.approval),
+            (Access::ReadOnly, Approval::Ask)
+        );
+        // Turned off: it stays off, with the modes chosen since.
+        let off = handed_over_minion(&started, None, narrowed);
+        assert!(!off.start);
+        assert_eq!(off.modes.access, Access::ReadOnly);
+        // Turned on from an interface: on again, closing as it would have.
+        let later = handed_over_minion(&MinionLaunch::default(), Some(&serving), narrowed);
+        assert!(later.start && later.idle_close == Some(3600));
+    }
 
     #[test]
     fn a_memory_chosen_from_an_interface_is_used_only_once_recorded() {

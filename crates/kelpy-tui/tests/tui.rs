@@ -80,6 +80,7 @@ async fn runtime_with(
             certificate: None,
             names: Vec::new(),
             local: false,
+            modes: Default::default(),
             agent: Arc::clone(&agent),
             busy: Arc::new(|| Box::new(())),
         }),
@@ -206,7 +207,13 @@ async fn without_ai_the_setup_opens_by_itself_and_saves_the_server_chosen() {
             // Local model, then the other local server: its address, no key, and a model its list lacks.
             (
                 wait,
-                vec![down.clone(), down.clone(), down.clone(), enter.clone()],
+                vec![
+                    down.clone(),
+                    down.clone(),
+                    down.clone(),
+                    down.clone(),
+                    enter.clone(),
+                ],
             ),
             (Duration::ZERO, vec![down, enter.clone()]),
             (
@@ -327,11 +334,77 @@ async fn f7_turns_minion_mode_on_and_shows_how_to_connect() {
         .await
         .unwrap();
     let shown = screen(&terminal);
+    // On, its console takes the screen.
     for expected in [
-        "Minion mode on",
-        "Address      https://",
-        "Token        ",
-        "Enter turn Minion mode off",
+        " MINION ",
+        "each client's own model decides what to do.",
+        "Address  https://",
+        "Token",
+        "New clients start with",
+        "No client yet",
+        "t turn off",
+    ] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_minion_console_shows_each_clients_call_live_with_its_reason() {
+    let (api, agent) = runtime(&[]).await;
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, 30)).unwrap();
+    let options = Options {
+        banner: Banner::default(),
+        stops_runtime: true,
+        screen: Screen::Full,
+        background: Background::Dark,
+        open: None,
+    };
+    // The terminal UI ends once the call is done and shown: a call reading the system takes its time.
+    let (done, called) = tokio::sync::oneshot::channel();
+    let shown = stream::once(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(60), called).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    })
+    .filter_map(|()| std::future::ready(None));
+    let keys = Box::pin(
+        paced(
+            vec![
+                (Duration::from_millis(500), vec![key(KeyCode::F(7))]),
+                (Duration::from_millis(300), vec![key(KeyCode::Enter)]),
+            ],
+            Duration::ZERO,
+        )
+        .chain(shown),
+    );
+    // Once on, a client calls a tool, in a conversation that needs no approval.
+    let client = Arc::clone(&agent);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        let modes = kelpy_core::agent::Modes {
+            access: kelpy_core::agent::Access::Full,
+            approval: kelpy_core::agent::Approval::Auto,
+            ..Default::default()
+        };
+        let label = "test-client/1.0 at 127.0.0.1";
+        let session = client.minion_conversation(label, modes).await.unwrap();
+        let (waiting, _) = tokio::sync::oneshot::channel();
+        let arguments = serde_json::json!({ "reason": "See what runs here" }).to_string();
+        client
+            .minion_call(session.id, label, ("system_info", arguments), waiting)
+            .await
+            .unwrap();
+        let _ = done.send(());
+    });
+    kelpy_tui::run(&mut terminal, keys, api, options)
+        .await
+        .unwrap();
+    let shown = screen(&terminal);
+    for expected in [
+        " MINION ",
+        "test-client",
+        "system_info",
+        "↳ See what runs here",
+        "✓",
     ] {
         assert!(shown.contains(expected), "{expected}\n{shown}");
     }

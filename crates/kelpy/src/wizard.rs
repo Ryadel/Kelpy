@@ -16,9 +16,11 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 pub(crate) use kelpy_client::setup::lifetime;
 use kelpy_client::setup::{
-    self, Chosen, CodeEvent, Download, Installation, KEEP_WARNING, KindInfo, OLLAMA_DOWNLOAD,
-    OllamaProblem, ProviderInfo, SHOWN_MODELS, SIGN_IN_MINUTES, Service, SignInMethod, gigabytes,
-    key_question, matching, model_options, ollama_options, qr_code,
+    self, COPILOT_KEEP_WARNING, Chosen, CodeEvent, CopilotCodeEvent, CopilotModel, CopilotPlan,
+    Download, Installation, KEEP_WARNING, KindInfo, OLLAMA_DOWNLOAD, OllamaProblem, ProviderInfo,
+    SHOWN_MODELS, SIGN_IN_MINUTES, Service, SignInMethod, copilot_client_name, copilot_domain,
+    copilot_domain_name, copilot_groups, copilot_ordered, gigabytes, key_question, matching,
+    model_options, ollama_options, qr_code,
 };
 use kelpy_client::{Client, Method};
 use serde::{Deserialize, Serialize};
@@ -201,6 +203,14 @@ impl Setup {
                     .map(|configured| configured.model.as_str());
                 self.chatgpt(&info.sign_in_methods, current)?
             }
+            "copilot" => {
+                let current = info
+                    .configured
+                    .as_ref()
+                    .filter(|configured| configured.kind == "copilot")
+                    .map(|configured| configured.model.as_str());
+                self.copilot(&info.copilot_sign_in_methods, current)?
+            }
             "ollama" => self.ollama(service)?,
             _ => self.keyed(service, kind)?,
         };
@@ -377,6 +387,106 @@ impl Setup {
             bail!("the sign-in ended without an outcome")
         })?;
         println!("Signed in as {}.", account.name());
+        Ok(())
+    }
+
+    /// A GitHub Copilot plan: unless a session is open, where GitHub is and the sign-in; then the model with its
+    /// price, `current` proposed first.
+    fn copilot(&self, methods: &[SignInMethod], current: Option<&str>) -> Result<Chosen> {
+        let status = self.wait(self.client.copilot_status())?;
+        if status.signed_in.is_some() {
+            println!(
+                "Signed in as {} {}.",
+                status.account(),
+                lifetime(status.kept)
+            );
+        } else {
+            println!("Where is your GitHub?");
+            let places = ["GitHub.com", "GitHub Enterprise (ghe.com)"];
+            let enterprise = pick_index(&places, 0, |place| ((*place).to_owned(), None))? == 1;
+            let domain = loop {
+                let tenant = if enterprise {
+                    prompt::ask("Your enterprise's address, such as acme.ghe.com", "")?
+                } else {
+                    String::new()
+                };
+                if let Some(domain) = copilot_domain(enterprise, &tenant) {
+                    break domain;
+                }
+            };
+            println!();
+            println!("Sign in:");
+            let method = pick(methods, |method| {
+                (method.name.clone(), Some(method.details().join("\n     ")))
+            })?;
+            println!();
+            println!("{COPILOT_KEEP_WARNING}");
+            let keep = prompt::confirm("Save the sign-in on this computer?", false)?;
+            println!();
+            self.sign_in_to_copilot(&method.id, &domain, keep)?;
+        }
+        let models = copilot_ordered(self.wait(self.client.copilot_models())?);
+        if models.is_empty() {
+            bail!("the Copilot plan offers no models");
+        }
+        let plan: Option<CopilotPlan> = self.wait(self.client.copilot_plan()).ok();
+        if let Some(credits) = plan.as_ref().and_then(CopilotPlan::allowance_line) {
+            println!("{credits}.");
+        }
+        println!();
+        println!("Model:");
+        let proposed = models
+            .iter()
+            .position(|model| Some(model.id.as_str()) == current)
+            .unwrap_or(0);
+        for line in copilot_model_lines(&models) {
+            println!("{line}");
+        }
+        let model = &models[prompt::choose(models.len(), proposed + 1)? - 1];
+        Ok(Chosen {
+            model: model.id.clone(),
+            base_url: None,
+            api_key: None,
+        })
+    }
+
+    /// Signs in to GitHub Copilot as `client`: shows the address, a QR code of it and the code, and waits until the
+    /// code is approved on any device.
+    fn sign_in_to_copilot(&self, client: &str, domain: &str, keep: bool) -> Result<()> {
+        let login = self.wait(async {
+            let events = self.client.sign_in_to_copilot(client, domain, keep).await?;
+            let mut events = std::pin::pin!(events);
+            while let Some(data) = events.next().await {
+                match serde_json::from_str::<CopilotCodeEvent>(&data?)? {
+                    CopilotCodeEvent::Code {
+                        verification_url,
+                        user_code,
+                        expires_in,
+                    } => {
+                        println!(
+                            "On any device, open this address or scan the QR code, sign in to GitHub and enter \
+                             the code."
+                        );
+                        println!();
+                        println!("{}", in_black_and_white(&qr_code(&verification_url)));
+                        println!("  {verification_url}");
+                        println!();
+                        println!("  Code: {user_code}");
+                        println!();
+                        println!(
+                            "Signing in as {} on {}. The code expires in {} minutes. Waiting for approval…",
+                            copilot_client_name(Some(client)),
+                            copilot_domain_name(Some(domain)),
+                            expires_in.div_ceil(60)
+                        );
+                    }
+                    CopilotCodeEvent::SignedIn { login } => return Ok(login),
+                    CopilotCodeEvent::Failed { error } => bail!("{error}"),
+                }
+            }
+            bail!("the sign-in ended without an outcome")
+        })?;
+        println!("Signed in as @{login}.");
         Ok(())
     }
 
@@ -565,6 +675,26 @@ fn ask_keep() -> Result<bool> {
     )?)
 }
 
+/// The Copilot plan's models as listed to choose from: numbered in one list, in the order of `models`, each group
+/// under its heading and each model with its price.
+fn copilot_model_lines(models: &[CopilotModel]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut number = 0;
+    for (heading, group) in copilot_groups(models) {
+        lines.push(format!("  {heading}"));
+        for model in group {
+            number += 1;
+            let price = model.price_label();
+            lines.push(if price.is_empty() {
+                format!("  {number}. {}", model.name)
+            } else {
+                format!("  {number}. {}  {price}", model.name)
+            });
+        }
+    }
+    lines
+}
+
 /// A model name, typed.
 fn type_model() -> Result<String> {
     loop {
@@ -622,4 +752,37 @@ fn pick_index<T>(
         }
     }
     Ok(prompt::choose(items.len(), proposed + 1)? - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn copilot_models_are_numbered_in_their_price_groups_as_they_are_chosen() {
+        let models = copilot_ordered(
+            serde_json::from_value(json!([
+                {"id": "claude-sonnet-5", "name": "Claude Sonnet 5",
+                    "prices": {"input": 3, "output": 15, "cache_read": null}},
+                {"id": "o9", "name": "o9", "prices": null},
+                {"id": "gpt-5-mini", "name": "GPT-5 mini", "prices": {"input": 0, "output": 0, "cache_read": null}},
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(
+            copilot_model_lines(&models),
+            [
+                "  Included · no credits",
+                "  1. GPT-5 mini  0",
+                "  Credits per million tokens, read / written",
+                "  2. Claude Sonnet 5  3 / 15",
+                "  Price not listed",
+                "  3. o9",
+            ]
+        );
+        // The number typed is the model's place in the list chosen from.
+        assert_eq!(models[1].id, "claude-sonnet-5");
+    }
 }

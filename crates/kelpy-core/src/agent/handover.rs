@@ -1,5 +1,5 @@
 //! What lives only in Kelpy's memory, handed over to the Kelpy restarted in its place (as administrator): the key
-//! entered for the provider, the ChatGPT session, the administrator's secrets and those each conversation
+//! entered for the provider, the ChatGPT and Copilot sessions, the administrator's secrets and those each conversation
 //! generated, and the vault's key while it is unlocked. Everything else is on disk, where the new Kelpy reads it.
 //!
 //! It travels only over the channel between the two processes, never through a file.
@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::Agent;
 use crate::chatgpt::SessionState;
+use crate::copilot::SessionState as CopilotState;
 
 /// The state an agent hands over; [`Agent::take_over`] takes it.
 #[derive(Default, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct AgentState {
     /// The key entered for the provider in this session.
     provider_key: Option<String>,
     chatgpt: Option<SessionState>,
+    #[serde(default)]
+    copilot: Option<CopilotState>,
     /// Every secret value masked so far, in any conversation.
     masked: BTreeSet<String>,
     /// The administrator's secrets, by name: those added without keeping them, and the vault's while unlocked.
@@ -36,6 +39,7 @@ impl Agent {
         AgentState {
             provider_key: self.providers.handed_over(),
             chatgpt: self.providers.chatgpt().handed_over(),
+            copilot: self.providers.copilot().handed_over(),
             masked,
             shared,
             generated,
@@ -50,6 +54,9 @@ impl Agent {
         self.providers.take_over(state.provider_key);
         if let Some(session) = state.chatgpt {
             self.providers.chatgpt().take_over(session);
+        }
+        if let Some(session) = state.copilot {
+            self.providers.copilot().take_over(session);
         }
         if let Err(problem) = self
             .server

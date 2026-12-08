@@ -23,7 +23,7 @@ use http::StatusCode;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use kelpy_common::{lock, unix_now};
-use kelpy_core::agent::Agent;
+use kelpy_core::agent::{Agent, Modes};
 use kelpy_core::connections::Connections;
 use kelpy_core::private_file;
 use rmcp::model::RequestStateCodec;
@@ -99,6 +99,9 @@ pub struct MinionOptions {
     /// On this computer only (127.0.0.1), over plain HTTP, without a certificate: for clients that come through an
     /// SSH tunnel, which encrypts already.
     pub local: bool,
+    /// The System access and Approval mode a new client's conversation starts with: Read-only and Ask unless
+    /// the administrator chose otherwise (`--minion-access`, `--minion-approval`).
+    pub modes: Modes,
     pub agent: Arc<Agent>,
     pub connections: Arc<Connections>,
     /// Closes the minion after this long without calls.
@@ -124,6 +127,8 @@ pub struct Minion {
     clients: Arc<Clients>,
     shared: Arc<Shared>,
     data_dir: PathBuf,
+    /// What a new client's conversation starts with, read as each one connects.
+    modes: Arc<Mutex<Modes>>,
 }
 
 impl Minion {
@@ -136,7 +141,10 @@ impl Minion {
     /// connect again with the new token are asked about again.
     pub fn renew_token(&self) -> Result<String, MinionError> {
         let token = new_token(&self.data_dir)?;
-        *lock(&self.shared.token) = token.clone();
+        // Under the token's lock: a request finds the old token with the clients of the old one, or the new with
+        // none (see `admit`).
+        let mut current = lock(&self.shared.token);
+        *current = token.clone();
         self.clients.clear();
         Ok(token)
     }
@@ -149,6 +157,17 @@ impl Minion {
         };
         let scheme = if self.local { "http" } else { "https" };
         format!("{scheme}://{host}:{}{MCP_PATH}", self.port)
+    }
+
+    /// Disconnects the client of the connection `connection` (see [`Clients::disconnect`]): returns its label, if it
+    /// was connected.
+    pub fn disconnect(&self, connection: u64) -> Option<String> {
+        self.clients.disconnect(connection)
+    }
+
+    /// Changes what new clients' conversations start with; those already made keep theirs.
+    pub fn set_modes(&self, modes: Modes) {
+        *lock(&self.modes) = modes;
     }
 
     /// Signalled once the minion stopped: asked to, or closed after a while without calls.
@@ -224,6 +243,8 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
     });
 
     let agent = Arc::clone(&options.agent);
+    let modes = Arc::new(Mutex::new(options.modes));
+    let serving_modes = Arc::clone(&modes);
     // Seals what a client sends back with its answer to a question: a key of this start.
     let mut key = [0; 32];
     getrandom::fill(&mut key).expect("the system's random source works");
@@ -240,6 +261,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
             Ok(Handler {
                 agent: Arc::clone(&agent),
                 seal: Arc::clone(&seal),
+                modes: Arc::clone(&serving_modes),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -327,6 +349,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         clients,
         shared,
         data_dir: options.data_dir,
+        modes,
     })
 }
 
@@ -369,7 +392,11 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     });
     let sent = sent.unwrap_or_default();
     let sent = sent.strip_prefix("Bearer ").unwrap_or_default();
-    let token = lock(&shared.token).clone();
+    // The token and the clients known with it, read together: a token renewed from here on refuses the request.
+    let (token, generation) = {
+        let token = lock(&shared.token);
+        (token.clone(), shared.clients.generation())
+    };
     if !bool::from(sent.as_bytes().ct_eq(token.as_bytes())) {
         // 403, not 401: MCP clients take a 401 as a request to sign in with OAuth, which a minion does not use, and
         // then fail without saying that the token is wrong.
@@ -403,9 +430,13 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
         (None, None) => clients::shown(&user_agent),
     };
     let mut request = Request::from_parts(parts, axum::body::Body::from(body));
-    let client: Arc<Client> = match shared.clients.admit(peer.ip(), agent.clone()).await {
+    let client: Arc<Client> = match shared
+        .clients
+        .admit(peer.ip(), agent.clone(), generation)
+        .await
+    {
         Ok(client) => client,
-        Err(Refused::Refused) => {
+        Err(Refused::Denied) => {
             return (
                 StatusCode::FORBIDDEN,
                 "This client was refused on the minion.",
@@ -416,6 +447,13 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
             return (
                 StatusCode::FORBIDDEN,
                 "This client is waiting to be allowed on the minion: allow it there, then connect again.",
+            )
+                .into_response();
+        }
+        Err(Refused::Renewed) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "The minion's token was renewed: send the new one, shown where the minion was turned on.",
             )
                 .into_response();
         }

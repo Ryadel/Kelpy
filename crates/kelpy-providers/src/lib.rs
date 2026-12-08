@@ -5,13 +5,15 @@
 //! [`Step`]s and the tool calls they carry; [`Provider::stream`] is the same for all of them. A request may offer
 //! tools ([`ToolSpec`]): the model then answers with text, [`ToolCall`]s, or both, and the next request carries the
 //! calls and their [`ToolResult`]s. [`chatgpt`] signs in with a ChatGPT plan, whose
-//! answers then use the Responses API; [`ollama`] lists and downloads local models; [`Provider::models`] lists a
+//! answers then use the Responses API; [`copilot`] signs in with a GitHub Copilot plan, whose models each speak one
+//! of the three; [`ollama`] lists and downloads local models; [`Provider::models`] lists a
 //! service's models and [`Provider::context_window`] tells how much of a conversation a model reads.
 
 mod anthropic;
 mod body;
 mod chat_completions;
 pub mod chatgpt;
+pub mod copilot;
 mod models;
 pub mod ollama;
 mod responses;
@@ -38,12 +40,15 @@ pub enum Kind {
     /// OpenAI, paid by the user's ChatGPT plan after signing in (see [`chatgpt`]).
     #[serde(rename = "chatgpt")]
     ChatGpt,
+    /// The models of the user's GitHub Copilot plan, after signing in with GitHub (see [`copilot`]).
+    Copilot,
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Anthropic,
         Self::ChatGpt,
+        Self::Copilot,
         Self::OpenAi,
         Self::Ollama,
         Self::OpenAiCompatible,
@@ -57,15 +62,18 @@ impl Kind {
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "openai-compatible",
             Self::ChatGpt => "chatgpt",
+            Self::Copilot => "copilot",
         }
     }
 
-    /// The API address used when none is configured. OpenAI-compatible servers have none: it must be given.
+    /// The API address used when none is configured. OpenAI-compatible servers have none: it must be given. A
+    /// Copilot plan names its own when signed in, in place of GitHub's general one.
     pub fn default_base_url(self) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_BASE_URL),
             Self::OpenAi | Self::ChatGpt => Some(responses::OPENAI_BASE_URL),
             Self::Ollama => Some(chat_completions::OLLAMA_BASE_URL),
+            Self::Copilot => Some(copilot::DEFAULT_API),
             Self::OpenAiCompatible => None,
         }
     }
@@ -84,13 +92,13 @@ impl Kind {
         match self {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::OpenAi => Some("OPENAI_API_KEY"),
-            Self::Ollama | Self::OpenAiCompatible | Self::ChatGpt => None,
+            Self::Ollama | Self::OpenAiCompatible | Self::ChatGpt | Self::Copilot => None,
         }
     }
 
-    /// Whether requests can carry an API key: Ollama takes none, and a ChatGPT plan signs in instead.
+    /// Whether requests can carry an API key: Ollama takes none, and a ChatGPT or Copilot plan signs in instead.
     pub fn accepts_key(self) -> bool {
-        !matches!(self, Self::Ollama | Self::ChatGpt)
+        !matches!(self, Self::Ollama | Self::ChatGpt | Self::Copilot)
     }
 
     /// Whether requests fail without an API key. Ollama and many compatible local servers need none; a ChatGPT
@@ -101,21 +109,22 @@ impl Kind {
 
     /// Whether the credential comes from signing in rather than from an API key.
     pub fn signs_in(self) -> bool {
-        self == Self::ChatGpt
+        matches!(self, Self::ChatGpt | Self::Copilot)
     }
 
+    /// The API the kind speaks; a Copilot model may speak another (see [`Settings::protocol`]).
     fn protocol(self) -> Protocol {
         match self {
             Self::Anthropic => Protocol::Messages,
             Self::OpenAi | Self::ChatGpt => Protocol::Responses,
-            Self::Ollama | Self::OpenAiCompatible => Protocol::ChatCompletions,
+            Self::Ollama | Self::OpenAiCompatible | Self::Copilot => Protocol::ChatCompletions,
         }
     }
 }
 
 /// The API a provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protocol {
+pub enum Protocol {
     Messages,
     Responses,
     ChatCompletions,
@@ -133,16 +142,30 @@ impl Protocol {
         model: &str,
         chat: &ChatRequest<'_>,
         report_usage: bool,
+        max_output: Option<u64>,
     ) -> reqwest::RequestBuilder {
-        match self {
-            Self::Messages => anthropic::request(client, base_url, api_key, model, chat),
+        // The Copilot API takes the token as Bearer whatever the protocol, and its Anthropic models answer under `/v1`.
+        let copilot = kind == Kind::Copilot;
+        let (key, messages_url) = if copilot {
+            (None, format!("{}/v1", base_url.trim_end_matches('/')))
+        } else {
+            (api_key, base_url.to_owned())
+        };
+        let request = match self {
+            Self::Messages => {
+                anthropic::request(client, &messages_url, key, model, chat, max_output)
+            }
             Self::Responses => {
-                let ask_reasoning = kind == Kind::ChatGpt;
-                responses::request(client, base_url, api_key, model, chat, ask_reasoning)
+                let ask_reasoning = matches!(kind, Kind::ChatGpt | Kind::Copilot);
+                responses::request(client, base_url, key, model, chat, ask_reasoning)
             }
             Self::ChatCompletions => {
-                chat_completions::request(client, base_url, api_key, model, chat, report_usage)
+                chat_completions::request(client, base_url, key, model, chat, report_usage)
             }
+        };
+        match api_key {
+            Some(token) if copilot => copilot::request_headers(request.bearer_auth(token), chat),
+            _ => request,
         }
     }
 
@@ -294,6 +317,10 @@ pub struct Settings {
     pub api_key: Option<String>,
     /// Headers that requests carry besides the key, such as the ChatGPT account the session belongs to.
     pub headers: Vec<(&'static str, String)>,
+    /// The API the model speaks, when not its kind's: a Copilot model's, from the plan's list.
+    pub protocol: Option<Protocol>,
+    /// The longest answer the model writes, in tokens, when known: Anthropic's API needs a limit.
+    pub max_output: Option<u64>,
 }
 
 impl fmt::Debug for Settings {
@@ -304,11 +331,18 @@ impl fmt::Debug for Settings {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<hidden>"))
             .field("headers", &self.headers)
+            .field("protocol", &self.protocol)
+            .field("max_output", &self.max_output)
             .finish()
     }
 }
 
 impl Settings {
+    /// The API the model speaks.
+    fn protocol(&self) -> Protocol {
+        self.protocol.unwrap_or(self.kind.protocol())
+    }
+
     fn base_url(&self) -> Result<&str, ProviderError> {
         self.base_url
             .as_deref()
@@ -607,7 +641,7 @@ impl Provider {
         chat: &ChatRequest<'_>,
         mut on_text: impl FnMut(&str) + Send,
     ) -> Result<Outcome, ProviderError> {
-        let protocol = settings.kind.protocol();
+        let protocol = settings.protocol();
         // A service that refuses the tools or the images is asked again without them.
         let mut tools = chat.tools;
         let mut text_alone: Option<Vec<ChatMessage>> = None;
@@ -688,8 +722,7 @@ impl Provider {
     ) -> Result<reqwest::Response, ProviderError> {
         match self.send(settings, chat, true).await {
             Err(error)
-                if settings.kind.protocol() == Protocol::ChatCompletions
-                    && error.refuses_usage() =>
+                if settings.protocol() == Protocol::ChatCompletions && error.refuses_usage() =>
             {
                 self.send(settings, chat, false).await
             }
@@ -711,7 +744,7 @@ impl Provider {
                 variable: settings.kind.key_variable(),
             });
         }
-        let request = settings.kind.protocol().request(
+        let request = settings.protocol().request(
             settings.kind,
             &self.client,
             base_url,
@@ -719,6 +752,7 @@ impl Provider {
             &settings.model,
             chat,
             report_usage,
+            settings.max_output,
         );
         let request = settings
             .headers
@@ -728,7 +762,11 @@ impl Provider {
             });
         let response = request.send().await.map_err(network_error)?;
         if !response.status().is_success() {
-            return Err(api_error(response).await);
+            let error = api_error(response).await;
+            return Err(match settings.kind {
+                Kind::Copilot => copilot::refusal(error),
+                _ => error,
+            });
         }
         Ok(response)
     }
@@ -803,6 +841,8 @@ mod tests {
             base_url: Some(base_url),
             api_key: Some("key".into()),
             headers: Vec::new(),
+            protocol: None,
+            max_output: None,
         }
     }
 
@@ -1108,6 +1148,7 @@ mod tests {
                     "model",
                     &chat,
                     false,
+                    None,
                 )
                 .build()
                 .unwrap();

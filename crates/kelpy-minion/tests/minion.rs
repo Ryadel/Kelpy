@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kelpy_core::agent::Agent;
+use kelpy_core::agent::{Access, Agent, Approval, Modes};
 use kelpy_core::home::Home;
 use kelpy_core::providers::chatgpt::Endpoints;
 use kelpy_core::storage::{ActionState, Store};
@@ -41,7 +41,7 @@ async fn minion_allowing(
     idle: Option<Duration>,
     allowed: Vec<kelpy_minion::Network>,
 ) -> Minion {
-    minion_with(dir, agent, idle, allowed, false).await
+    minion_with(dir, agent, idle, allowed, false, Modes::default()).await
 }
 
 async fn minion_with(
@@ -50,6 +50,7 @@ async fn minion_with(
     idle: Option<Duration>,
     allowed: Vec<kelpy_minion::Network>,
     local: bool,
+    modes: Modes,
 ) -> Minion {
     kelpy_minion::start(MinionOptions {
         port: 0,
@@ -58,6 +59,7 @@ async fn minion_with(
         certificate: None,
         names: Vec::new(),
         local,
+        modes,
         agent: Arc::clone(agent),
         connections: Arc::clone(agent.connections()),
         idle,
@@ -316,6 +318,174 @@ async fn a_client_from_an_allowed_address_connects_without_asking_but_with_the_t
 }
 
 #[tokio::test]
+async fn a_disconnected_client_stays_out_until_the_token_is_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let allowed = vec!["127.0.0.0/8".parse().unwrap()];
+    let minion = minion_allowing(&dir, &agent, None, allowed).await;
+    let connect = |token: String| {
+        StreamableHttpClientTransport::with_client(
+            client(&minion),
+            StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
+                .auth_header(token),
+        )
+    };
+    let service = ().serve(connect(minion.token())).await.unwrap();
+    assert!(!service.list_all_tools().await.unwrap().is_empty());
+    let open = agent.connections().view().open;
+    assert_eq!(open.len(), 1);
+
+    // Disconnected: no longer listed, and refused though its address is let in without asking.
+    assert!(minion.disconnect(open[0].id).is_some());
+    assert!(minion.disconnect(open[0].id).is_none());
+    assert!(agent.connections().view().open.is_empty());
+    assert!(service.list_all_tools().await.is_err());
+    let _ = service.cancel().await;
+    assert!(().serve(connect(minion.token())).await.is_err());
+
+    // A new token lets it in again.
+    let token = minion.renew_token().unwrap();
+    let again = ().serve(connect(token)).await.unwrap();
+    assert!(!again.list_all_tools().await.unwrap().is_empty());
+    let _ = again.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_disconnected_client_s_calls_stop_the_one_waiting_and_those_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let allowed = vec!["127.0.0.0/8".parse().unwrap()];
+    let minion = minion_allowing(&dir, &agent, None, allowed).await;
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
+            .auth_header(minion.token()),
+    );
+    let service = ().serve(transport).await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let arguments = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let params = CallToolRequestParams::new("list_directory")
+        .with_arguments(arguments.as_object().unwrap().clone());
+
+    // Nobody approves on the minion: the first call waits, the second queues behind it.
+    let first = tokio::spawn({
+        let peer = service.peer().clone();
+        let params = params.clone();
+        async move { peer.call_tool(params).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while agent.waiting().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first call waits on the minion");
+    let second = tokio::spawn({
+        let peer = service.peer().clone();
+        async move { peer.call_tool(params).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Renamed on the minion: the conversation is still found.
+    let session = agent.sessions().await.unwrap().into_iter().next().unwrap();
+    agent
+        .rename_session(session.id, "web servers")
+        .await
+        .unwrap();
+    // The interfaces find it by its connection's session id, and know it as the client's by its attribute.
+    let open = agent.connections().view().open;
+    assert_eq!(open[0].session_id, Some(session.id));
+    let renamed = agent.sessions().await.unwrap().into_iter().next().unwrap();
+    assert_eq!(renamed.title, "web servers");
+    assert!(
+        renamed
+            .minion
+            .as_deref()
+            .is_some_and(|client| client.ends_with(" at 127.0.0.1"))
+    );
+    assert!(minion.disconnect(open[0].id).is_some());
+    for call in [first, second] {
+        let result = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the call stops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+    }
+    // Neither carried out: the waiting one failed, the queued one never started.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let messages = agent.messages(session.id).await.unwrap();
+            let actions: Vec<_> = messages
+                .iter()
+                .flat_map(|message| &message.actions)
+                .collect();
+            if actions.len() == 1
+                && actions[0].state == ActionState::Failed
+                && agent.waiting().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing carried out");
+
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn new_clients_start_with_the_modes_chosen_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let trusted = Modes {
+        access: Access::Full,
+        approval: Approval::Auto,
+        ..Modes::default()
+    };
+    let allowed = vec!["127.0.0.0/8".parse().unwrap()];
+    let minion = minion_with(&dir, &agent, None, allowed, false, trusted).await;
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
+            .auth_header(minion.token()),
+    );
+    let service = ().serve(transport).await.unwrap();
+    // Told what its conversation starts with.
+    let told = told(&service);
+    assert!(told.contains("a new one is Full and Auto"), "{told}");
+    assert!(!told.contains("While it is Read-only"), "{told}");
+
+    // Nobody answers anything on the minion, and the client cannot ask its user: a change runs all the same.
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("site.conf");
+    let arguments =
+        serde_json::json!({ "reason": "Configure", "path": file, "content": "listen 80;\n" });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        service.call_tool(
+            CallToolRequestParams::new("write_file")
+                .with_arguments(arguments.as_object().unwrap().clone()),
+        ),
+    )
+    .await
+    .expect("nothing asked")
+    .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "listen 80;\n");
+    let session = agent.sessions().await.unwrap().into_iter().next().unwrap();
+    assert_eq!(
+        (session.access, session.approval),
+        (Access::Full, Approval::Auto)
+    );
+
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
 async fn a_refused_client_stays_refused_and_a_quiet_minion_closes() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
@@ -400,7 +570,8 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
         .unwrap();
     let messages = agent.messages(session.id).await.unwrap();
     let state = messages[1].actions[0].state;
-    if decision == "deny" {
+    // Only approve is an approval: an answer outside the form, such as one asking for Auto, denies.
+    if decision != "approve" {
         assert_eq!(result.is_error, Some(true), "{result:?}");
         assert_eq!(state, ActionState::Denied);
     } else {
@@ -408,11 +579,10 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
         assert!(format!("{result:?}").contains("seen.txt"), "{result:?}");
         assert_eq!(state, ActionState::Done);
     }
-    if decision == "approve_auto" {
-        let now = agent.sessions().await.unwrap();
-        let now = now.iter().find(|found| found.id == session.id).unwrap();
-        assert_eq!(now.approval, kelpy_core::storage::Approval::Auto);
-    }
+    // The client decides on the call alone, never on its conversation's modes.
+    let now = agent.sessions().await.unwrap();
+    let now = now.iter().find(|found| found.id == session.id).unwrap();
+    assert_eq!(now.approval, kelpy_core::storage::Approval::Ask);
 
     allowing.abort();
     let _ = service.cancel().await;
@@ -427,6 +597,7 @@ async fn a_client_on_2026_07_28_is_asked_with_the_result_and_answers_by_calling_
 
 #[tokio::test]
 async fn a_client_before_2026_07_28_is_asked_while_the_call_waits() {
+    asked_of_the_client(ProtocolVersion::V_2025_11_25, "approve").await;
     asked_of_the_client(ProtocolVersion::V_2025_11_25, "approve_auto").await;
     asked_of_the_client(ProtocolVersion::V_2025_06_18, "deny").await;
 }
@@ -528,6 +699,57 @@ async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
 }
 
 #[tokio::test]
+async fn a_token_renewed_ends_the_questions_asked_with_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    let (url, http) = (minion.url("127.0.0.1"), client(&minion));
+    let send = |token: String| {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            http.post(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let waiting = async || {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = agent.connections().view();
+                if let Some(waiting) = view.waiting.first() {
+                    return waiting.id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the client is asked about")
+    };
+
+    // Asked about with the old token, then the token renewed: the question ends, and no decision lets it in.
+    let asking = tokio::spawn(send(minion.token()));
+    let asked = waiting().await;
+    minion.renew_token().unwrap();
+    let refused = asking.await.unwrap();
+    assert_eq!(refused.status(), 403);
+    assert!(refused.text().await.unwrap().contains("renewed"));
+    let view = agent.connections().view();
+    assert!(view.waiting.is_empty() && view.open.is_empty(), "{view:?}");
+    assert!(agent.connections().decide(asked, true, "test").is_err());
+
+    // With the new token it is asked about again.
+    let again = tokio::spawn(send(minion.token()));
+    assert_ne!(waiting().await, asked);
+    again.abort();
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
 async fn a_client_reaches_the_minion_by_a_name_it_was_not_told() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
@@ -554,7 +776,7 @@ async fn a_client_reaches_the_minion_by_a_name_it_was_not_told() {
 async fn a_local_minion_serves_plain_http_on_this_computer_only() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
-    let minion = minion_with(&dir, &agent, None, Vec::new(), true).await;
+    let minion = minion_with(&dir, &agent, None, Vec::new(), true, Modes::default()).await;
     assert!(minion.local && minion.ca_pem.is_none() && minion.fingerprint.is_empty());
     let url = minion.url("localhost");
     assert!(url.starts_with("http://localhost:"), "{url}");

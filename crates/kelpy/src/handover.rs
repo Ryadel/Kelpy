@@ -37,8 +37,8 @@ pub struct Handover {
     pub stops_at: Option<i64>,
     pub idle_limit: Option<u64>,
     pub ssh: Option<crate::runtime::Ssh>,
-    /// Minion mode as asked with `--minion` and its options: the new Kelpy turns it on again if it started with
-    /// Kelpy (with a new token).
+    /// Minion mode as it is when handed over: the new Kelpy turns it on again if it was on, with the same token
+    /// and its new clients' modes as last chosen.
     #[serde(default)]
     pub minion: crate::runtime::MinionLaunch,
     /// The memory of the server chosen for the new Kelpy, which records it in the configuration once it runs.

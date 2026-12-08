@@ -31,9 +31,13 @@
     onDecide: (decision: 'approve' | 'deny', switchTo?: Approval, always?: boolean) => Promise<void>;
     /** Rejected with what the card shows when the stop is refused. */
     onStop: () => Promise<void>;
+    /** Who asks, when not Kelpy's own model: a minion's client. */
+    author?: string;
+    /** Whether the conversation can switch to Plan: a minion's cannot, it serves no plans. */
+    offersPlan?: boolean;
   }
 
-  let { action, approval, access, canDecide, onDecide, onStop }: Props = $props();
+  let { action, approval, access, canDecide, onDecide, onStop, author, offersPlan = true }: Props = $props();
 
   let deciding = $state(false);
 
@@ -65,7 +69,7 @@
   const written = $derived(action.tool === 'run_command');
   /** Plan helps from Ask only; Auto from Ask or Plan. A change on the floor asks in every mode; a command written runs
    * in Auto only with Full, and only if it does not look risky. */
-  const toPlan = $derived(!written && !action.change?.floor && approval === 'ask');
+  const toPlan = $derived(offersPlan && !written && !action.change?.floor && approval === 'ask');
   /** A command written that asks only for its risk, in Auto with Full: its kind can be approved for the conversation. */
   const offerAlways = $derived(written && !!action.risk_kind && access === 'full' && approval === 'auto');
   const toAuto = $derived(
@@ -79,8 +83,8 @@
   const heading = $derived(
     waiting
       ? action.command && !written && !action.change
-        ? 'Kelpy wants to run'
-        : `Kelpy wants to ${action.summary.charAt(0).toLowerCase()}${action.summary.slice(1)}`
+        ? `${author ?? 'Kelpy'} wants to run`
+        : `${author ?? 'Kelpy'} wants to ${action.summary.charAt(0).toLowerCase()}${action.summary.slice(1)}`
       : action.summary,
   );
   /** The state, unless done; the exit code; how long it ran, once it has. */
@@ -230,7 +234,7 @@
       </p>
     {/if}
     <p class="text-muted-foreground mt-2 text-xs">
-      Written by the AI model: Kelpy cannot check what it does. Read it before approving.
+      Written by {author ? `${author}'s` : 'the'} AI model: Kelpy cannot check what it does. Read it before approving.
     </p>
   {/if}
   {#if waiting}

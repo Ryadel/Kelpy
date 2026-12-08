@@ -8,10 +8,11 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kelpy_client::setup::{
-    self, Account, ChatGptModel, ChatGptStatus, Chosen, Download, Installation, Installer,
-    KEEP_WARNING, KeyQuestion, ModelList, OLLAMA_DOWNLOAD, OllamaOption, OllamaProblem,
-    OllamaStatus, ProviderInfo, Service, gigabytes, lifetime, matching, model_options,
-    ollama_options,
+    self, Account, COPILOT_KEEP_WARNING, ChatGptModel, ChatGptStatus, Chosen, CopilotModel,
+    CopilotPlan, CopilotStatus, Download, Installation, Installer, KEEP_WARNING, KeyQuestion,
+    ModelList, OLLAMA_DOWNLOAD, OllamaOption, OllamaProblem, OllamaStatus, ProviderInfo, Service,
+    copilot_client_name, copilot_domain, copilot_domain_name, copilot_groups, copilot_ordered,
+    gigabytes, lifetime, matching, model_options, ollama_options,
 };
 
 /// What the setup asks of the runtime, for the step of its ticket.
@@ -37,6 +38,16 @@ pub enum Call {
     /// Completes the sign-in as an agent with the address the browser was sent back to.
     FinishSignIn(String),
     ChatGptModels,
+    CopilotStatus,
+    /// Signs in to GitHub Copilot as `client` (`vs-code` or `kelpy`) on the GitHub of `domain`: the code, then the
+    /// outcome, for as long as the step lasts.
+    CopilotSignIn {
+        client: String,
+        domain: String,
+        keep: bool,
+    },
+    /// The plan's models, and its month's allowance if GitHub tells it.
+    CopilotModels,
     Ollama(String),
     Installer,
     Install,
@@ -60,10 +71,26 @@ pub enum Call {
 pub enum Reply {
     Models(ModelList),
     ChatGpt(ChatGptStatus),
-    Code { url: String, code: String },
+    Code {
+        url: String,
+        code: String,
+    },
     SignInAddress(String),
     SignedIn(Account),
     ChatGptModels(Vec<ChatGptModel>),
+    Copilot(CopilotStatus),
+    CopilotCode {
+        url: String,
+        code: String,
+        /// Seconds the code can be approved.
+        expires_in: u64,
+    },
+    /// The GitHub login signed in.
+    CopilotSignedIn(String),
+    CopilotModels {
+        models: Vec<CopilotModel>,
+        plan: Option<CopilotPlan>,
+    },
     Ollama(OllamaStatus),
     Installer(Result<Installer, String>),
     Installation(Installation),
@@ -150,6 +177,37 @@ enum Step {
         list: Option<Vec<ChatGptModel>>,
         cursor: usize,
     },
+    /// Whether a GitHub Copilot session is open.
+    Copilot,
+    /// GitHub.com, or a GitHub Enterprise tenant typed in `field`.
+    CopilotDomain {
+        enterprise: bool,
+        field: String,
+    },
+    CopilotMethod {
+        domain: String,
+        cursor: usize,
+    },
+    CopilotKeep {
+        domain: String,
+        client: String,
+        save: bool,
+    },
+    CopilotCode {
+        domain: String,
+        client: String,
+        /// The address, the code, and the seconds it can be approved.
+        code: Option<(String, String, u64)>,
+    },
+    CopilotModels {
+        /// `Signed in as …`.
+        account: String,
+        /// This month's allowance, when GitHub tells it.
+        credits: Option<String>,
+        /// In the order shown, grouped by price.
+        list: Option<Vec<CopilotModel>>,
+        cursor: usize,
+    },
     Ollama {
         service: Service,
         field: String,
@@ -196,6 +254,8 @@ impl Step {
                 | Self::ChatGpt
                 | Self::Code { .. }
                 | Self::Agent { .. }
+                | Self::Copilot
+                | Self::CopilotCode { .. }
                 | Self::Installing { .. }
                 | Self::Downloading { .. }
                 | Self::Saving { .. }
@@ -294,6 +354,10 @@ impl Setup {
                 code: Some((url, _)),
             } => Some(url),
             Step::Agent { url: Some(url), .. } => Some(url),
+            Step::CopilotCode {
+                code: Some((url, ..)),
+                ..
+            } => Some(url),
             _ => None,
         }
     }
@@ -362,6 +426,10 @@ impl Setup {
             Step::Address { field, .. }
             | Step::Key { field, .. }
             | Step::Agent { field, .. }
+            | Step::CopilotDomain {
+                enterprise: true,
+                field,
+            }
             | Step::Ollama { field, .. } => Some(field),
             Step::Models { search, .. } => Some(search),
             _ => None,
@@ -409,7 +477,12 @@ impl Setup {
         }
         match (&mut self.step, code) {
             (
-                Step::Keep { save: flag, .. } | Step::Registered { use_it: flag, .. },
+                Step::Keep { save: flag, .. }
+                | Step::Registered { use_it: flag, .. }
+                | Step::CopilotDomain {
+                    enterprise: flag, ..
+                }
+                | Step::CopilotKeep { save: flag, .. },
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab,
             ) => {
                 *flag = !*flag;
@@ -428,6 +501,8 @@ impl Setup {
             Step::Models { .. } => self.models().len(),
             Step::SignInMethod { .. } => self.info.sign_in_methods.len(),
             Step::ChatGptModels { list, .. } => list.as_ref().map_or(0, Vec::len),
+            Step::CopilotMethod { .. } => self.info.copilot_sign_in_methods.len(),
+            Step::CopilotModels { list, .. } => list.as_ref().map_or(0, Vec::len),
             Step::Ollama { installer, .. } => {
                 if matches!(installer, Some(Ok(_))) {
                     2
@@ -447,6 +522,8 @@ impl Setup {
             | Step::Models { cursor, .. }
             | Step::SignInMethod { cursor }
             | Step::ChatGptModels { cursor, .. }
+            | Step::CopilotMethod { cursor, .. }
+            | Step::CopilotModels { cursor, .. }
             | Step::Ollama { cursor, .. }
             | Step::OllamaModels { cursor, .. } => Some(cursor),
             _ => None,
@@ -609,6 +686,67 @@ impl Setup {
                     },
                 )
             }
+            Step::CopilotDomain { enterprise, field } => {
+                let Some(domain) = copilot_domain(enterprise, &field) else {
+                    self.error =
+                        Some("Type your enterprise's address, such as acme.ghe.com.".into());
+                    return Vec::new();
+                };
+                self.to(Step::CopilotMethod { domain, cursor: 0 });
+                Vec::new()
+            }
+            Step::CopilotMethod { domain, cursor } => {
+                let Some(method) = self.info.copilot_sign_in_methods.get(cursor) else {
+                    return Vec::new();
+                };
+                let client = method.id.clone();
+                self.to(Step::CopilotKeep {
+                    domain,
+                    client,
+                    save: false,
+                });
+                Vec::new()
+            }
+            Step::CopilotKeep {
+                domain,
+                client,
+                save,
+            } => {
+                let call = Call::CopilotSignIn {
+                    client: client.clone(),
+                    domain: domain.clone(),
+                    keep: save,
+                };
+                self.to(Step::CopilotCode {
+                    domain,
+                    client,
+                    code: None,
+                });
+                vec![call]
+            }
+            Step::CopilotModels { list, cursor, .. } => {
+                let Some(model) = list.as_ref().and_then(|list| list.get(cursor)) else {
+                    return Vec::new();
+                };
+                let model = model.id.clone();
+                let Some(service) = self
+                    .info
+                    .services
+                    .iter()
+                    .find(|service| service.kind == "copilot")
+                    .cloned()
+                else {
+                    return Vec::new();
+                };
+                self.save(
+                    &service,
+                    Chosen {
+                        model,
+                        base_url: None,
+                        api_key: None,
+                    },
+                )
+            }
             Step::Ollama {
                 field,
                 checked,
@@ -700,6 +838,10 @@ impl Setup {
             "chatgpt" => {
                 self.to(Step::ChatGpt);
                 vec![Call::ChatGptStatus]
+            }
+            "copilot" => {
+                self.to(Step::Copilot);
+                vec![Call::CopilotStatus]
             }
             "ollama" => {
                 self.to(Step::Ollama {
@@ -815,6 +957,20 @@ impl Setup {
         vec![Call::ChatGptModels]
     }
 
+    fn copilot_signed_in(&mut self, status: &CopilotStatus) -> Vec<Call> {
+        self.to(Step::CopilotModels {
+            account: format!(
+                "Signed in as {} {}",
+                status.account(),
+                lifetime(status.kept)
+            ),
+            credits: None,
+            list: None,
+            cursor: 0,
+        });
+        vec![Call::CopilotModels]
+    }
+
     fn save(&mut self, service: &Service, chosen: Chosen) -> Vec<Call> {
         let label = format!("{} ({})", chosen.model, service.name);
         let request = chosen.request(service);
@@ -857,6 +1013,54 @@ impl Setup {
             (Step::Code { .. } | Step::Agent { .. }, Reply::SignedIn(account)) => {
                 let keep = self.keep();
                 return self.signed_in(&account, keep);
+            }
+            (Step::Copilot, Reply::Copilot(status)) => {
+                return if status.signed_in.is_some() {
+                    self.copilot_signed_in(&status)
+                } else {
+                    self.to(Step::CopilotDomain {
+                        enterprise: false,
+                        field: String::new(),
+                    });
+                    Vec::new()
+                };
+            }
+            (
+                Step::CopilotCode { code, .. },
+                Reply::CopilotCode {
+                    url,
+                    code: shown,
+                    expires_in,
+                },
+            ) => *code = Some((url, shown, expires_in)),
+            (Step::CopilotCode { domain, client, .. }, Reply::CopilotSignedIn(login)) => {
+                let status = CopilotStatus {
+                    signed_in: Some(login),
+                    domain: Some(domain.clone()),
+                    client: Some(client.clone()),
+                    kept: self.keep(),
+                };
+                return self.copilot_signed_in(&status);
+            }
+            (
+                Step::CopilotModels {
+                    credits,
+                    list,
+                    cursor,
+                    ..
+                },
+                Reply::CopilotModels { models, plan },
+            ) => {
+                if models.is_empty() {
+                    self.error = Some("The Copilot plan offers no models.".into());
+                }
+                let models = copilot_ordered(models);
+                *cursor = models
+                    .iter()
+                    .position(|model| Some(&model.id) == current_model.as_ref())
+                    .unwrap_or(0);
+                *credits = plan.as_ref().and_then(CopilotPlan::allowance_line);
+                *list = Some(models);
             }
             (Step::ChatGptModels { list, cursor, .. }, Reply::ChatGptModels(models)) => {
                 if models.is_empty() {
@@ -981,7 +1185,7 @@ impl Setup {
     /// Whether the sign-in under way is saved, as chosen.
     fn keep(&self) -> bool {
         self.back.iter().rev().find_map(|step| match step {
-            Step::Keep { save, .. } => Some(*save),
+            Step::Keep { save, .. } | Step::CopilotKeep { save, .. } => Some(*save),
             _ => None,
         }) == Some(true)
     }
@@ -1238,6 +1442,123 @@ impl Setup {
                                 description: None,
                                 selected: index == *cursor,
                             });
+                        }
+                    }
+                }
+                view.keys = "↑↓ choose · Enter save · Esc back".into();
+            }
+            Step::Copilot => {
+                view.title = "GitHub Copilot plan".into();
+                view.controls
+                    .push(Control::Para(Para::dim("Checking the GitHub sign-in…")));
+                view.keys = "Esc back".into();
+            }
+            Step::CopilotDomain { enterprise, field } => {
+                view.title = "GitHub Copilot plan · GitHub".into();
+                view.text.push(Para::text(
+                    "Where is your GitHub? GitHub.com, or your enterprise's own on ghe.com.",
+                ));
+                view.controls.push(Control::Buttons(vec![
+                    ("GitHub.com".into(), !*enterprise),
+                    ("GitHub Enterprise (ghe.com)".into(), *enterprise),
+                ]));
+                if *enterprise {
+                    view.controls.push(Control::Field {
+                        label: "Your enterprise's address".into(),
+                        note: Some(", such as acme.ghe.com".into()),
+                        shown: field.clone(),
+                        search: false,
+                    });
+                }
+                view.keys = "←→ choose · Enter next · Esc back".into();
+            }
+            Step::CopilotMethod { cursor, .. } => {
+                view.title = "GitHub Copilot plan · Sign in".into();
+                for (index, method) in self.info.copilot_sign_in_methods.iter().enumerate() {
+                    view.controls.push(Control::Choice {
+                        name: method.name.clone(),
+                        detail: None,
+                        description: Some(method.details().join("\n")),
+                        selected: index == *cursor,
+                    });
+                }
+                view.keys = "↑↓ choose · Enter next · Esc back".into();
+            }
+            Step::CopilotKeep { save, .. } => {
+                view.title = "GitHub Copilot plan · Save the sign-in?".into();
+                view.text.push(Para::text(COPILOT_KEEP_WARNING));
+                view.controls.push(Control::Buttons(vec![
+                    ("Save".into(), *save),
+                    ("Do not save".into(), !*save),
+                ]));
+                view.keys = "←→ choose · Enter next · Esc back".into();
+            }
+            Step::CopilotCode {
+                domain,
+                client,
+                code,
+            } => {
+                view.title = "GitHub Copilot plan · Approve the code".into();
+                match code {
+                    None => view
+                        .controls
+                        .push(Control::Para(Para::dim("Asking GitHub for a code…"))),
+                    Some((url, code, expires_in)) => {
+                        view.text.push(Para::text(
+                            "On any device, open this address or scan the QR code, sign in to GitHub and enter the \
+                             code.",
+                        ));
+                        view.text.push(Para::qr(setup::qr_code(url)));
+                        view.text.push(Para::link("", url.clone()));
+                        view.text.push(Para::labelled("Code  ", code.clone()));
+                        view.text.push(Para::dim(format!(
+                            "Signing in as {} on {}",
+                            copilot_client_name(Some(client)),
+                            copilot_domain_name(Some(domain))
+                        )));
+                        view.controls.push(Control::Para(Para::dim(format!(
+                            "Waiting for approval · the code expires in {} minutes",
+                            expires_in.div_ceil(60)
+                        ))));
+                    }
+                }
+                view.keys = if links && code.is_some() {
+                    "Ctrl+O open the address · Esc cancel".into()
+                } else {
+                    "Esc cancel".into()
+                };
+            }
+            Step::CopilotModels {
+                account,
+                credits,
+                list,
+                cursor,
+            } => {
+                view.title = "GitHub Copilot plan · Model".into();
+                view.controls
+                    .push(Control::Para(Para::good(format!("✓ {account}"))));
+                if let Some(credits) = credits {
+                    view.controls
+                        .push(Control::Para(Para::dim(credits.clone())));
+                }
+                match list {
+                    None => view
+                        .controls
+                        .push(Control::Para(Para::dim("Reading the plan's models…"))),
+                    Some(models) => {
+                        let mut index = 0;
+                        for (heading, group) in copilot_groups(models) {
+                            view.controls.push(Control::Para(Para::strong(heading)));
+                            for model in group {
+                                let price = model.price_label();
+                                view.controls.push(Control::Choice {
+                                    name: model.name.clone(),
+                                    detail: Some(price).filter(|price| !price.is_empty()),
+                                    description: None,
+                                    selected: index == *cursor,
+                                });
+                                index += 1;
+                            }
                         }
                     }
                 }
@@ -1557,21 +1878,29 @@ pub(crate) mod tests {
             "configured": configured,
             "needs": needs,
             "kinds": [kind("chatgpt", false, false), kind("anthropic", true, true),
-                kind("openai_compatible", false, true), kind("ollama", false, false)],
+                kind("openai_compatible", false, true), kind("ollama", false, false),
+                kind("copilot", false, false)],
             "ways": [
                 {"id": "plan", "name": "ChatGPT plan", "description": "Paid by your plan."},
                 {"id": "key", "name": "API key", "description": "Billed per use."},
                 {"id": "local", "name": "Local model", "description": "On your network."},
+                {"id": "copilot", "name": "GitHub Copilot plan", "description": "Uses the plan's credits."},
             ],
             "services": [
                 service("chatgpt", "ChatGPT", "plan", "chatgpt", None),
                 service("anthropic", "Anthropic (Claude)", "key", "anthropic", Some("https://api.anthropic.com")),
                 service("openai-compatible", "Other service", "key", "openai_compatible", None),
                 service("ollama", "Ollama", "local", "ollama", None),
+                service("copilot", "GitHub Copilot", "copilot", "copilot", None),
             ],
             "sign_in_methods": [
                 {"id": "codex", "name": "Sign in as Codex CLI", "pros": "p", "cons": "c", "recommended": "r"},
                 {"id": "agent", "name": "Sign in as an agent", "pros": "p", "cons": "c", "recommended": "r"},
+            ],
+            "copilot_sign_in_methods": [
+                {"id": "vs-code", "name": "Sign in as VS Code's Copilot", "pros": "p", "cons": "c", "recommended": "r"},
+                {"id": "kelpy", "name": "Sign in with Kelpy's GitHub app", "pros": "p", "cons": "c",
+                    "recommended": "r"},
             ],
         }))
         .unwrap()
@@ -1719,6 +2048,108 @@ pub(crate) mod tests {
             )
             .unwrap(),
         ));
+        back.key(key(KeyCode::Esc));
+        assert!(back.view(false).title.starts_with("How does Kelpy"));
+    }
+
+    #[test]
+    fn a_copilot_plan_signs_in_with_a_code_then_offers_the_plan_models() {
+        let mut setup = Setup::new(Some(info(json!(null), None)));
+        setup.key(key(KeyCode::End));
+        assert_eq!(setup.key(key(KeyCode::Enter)), [Call::CopilotStatus]);
+        assert_eq!(setup.view(false).title, "GitHub Copilot plan");
+        setup.reply(Reply::Copilot(
+            serde_json::from_value(
+                json!({"signed_in": null, "domain": null, "client": null, "kept": false}),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(setup.view(false).title, "GitHub Copilot plan · GitHub");
+        // GitHub Enterprise: its address is needed.
+        setup.key(key(KeyCode::Right));
+        assert!(setup.key(key(KeyCode::Enter)).is_empty());
+        assert!(setup.error.is_some());
+        typed(&mut setup, "acme.ghe.com");
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(setup.view(false).title, "GitHub Copilot plan · Sign in");
+        setup.key(key(KeyCode::Enter));
+        assert_eq!(
+            setup.view(false).title,
+            "GitHub Copilot plan · Save the sign-in?"
+        );
+        setup.key(key(KeyCode::Left));
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)),
+            [Call::CopilotSignIn {
+                client: "vs-code".into(),
+                domain: "acme.ghe.com".into(),
+                keep: true
+            }]
+        );
+        setup.reply(Reply::CopilotCode {
+            url: "https://acme.ghe.com/login/device".into(),
+            code: "8F2C-71KD".into(),
+            expires_in: 900,
+        });
+        assert_eq!(setup.link(), Some("https://acme.ghe.com/login/device"));
+        let view = setup.view(true);
+        assert_eq!(view.title, "GitHub Copilot plan · Approve the code");
+        assert!(view.text.iter().any(|para| para.tone == Tone::Qr));
+        let shown = format!("{view:?}");
+        assert!(shown.contains("8F2C-71KD"), "{shown}");
+        assert!(shown.contains("Signing in as VS Code's Copilot on acme.ghe.com"));
+        assert!(shown.contains("the code expires in 15 minutes"));
+        assert!(view.keys.starts_with("Ctrl+O"));
+        assert_eq!(
+            setup.reply(Reply::CopilotSignedIn("octocat".into())),
+            [Call::CopilotModels]
+        );
+        setup.reply(Reply::CopilotModels {
+            models: serde_json::from_value(json!([
+                {"id": "claude-sonnet-5", "name": "Claude Sonnet 5",
+                    "prices": {"input": 3, "output": 15, "cache_read": null}},
+                {"id": "gpt-5-mini", "name": "GPT-5 mini", "prices": {"input": 0, "output": 0, "cache_read": null}},
+            ]))
+            .unwrap(),
+            plan: serde_json::from_value(json!({"allowance": {
+                "unit": "credits", "entitlement": 20000, "used": 16985, "unlimited": false, "overage": false,
+            }}))
+            .unwrap(),
+        });
+        let shown = format!("{:?}", setup.view(false));
+        assert!(
+            shown.contains(
+                "Signed in as @octocat (VS Code's Copilot on acme.ghe.com) (saved - log out to clear)"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("Credits this month: 16,985 of 20,000 used"));
+        assert!(shown.contains("Included · no credits"));
+        assert!(shown.contains("3 / 15"));
+        // The included model is listed first: Down chooses the priced one.
+        setup.key(key(KeyCode::Down));
+        let calls = setup.key(key(KeyCode::Enter));
+        assert!(
+            matches!(&calls[..], [Call::Save(request)] if request["model"] == "claude-sonnet-5"
+                && request["kind"] == "copilot" && request["service"] == "copilot"),
+            "{calls:?}"
+        );
+        // Signed in already: the models at once, and Esc goes back to the ways.
+        let mut back = Setup::new(Some(info(json!(null), None)));
+        back.key(key(KeyCode::End));
+        back.key(key(KeyCode::Enter));
+        let calls = back.reply(Reply::Copilot(
+            serde_json::from_value(
+                json!({"signed_in": "octocat", "domain": "github.com", "client": "kelpy", "kept": false}),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(calls, [Call::CopilotModels]);
+        assert!(
+            format!("{:?}", back.view(false)).contains(
+                "@octocat (Kelpy's GitHub app on GitHub.com) (not saved - close to clear)"
+            )
+        );
         back.key(key(KeyCode::Esc));
         assert!(back.view(false).title.starts_with("How does Kelpy"));
     }
@@ -1878,6 +2309,11 @@ pub(crate) mod tests {
         let (setup, calls) = Setup::lacking(info(chatgpt, Some("sign_in")), Lack::SignIn);
         assert_eq!(calls, [Call::ChatGptStatus]);
         assert_eq!(setup.view(false).title, "ChatGPT plan");
+        // A Copilot plan signs in to GitHub, not to ChatGPT.
+        let copilot = json!({"kind": "copilot", "service": "copilot", "model": "gpt-5-mini"});
+        let (setup, calls) = Setup::lacking(info(copilot, Some("sign_in")), Lack::SignIn);
+        assert_eq!(calls, [Call::CopilotStatus]);
+        assert_eq!(setup.view(false).title, "GitHub Copilot plan");
         assert_eq!(lack(&info(json!(null), None)), Some(Lack::Provider));
         assert_eq!(lack(&info(groq, None)), None);
     }

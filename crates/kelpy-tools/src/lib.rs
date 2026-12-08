@@ -41,6 +41,7 @@ pub use output::Output;
 pub use package::PackageChange;
 pub use script::MAX_SCRIPT;
 pub use script::Risk;
+pub use script::{Written, written};
 pub use secret::{Registry, Secrets};
 pub use service::{ServiceAction, ServiceChange};
 pub use windows::{FeatureChange, SiteChange};

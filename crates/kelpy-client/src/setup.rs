@@ -6,6 +6,9 @@
 //! - with a key: the address when the service has none ([`asks_address`]), the key ([`key_question`]) and the model
 //!   ([`model_options`]);
 //! - with a ChatGPT plan: the sign-in, unless a session is open ([`SignInMethod`], [`KEEP_WARNING`]), then the model;
+//! - with a GitHub Copilot plan: unless a session is open, where GitHub is ([`copilot_domain`]) and the sign-in
+//!   ([`ProviderInfo::copilot_sign_in_methods`], [`COPILOT_KEEP_WARNING`]), then the model with its price
+//!   ([`copilot_groups`]);
 //! - with Ollama: its address, its installation if it is missing, and the model ([`ollama_options`]), downloaded if
 //!   it is not there yet.
 
@@ -25,6 +28,11 @@ pub const KEEP_WARNING: &str = "Kelpy can save the sign-in on this computer, so 
     restart. It is then saved in the Kelpy folder (data/), readable only by you: anyone who can read it as you or as \
     an administrator can use your ChatGPT plan until you sign out. Not recommended on a server you hand over to \
     others.";
+/// What saving a GitHub Copilot sign-in on this computer means, before the administrator chooses.
+pub const COPILOT_KEEP_WARNING: &str = "Kelpy can save the GitHub sign-in on this computer, so that Copilot works \
+    again after a restart. It is then saved in the Kelpy folder (data/), readable only by you: anyone who can read \
+    it as you or as an administrator can use your Copilot plan until you sign out and revoke it in GitHub's \
+    settings. Not recommended on a server you hand over to others.";
 /// Where Ollama is downloaded when Kelpy cannot install it.
 pub const OLLAMA_DOWNLOAD: &str = "https://ollama.com/download";
 
@@ -43,6 +51,9 @@ pub struct ProviderInfo {
     pub services: Vec<Service>,
     #[serde(default)]
     pub sign_in_methods: Vec<SignInMethod>,
+    /// The ways to sign in with a GitHub Copilot plan: `vs-code`, `kelpy`.
+    #[serde(default)]
+    pub copilot_sign_in_methods: Vec<SignInMethod>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -281,6 +292,217 @@ pub fn lifetime(kept: bool) -> &'static str {
         "(saved - log out to clear)"
     } else {
         "(not saved - close to clear)"
+    }
+}
+
+/// The GitHub Copilot session, as `GET /api/copilot` describes it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CopilotStatus {
+    /// The GitHub login signed in.
+    pub signed_in: Option<String>,
+    /// `github.com`, or the GitHub Enterprise tenant.
+    pub domain: Option<String>,
+    /// Who signed in to GitHub: `vs-code` or `kelpy`.
+    pub client: Option<String>,
+    pub kept: bool,
+}
+
+impl CopilotStatus {
+    /// Who is signed in, and how: `@octocat (VS Code's Copilot on GitHub.com)`.
+    pub fn account(&self) -> String {
+        format!(
+            "@{} ({} on {})",
+            self.signed_in.as_deref().unwrap_or("?"),
+            copilot_client_name(self.client.as_deref()),
+            copilot_domain_name(self.domain.as_deref())
+        )
+    }
+}
+
+/// Who signs in to GitHub, as the setup names it.
+pub fn copilot_client_name(client: Option<&str>) -> &'static str {
+    if client == Some("vs-code") {
+        "VS Code's Copilot"
+    } else {
+        "Kelpy's GitHub app"
+    }
+}
+
+/// Where GitHub is, as the setup names it.
+pub fn copilot_domain_name(domain: Option<&str>) -> &str {
+    match domain {
+        None | Some("github.com") => "GitHub.com",
+        Some(domain) => domain,
+    }
+}
+
+/// The GitHub to sign in to: GitHub.com, or the enterprise address typed; none while that address is missing.
+pub fn copilot_domain(enterprise: bool, tenant: &str) -> Option<String> {
+    if !enterprise {
+        return Some("github.com".to_owned());
+    }
+    Some(tenant.trim().to_owned()).filter(|tenant| !tenant.is_empty())
+}
+
+/// A model of the Copilot plan, as `GET /api/copilot/models` lists it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CopilotModel {
+    pub id: String,
+    pub name: String,
+    /// In credits per million tokens; none when the plan does not say.
+    #[serde(default)]
+    pub prices: Option<CopilotPrices>,
+    /// On a plan billed in premium requests, how many each request uses.
+    #[serde(default)]
+    pub multiplier: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct CopilotPrices {
+    pub input: f64,
+    pub output: f64,
+}
+
+impl CopilotModel {
+    /// Whether it costs nothing: no credits, or no premium requests where the plan counts those.
+    pub fn included(&self) -> bool {
+        match self.prices {
+            Some(prices) => prices.input == 0.0 && prices.output == 0.0,
+            None => self.multiplier == Some(0.0),
+        }
+    }
+
+    /// Its multiplier, on a plan billed in premium requests, where it costs some.
+    fn multiplied(&self) -> Option<f64> {
+        self.multiplier
+            .filter(|multiplier| self.prices.is_none() && *multiplier > 0.0)
+    }
+
+    /// Its price beside its name: `0` when included, `read / written` per million tokens, `10×` premium requests,
+    /// empty when not listed.
+    pub fn price_label(&self) -> String {
+        if self.included() {
+            return "0".to_owned();
+        }
+        match (self.prices, self.multiplied()) {
+            (Some(prices), _) => format!("{} / {}", credits(prices.input), credits(prices.output)),
+            (None, Some(multiplier)) => format!("{}×", credits(multiplier)),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// The models in their groups, each under its heading and in the plan's order: included, priced in credits, in
+/// premium requests on the plans that count those, then those whose price is not listed. Empty groups are left out.
+pub fn copilot_groups(models: &[CopilotModel]) -> Vec<(&'static str, Vec<&CopilotModel>)> {
+    let included: Vec<&CopilotModel> = models.iter().filter(|model| model.included()).collect();
+    let priced = models
+        .iter()
+        .filter(|model| model.prices.is_some() && !model.included())
+        .collect();
+    let multiplied = models
+        .iter()
+        .filter(|model| model.multiplied().is_some())
+        .collect();
+    let unpriced = models
+        .iter()
+        .filter(|model| !model.included() && model.prices.is_none() && model.multiplied().is_none())
+        .collect();
+    [
+        ("Included · no credits", included),
+        ("Credits per million tokens, read / written", priced),
+        ("Premium requests per request", multiplied),
+        ("Price not listed", unpriced),
+    ]
+    .into_iter()
+    .filter(|(_, group)| !group.is_empty())
+    .collect()
+}
+
+/// The models in the order [`copilot_groups`] shows them.
+pub fn copilot_ordered(models: Vec<CopilotModel>) -> Vec<CopilotModel> {
+    copilot_groups(&models)
+        .into_iter()
+        .flat_map(|(_, group)| group)
+        .cloned()
+        .collect()
+}
+
+/// The plan, as `GET /api/copilot/plan` describes it: only this month's allowance is shown.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CopilotPlan {
+    pub allowance: Option<CopilotAllowance>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CopilotAllowance {
+    /// `credits`, or `requests` on plans not billed by tokens.
+    pub unit: String,
+    pub entitlement: f64,
+    pub used: f64,
+    pub unlimited: bool,
+}
+
+impl CopilotPlan {
+    /// This month's allowance, `Credits this month: 16,985 of 20,000 used`; none when GitHub does not tell it.
+    pub fn allowance_line(&self) -> Option<String> {
+        let allowance = self.allowance.as_ref()?;
+        let unit = if allowance.unit == "requests" {
+            "Premium requests this month"
+        } else {
+            "Credits this month"
+        };
+        Some(if allowance.unlimited {
+            format!("{unit}: unlimited")
+        } else {
+            format!(
+                "{unit}: {} of {} used",
+                credits(allowance.used),
+                credits(allowance.entitlement)
+            )
+        })
+    }
+}
+
+/// An event of a sign-in to GitHub Copilot.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CopilotCodeEvent {
+    Code {
+        verification_url: String,
+        user_code: String,
+        /// Seconds the code can be approved.
+        expires_in: u64,
+    },
+    SignedIn {
+        login: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// A number of credits, thousands apart, with at most two decimals: `16,985`, `0.25`.
+pub fn credits(value: f64) -> String {
+    let hundredths = (value.abs() * 100.0).round() as u64;
+    let (whole, cents) = (hundredths / 100, hundredths % 100);
+    let digits = whole.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let sign = if value < 0.0 && hundredths > 0 {
+        "-"
+    } else {
+        ""
+    };
+    match cents {
+        0 => format!("{sign}{grouped}"),
+        cents if cents % 10 == 0 => format!("{sign}{grouped}.{}", cents / 10),
+        cents => format!("{sign}{grouped}.{cents:02}"),
     }
 }
 
@@ -555,6 +777,31 @@ impl Client {
         Ok(())
     }
 
+    pub async fn copilot_status(&self) -> Result<CopilotStatus, ClientError> {
+        self.get("/api/copilot").await
+    }
+
+    pub async fn copilot_models(&self) -> Result<Vec<CopilotModel>, ClientError> {
+        self.get("/api/copilot/models").await
+    }
+
+    pub async fn copilot_plan(&self) -> Result<CopilotPlan, ClientError> {
+        self.get("/api/copilot/plan").await
+    }
+
+    /// Signs in to GitHub Copilot as `client` (`vs-code` or `kelpy`) on the GitHub of `domain`: the code to approve,
+    /// then the outcome. Closing the stream abandons the sign-in.
+    pub async fn sign_in_to_copilot(
+        &self,
+        client: &str,
+        domain: &str,
+        keep: bool,
+    ) -> Result<impl Stream<Item = Result<String, ClientError>> + use<>, ClientError> {
+        let body = json!({ "client": client, "domain": domain, "keep": keep });
+        self.events(Method::POST, "/api/copilot/code", Some(&body))
+            .await
+    }
+
     /// Ollama at `address`, or on this computer when it is empty.
     pub async fn ollama(&self, address: &str) -> Result<OllamaStatus, ClientError> {
         let query = if address.is_empty() {
@@ -775,6 +1022,115 @@ mod tests {
         // Two modules per line: as many lines as half the width, rounded up.
         assert!(lines.iter().all(|width| *width == lines[0]));
         assert_eq!(lines.len(), lines[0].div_ceil(2));
+    }
+
+    #[test]
+    fn copilot_models_are_grouped_by_price_and_the_allowance_told() {
+        let models: Vec<CopilotModel> = serde_json::from_value(json!([
+            {"id": "claude-sonnet-5", "name": "Claude Sonnet 5", "vendor": "Anthropic",
+                "prices": {"input": 3, "output": 15, "cache_read": 0.3}, "window": 200000, "max_output": null,
+                "vision": true, "tools": true},
+            {"id": "gpt-5-mini", "name": "GPT-5 mini", "prices": {"input": 0, "output": 0, "cache_read": null}},
+            {"id": "o9", "name": "o9", "prices": null},
+            {"id": "gemini", "name": "Gemini", "prices": {"input": 1250.5, "output": 0.25, "cache_read": null}},
+            {"id": "opus", "name": "Opus", "prices": null, "multiplier": 10},
+            {"id": "mini", "name": "Mini", "prices": null, "multiplier": 0},
+        ]))
+        .unwrap();
+        let groups: Vec<(&str, Vec<String>)> = copilot_groups(&models)
+            .into_iter()
+            .map(|(heading, group)| (heading, group.iter().map(|m| m.price_label()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    "Included · no credits",
+                    vec!["0".to_owned(), "0".to_owned()]
+                ),
+                (
+                    "Credits per million tokens, read / written",
+                    vec!["3 / 15".to_owned(), "1,250.5 / 0.25".to_owned()]
+                ),
+                ("Premium requests per request", vec!["10×".to_owned()]),
+                ("Price not listed", vec![String::new()]),
+            ]
+        );
+        let ordered: Vec<String> = copilot_ordered(models)
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                "gpt-5-mini",
+                "mini",
+                "claude-sonnet-5",
+                "gemini",
+                "opus",
+                "o9"
+            ]
+        );
+
+        let plan: CopilotPlan = serde_json::from_value(json!({
+            "plan": "individual_pro", "api": "https://api.individual.githubcopilot.com",
+            "allowance": {"unit": "credits", "entitlement": 20000, "used": 16985, "unlimited": false,
+                "overage": false},
+            "resets": "2027-01-01",
+        }))
+        .unwrap();
+        assert_eq!(
+            plan.allowance_line().as_deref(),
+            Some("Credits this month: 16,985 of 20,000 used")
+        );
+        assert!(CopilotPlan { allowance: None }.allowance_line().is_none());
+    }
+
+    #[test]
+    fn a_copilot_session_is_named_with_who_signed_in_and_where() {
+        let status: CopilotStatus = serde_json::from_value(json!({
+            "signed_in": "octocat", "domain": "github.com", "client": "vs-code", "kept": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            status.account(),
+            "@octocat (VS Code's Copilot on GitHub.com)"
+        );
+        let enterprise = CopilotStatus {
+            domain: Some("acme.ghe.com".into()),
+            client: Some("kelpy".into()),
+            ..status
+        };
+        assert_eq!(
+            enterprise.account(),
+            "@octocat (Kelpy's GitHub app on acme.ghe.com)"
+        );
+        assert_eq!(
+            copilot_domain(false, "ignored").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            copilot_domain(true, " acme.ghe.com ").as_deref(),
+            Some("acme.ghe.com")
+        );
+        assert_eq!(copilot_domain(true, "  "), None);
+        let event: CopilotCodeEvent = serde_json::from_value(json!({
+            "type": "code", "verification_url": "https://github.com/login/device", "user_code": "8F2C-71KD",
+            "expires_in": 899, "qr": "<svg/>",
+        }))
+        .unwrap();
+        assert!(matches!(
+            event,
+            CopilotCodeEvent::Code {
+                expires_in: 899,
+                ..
+            }
+        ));
+        let failed: CopilotCodeEvent = serde_json::from_value(
+            json!({"type": "failed", "code": "no_copilot", "error": "no plan"}),
+        )
+        .unwrap();
+        assert!(matches!(failed, CopilotCodeEvent::Failed { error } if error == "no plan"));
     }
 
     #[test]

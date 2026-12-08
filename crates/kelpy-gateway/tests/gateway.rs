@@ -56,6 +56,7 @@ fn switch(agent: &Arc<Agent>) -> Arc<kelpy_minion::Switch> {
         certificate: None,
         names: Vec::new(),
         local: false,
+        modes: Default::default(),
         agent: Arc::clone(agent),
         busy: Arc::new(|| Box::new(())),
     })
@@ -1388,6 +1389,51 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
     );
     let shown = json_body(call(&app, get("/api/minion"), Body::empty()).await).await;
     assert_eq!(shown, on);
+    assert_eq!(
+        (&on["access"], &on["approval"]),
+        (&"read_only".into(), &"ask".into())
+    );
+
+    // What new clients start with, changed while on: shown at once, and kept for the next start.
+    let put_modes = |modes: serde_json::Value| {
+        (
+            authorized(Request::put("/api/minion/modes"), &auth)
+                .header(header::CONTENT_TYPE, "application/json"),
+            Body::from(modes.to_string()),
+        )
+    };
+    let (request, body) = put_modes(serde_json::json!({ "access": "full", "approval": "auto" }));
+    assert_eq!(call(&app, request, body).await.status(), StatusCode::OK);
+    let modes = json_body(call(&app, get("/api/minion/modes"), Body::empty()).await).await;
+    assert_eq!(
+        modes,
+        serde_json::json!({ "access": "full", "approval": "auto" })
+    );
+    let shown = json_body(call(&app, get("/api/minion"), Body::empty()).await).await;
+    assert_eq!(
+        (&shown["access"], &shown["approval"]),
+        (&"full".into(), &"auto".into())
+    );
+    for refused in [
+        serde_json::json!({ "access": "none", "approval": "ask" }),
+        serde_json::json!({ "access": "full", "approval": "plan" }),
+    ] {
+        let (request, body) = put_modes(refused);
+        assert_eq!(
+            call(&app, request, body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(switch.modes().approval, kelpy_core::agent::Approval::Auto);
+    // No client with that number: nothing to disconnect.
+    let gone = call(
+        &app,
+        authorized(Request::post("/api/minion/clients/999/disconnect"), &auth),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
     let ca = call(&app, get("/api/minion/ca.pem"), Body::empty()).await;
     assert_eq!(ca.status(), StatusCode::OK);
     let pem = axum::body::to_bytes(ca.into_body(), usize::MAX)
@@ -1425,5 +1471,6 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 3);
+    // On, the starting modes changed, the token renewed, off.
+    assert_eq!(seen, 4);
 }

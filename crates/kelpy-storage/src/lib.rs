@@ -201,6 +201,12 @@ const MIGRATIONS: &[&str] = &[
 ",
     // Why an answer ended short (failed, interrupted, declined), kept so that it shows after a reload too.
     "ALTER TABLE messages ADD COLUMN ending TEXT;",
+    // 15: the minion's client a conversation is of, kept when it is renamed; those made before were known by their
+    // title alone.
+    "
+    ALTER TABLE sessions ADD COLUMN minion TEXT;
+    UPDATE sessions SET minion = substr(title, 9) WHERE title LIKE 'Minion: %' AND length(title) > 8;
+",
 ];
 
 /// The schema of the server's records in a database of their own, shared by the administrators of a computer: the
@@ -244,7 +250,7 @@ const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const SESSION_COLUMNS: &str = "id, title, explanations, created_at, updated_at, access, approval, revision, \
      (SELECT json_group_array(json_object('risk', risk, 'label', label, 'approved_at', approved_at, 'ran', ran)) \
-      FROM (SELECT * FROM always_approved WHERE session_id = sessions.id ORDER BY approved_at, risk))";
+      FROM (SELECT * FROM always_approved WHERE session_id = sessions.id ORDER BY approved_at, risk)), minion";
 const ACTION_COLUMNS: &str = "id, message_id, step, position, call_id, tool, input, reason, summary, command, state, \
      exit_code, output, error, created_at, duration_ms, started_at, change, session_id, after_message, phase, plan, \
      plan_id, plan_step, risk, risk_kind, always";
@@ -303,6 +309,9 @@ pub struct Session {
     /// The kinds of risk approved for every command of the conversation ("Always approve"), oldest first.
     #[serde(default)]
     pub always_approved: Vec<AlwaysApproved>,
+    /// For a conversation of a minion's client, the client, as `claude-code/2.1 at 192.0.2.7`: kept when renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minion: Option<String>,
 }
 
 /// A kind of risk the administrator approved once for every command of a conversation: such commands run without
@@ -699,16 +708,36 @@ impl Store {
 
     /// Creates a conversation with the `modes` chosen before its first message.
     pub fn create_session(&self, title: &str, modes: Modes) -> Result<Session> {
+        self.create_session_of(title, modes, None)
+    }
+
+    /// Creates the conversation of the minion's client `client`, known as such however it is renamed.
+    pub fn create_minion_session(
+        &self,
+        title: &str,
+        modes: Modes,
+        client: &str,
+    ) -> Result<Session> {
+        self.create_session_of(title, modes, Some(client))
+    }
+
+    fn create_session_of(
+        &self,
+        title: &str,
+        modes: Modes,
+        minion: Option<&str>,
+    ) -> Result<Session> {
         let now = unix_now();
         self.connection.execute(
-            "INSERT INTO sessions (title, explanations, access, approval, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO sessions (title, explanations, access, approval, created_at, updated_at, minion)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
             params![
                 title,
                 modes.explanations,
                 modes.access.as_str(),
                 modes.approval.as_str(),
-                now
+                now,
+                minion
             ],
         )?;
         Ok(Session {
@@ -721,6 +750,7 @@ impl Store {
             updated_at: now,
             revision: 0,
             always_approved: Vec::new(),
+            minion: minion.map(str::to_owned),
         })
     }
 
@@ -1848,6 +1878,7 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
         updated_at: row.get(4)?,
         revision: row.get(7)?,
         always_approved: from_json(row, 8)?.unwrap_or_default(),
+        minion: row.get(9)?,
     })
 }
 
@@ -2515,6 +2546,62 @@ mod tests {
             .unwrap();
         assert!(store.differences().unwrap().is_empty());
         assert_eq!(store.records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_minion_s_conversation_stays_its_client_s_when_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kelpy.db");
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            let transaction = connection.transaction().unwrap();
+            for migration in &MIGRATIONS[..14] {
+                transaction.execute_batch(migration).unwrap();
+            }
+            transaction.pragma_update(None, "user_version", 14).unwrap();
+            transaction
+                .execute_batch(
+                    "INSERT INTO sessions (title, created_at, updated_at)
+                         VALUES ('Minion: codex/0.98 at 10.0.0.4', 0, 0), ('Mine', 0, 0), ('Minion: ', 0, 0);",
+                )
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        // Made before: known by its title.
+        let clients = |store: &Store| {
+            let mut sessions = store.sessions().unwrap();
+            sessions.sort_by_key(|session| session.id);
+            sessions
+                .into_iter()
+                .map(|session| session.minion)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            clients(&store),
+            [Some("codex/0.98 at 10.0.0.4".to_owned()), None, None]
+        );
+        // Made now, then renamed: still the client's.
+        let made = store
+            .create_minion_session(
+                "Minion: claude-code/2.1 at 192.0.2.7",
+                Modes::default(),
+                "claude-code/2.1 at 192.0.2.7",
+            )
+            .unwrap();
+        assert_eq!(made.minion.as_deref(), Some("claude-code/2.1 at 192.0.2.7"));
+        store.rename_session(made.id, "Web servers").unwrap();
+        assert_eq!(
+            store.session(made.id).unwrap().minion.as_deref(),
+            Some("claude-code/2.1 at 192.0.2.7")
+        );
+        assert_eq!(
+            store
+                .create_session("Mine too", Modes::default())
+                .unwrap()
+                .minion,
+            None
+        );
     }
 
     #[test]

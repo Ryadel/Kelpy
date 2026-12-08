@@ -4,6 +4,7 @@
 //! the steps to get an API key. Free tiers change often: each is one entry here. All checked on 2026-10-31.
 
 use kelpy_providers::Kind;
+use kelpy_providers::copilot::Client;
 use serde::Serialize;
 
 use crate::chatgpt::Method;
@@ -14,6 +15,8 @@ use crate::chatgpt::Method;
 pub enum Way {
     /// A ChatGPT plan the user already pays for.
     Plan,
+    /// A GitHub Copilot plan the user already has.
+    Copilot,
     /// A provider's free tier.
     Free,
     /// An API key, billed per use.
@@ -38,6 +41,11 @@ pub const WAYS: &[WayInfo] = &[
         description: "Answers are paid by your ChatGPT plan.",
     },
     WayInfo {
+        id: Way::Copilot,
+        name: "GitHub Copilot plan",
+        description: "Answers use your Copilot plan's monthly credits.",
+    },
+    WayInfo {
         id: Way::Free,
         name: "Free online service",
         description: "A free account with Google, Groq, OpenRouter or Mistral. Request limits apply; some use \
@@ -56,10 +64,10 @@ pub const WAYS: &[WayInfo] = &[
     },
 ];
 
-/// A way to sign in with a ChatGPT plan, as the setup presents it.
+/// A way to sign in with a plan, as the setup presents it: `M` names it.
 #[derive(Debug, Serialize)]
-pub struct SignInMethod {
-    pub id: Method,
+pub struct SignInMethod<M: 'static> {
+    pub id: M,
     pub name: &'static str,
     pub pros: &'static str,
     pub cons: &'static str,
@@ -68,7 +76,7 @@ pub struct SignInMethod {
 }
 
 /// The ways to sign in with a ChatGPT plan, in the order shown.
-pub const SIGN_IN_METHODS: &[SignInMethod] = &[
+pub const SIGN_IN_METHODS: &[SignInMethod<Method>] = &[
     SignInMethod {
         id: Method::Codex,
         name: "Sign in as Codex CLI",
@@ -88,6 +96,28 @@ pub const SIGN_IN_METHODS: &[SignInMethod] = &[
                registration file. After approval the browser must reach Kelpy: through an SSH tunnel, or by \
                pasting the address it shows.",
         recommended: "for advanced users: when Kelpy's usage must be limited or tracked apart.",
+    },
+];
+
+/// The ways to sign in with a GitHub Copilot plan, in the order shown: both approve a short code.
+pub const COPILOT_SIGN_IN_METHODS: &[SignInMethod<Client>] = &[
+    SignInMethod {
+        id: Client::VsCode,
+        name: "Sign in as VS Code's Copilot",
+        pros: "No registration. You approve a short code on any device, by address or QR code: suits servers \
+               without a browser.",
+        cons: "Uses the sign-in of GitHub's own editor extension, not GitHub's program for apps, and may stop \
+               working. Your organization sees it as VS Code.",
+        recommended: "for starters; less friction.",
+    },
+    SignInMethod {
+        id: Client::Kelpy,
+        name: "Sign in with Kelpy's GitHub app",
+        pros: "GitHub's program for apps: Kelpy shows by its own name in your GitHub settings, and your \
+               organization's owners see it, allow it or suspend it.",
+        cons: "An organization may have to allow Kelpy first. The same short code, approved for Kelpy rather than \
+               for VS Code.",
+        recommended: "in organizations: when Copilot's usage must be allowed and tracked apart.",
     },
 ];
 
@@ -139,6 +169,18 @@ pub const SERVICES: &[Service] = &[
         base_url: None,
         description: "Answers are paid by your ChatGPT plan, as Codex usage within its limits. The session ends \
                       when Kelpy stops, unless you save the sign-in on this computer.",
+        key_page: None,
+        steps: &[],
+        models: &[],
+    },
+    Service {
+        id: "copilot",
+        name: "GitHub Copilot",
+        way: Way::Copilot,
+        kind: Kind::Copilot,
+        base_url: None,
+        description: "GitHub Copilot Free, Pro, Pro+, Business or Enterprise. Answers use the plan's monthly \
+                      credits, by the model's price per million tokens; some models cost none.",
         key_page: None,
         steps: &[],
         models: &[],
@@ -332,6 +374,11 @@ mod tests {
             }))
             .chain(
                 SIGN_IN_METHODS
+                    .iter()
+                    .flat_map(|method| [method.pros, method.cons, method.recommended]),
+            )
+            .chain(
+                COPILOT_SIGN_IN_METHODS
                     .iter()
                     .flat_map(|method| [method.pros, method.cons, method.recommended]),
             );

@@ -38,6 +38,8 @@ export interface Session extends Modes {
   always_approved?: AlwaysApproved[];
   /** In the list read: whether an action of the conversation waits for approval. Events keep it current. */
   waiting?: boolean;
+  /** For a conversation of a minion's client, the client, as `claude-code/2.1 at 192.0.2.7`: kept when renamed. */
+  minion?: string;
 }
 
 /**
@@ -186,7 +188,7 @@ export interface Conversation {
   summarised_through: number | null;
 }
 
-export type ProviderKind = 'anthropic' | 'chatgpt' | 'openai' | 'ollama' | 'openai-compatible';
+export type ProviderKind = 'anthropic' | 'chatgpt' | 'copilot' | 'openai' | 'ollama' | 'openai-compatible';
 
 export interface ProviderConfig {
   kind: ProviderKind;
@@ -196,8 +198,8 @@ export interface ProviderConfig {
   service?: string;
 }
 
-/** How a service is paid for: a ChatGPT plan, a free tier, an API key, or a local model. */
-export type Way = 'plan' | 'free' | 'key' | 'local';
+/** How a service is paid for: a ChatGPT plan, a GitHub Copilot plan, a free tier, an API key, or a local model. */
+export type Way = 'plan' | 'copilot' | 'free' | 'key' | 'local';
 
 export interface Service {
   id: string;
@@ -221,7 +223,7 @@ export interface KindInfo {
   /** Whether an API key can be entered. */
   accepts_key: boolean;
   requires_key: boolean;
-  /** The credential comes from signing in (a ChatGPT plan) instead of an API key. */
+  /** The credential comes from signing in (a ChatGPT or Copilot plan) instead of an API key. */
   signs_in: boolean;
   key_in_environment: boolean;
 }
@@ -238,13 +240,18 @@ export interface ProviderInfo {
   services: Service[];
   /** The ways to sign in with a ChatGPT plan, in order. */
   sign_in_methods: SignInMethod[];
+  /** The ways to sign in with a GitHub Copilot plan, in order. */
+  copilot_sign_in_methods: SignInMethod<CopilotClient>[];
 }
 
 /** How a ChatGPT session is signed in: as the Codex CLI, or as an agent of the account. */
 export type SignInMethodId = 'codex' | 'agent';
 
-export interface SignInMethod {
-  id: SignInMethodId;
+/** Who signs in to GitHub for a Copilot plan: Kelpy's GitHub app, or VS Code's Copilot. */
+export type CopilotClient = 'kelpy' | 'vs-code';
+
+export interface SignInMethod<Id = SignInMethodId> {
+  id: Id;
   name: string;
   pros: string;
   cons: string;
@@ -299,6 +306,58 @@ export interface ChatGptModel {
   slug: string;
   display_name: string;
 }
+
+export interface CopilotStatus {
+  /** The GitHub login signed in for this session of Kelpy. */
+  signed_in: string | null;
+  /** `github.com`, or the GitHub Enterprise tenant such as `acme.ghe.com`. */
+  domain: string | null;
+  client: CopilotClient | null;
+  /** The session stays signed in on this computer across restarts, until a sign-out. */
+  kept: boolean;
+}
+
+/** A Copilot model's price, in credits per million tokens. */
+export interface CopilotPrices {
+  input: number;
+  output: number;
+  cache_read: number | null;
+}
+
+export interface CopilotModel {
+  id: string;
+  name: string;
+  vendor: string | null;
+  /** None when the plan's list does not say; all zero for an included model. */
+  prices: CopilotPrices | null;
+  /** On a plan billed in premium requests, how many each request uses: 0 for an included model, 1, 10. */
+  multiplier?: number | null;
+  window: number | null;
+  max_output: number | null;
+  vision: boolean;
+  tools: boolean;
+}
+
+export interface CopilotPlan {
+  plan: string | null;
+  api: string;
+  /** This month's allowance for the models that cost, when GitHub tells it. */
+  allowance: {
+    unit: 'credits' | 'requests';
+    entitlement: number;
+    used: number;
+    unlimited: boolean;
+    overage: boolean;
+  } | null;
+  /** When the allowance starts again, such as `2027-01-01`. */
+  resets: string | null;
+}
+
+/** An event of a Copilot sign-in: the code to approve first, then the outcome. */
+export type CopilotCodeEvent =
+  | { type: 'code'; verification_url: string; user_code: string; expires_in: number; qr: string }
+  | { type: 'signed_in'; login: string }
+  | { type: 'failed'; code: string; error: string };
 
 /** What OpenAI brings back to the redirect page. */
 export interface ChatGptCallback {
@@ -632,6 +691,38 @@ export const fetchChatGptModels = () => json<ChatGptModel[]>('/api/chatgpt/model
  */
 export const signOutOfChatGpt = () =>
   json<{ revoked: boolean; forgotten: boolean }>('/api/chatgpt/sign-out', {
+    method: 'POST',
+    body: '{}',
+  });
+
+export const fetchCopilot = () => json<CopilotStatus>('/api/copilot');
+
+/**
+ * Signs in to GitHub for a Copilot plan, calling `onEvent` with the code to approve, then with the outcome. Resolves
+ * when the sign-in ends; aborting `signal` abandons it. `domain` is `github.com` or a GitHub Enterprise tenant; with
+ * `keep`, the sign-in stays across restarts.
+ */
+export async function signInToCopilot(
+  onEvent: (event: CopilotCodeEvent) => void,
+  sign_in: { client: CopilotClient; domain: string; keep: boolean },
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await request('/api/copilot/code', {
+    method: 'POST',
+    body: JSON.stringify(sign_in),
+    headers: { Accept: 'text/event-stream' },
+    signal,
+  });
+  await readEvents(response, onEvent);
+}
+
+export const fetchCopilotPlan = () => json<CopilotPlan>('/api/copilot/plan');
+
+export const fetchCopilotModels = () => json<CopilotModel[]>('/api/copilot/models');
+
+/** Ends the Copilot session. `forgotten`: the session kept on this computer, if any, was deleted. */
+export const signOutOfCopilot = () =>
+  json<{ forgotten: boolean }>('/api/copilot/sign-out', {
     method: 'POST',
     body: '{}',
   });
@@ -1101,6 +1192,8 @@ export interface RemoteConnection {
   /** Unix time, in seconds. */
   since: number;
   allowed_by: string | null;
+  /** A minion's client: its conversation, once made at its first call. */
+  session_id?: number;
 }
 
 export const fetchConnections = () =>
@@ -1129,6 +1222,9 @@ export interface MinionView {
   idle_close: number | null;
   /** Where clients connect from without asking (`--minion-allow`), as addresses or networks. */
   allowed: string[];
+  /** What a new client's conversation starts with (`--minion-access`, `--minion-approval`). */
+  access?: Access;
+  approval?: Approval;
 }
 
 export const fetchMinion = () => json<MinionView | null>('/api/minion');
@@ -1139,3 +1235,24 @@ export const renewMinionToken = () => json<MinionView | null>('/api/minion/token
 /** Turns Minion mode on (closing after an hour without calls) or off. */
 export const setMinion = (on: boolean) =>
   json<MinionView | null>('/api/minion', { method: 'POST', body: JSON.stringify({ on }) });
+
+/** What a minion's new clients start with: System access Read-only or Full, Approval mode Ask or Auto. */
+export interface MinionModes {
+  access: Access;
+  approval: Approval;
+}
+
+/** What new clients' conversations start with, whether Minion mode is on or off. */
+export const fetchMinionModes = () => json<MinionModes>('/api/minion/modes');
+
+/** Changes what new clients' conversations start with, now and at the next start; those made keep theirs. */
+export const saveMinionModes = (modes: MinionModes) =>
+  json<MinionModes>('/api/minion/modes', { method: 'PUT', body: JSON.stringify(modes) });
+
+/**
+ * Disconnects a client of Minion mode, by its connection's number: refused from then on, until Minion mode starts
+ * again or the token is renewed; its call under way stops.
+ */
+export async function disconnectMinionClient(id: number): Promise<void> {
+  await request(`/api/minion/clients/${id}/disconnect`, { method: 'POST' });
+}

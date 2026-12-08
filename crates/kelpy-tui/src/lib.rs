@@ -8,6 +8,7 @@
 
 mod api;
 mod app;
+mod console;
 mod history;
 mod inline;
 mod mark;
@@ -43,7 +44,7 @@ pub use api::Api;
 pub use app::Exit;
 use app::{App, Effect, Update};
 pub use kelpy_client::ClientError;
-use kelpy_client::setup::{CodeEvent, Download, Installation, SIGN_IN_MINUTES};
+use kelpy_client::setup::{CodeEvent, CopilotCodeEvent, Download, Installation, SIGN_IN_MINUTES};
 use mark::Rgb;
 use model::{ChatEvent, RuntimeEvent};
 use remote::{AnsiBackend, KeyParser};
@@ -521,12 +522,44 @@ impl Runner {
             }
             Effect::SetSuggestions(enabled) => self
                 .spawn(async move { Ok(Update::Suggestions(api.set_suggestions(enabled).await?)) }),
-            Effect::LoadConnections => {
-                self.spawn(async move { Ok(Update::Connections(api.connections().await?.waiting)) })
+            Effect::LoadConnections => self.spawn(async move {
+                let connections = api.connections().await?;
+                let _ = updates.send(Update::Clients(connections.open)).await;
+                Ok(Update::Connections(connections.waiting))
+            }),
+            Effect::LoadMinion => self.spawn(async move {
+                // What new clients start with, read with it: a runtime without it just shows the default.
+                if let Ok(modes) = api.minion_modes().await {
+                    let (access, approval) = (modes.access, modes.approval);
+                    let _ = updates.send(Update::MinionModes { access, approval }).await;
+                }
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::DisconnectClient(id) => {
+                self.spawn_quiet(async move { api.disconnect_client(id).await })
             }
-            Effect::LoadMinion => {
-                self.spawn(async move { Ok(Update::Minion(api.minion().await?)) })
-            }
+            Effect::SetMinionModes { access, approval } => self.spawn(async move {
+                let modes = api.set_minion_modes(access, approval).await?;
+                Ok(Update::MinionModes {
+                    access: modes.access,
+                    approval: modes.approval,
+                })
+            }),
+            Effect::LoadActivity { read, sessions } => self.spawn(async move {
+                let mut actions = Vec::new();
+                for id in sessions {
+                    // A conversation deleted meanwhile has no calls left to show.
+                    if let Ok(conversation) = api.conversation(id).await {
+                        actions.extend(
+                            conversation
+                                .messages
+                                .into_iter()
+                                .flat_map(|message| message.actions),
+                        );
+                    }
+                }
+                Ok(Update::Activity { read, actions })
+            }),
             Effect::RenewMinionToken => {
                 self.spawn(async move { Ok(Update::Minion(api.renew_minion_token().await?)) })
             }
@@ -664,6 +697,51 @@ impl Runner {
             Call::ChatGptModels => Some(Box::pin(async move {
                 Ok(Reply::ChatGptModels(client.chatgpt_models().await?))
             })),
+            Call::CopilotStatus => Some(Box::pin(async move {
+                Ok(Reply::Copilot(client.copilot_status().await?))
+            })),
+            Call::CopilotModels => Some(Box::pin(async move {
+                let models = client.copilot_models().await?;
+                // The allowance is shown only when GitHub tells it.
+                let plan = client.copilot_plan().await.ok();
+                Ok(Reply::CopilotModels { models, plan })
+            })),
+            Call::CopilotSignIn {
+                client: who,
+                domain,
+                keep,
+            } => {
+                let task = self.tasks.spawn(async move {
+                    let events = client.sign_in_to_copilot(&who, &domain, keep).await;
+                    relay(
+                        events,
+                        &updates,
+                        reply,
+                        "the sign-in ended without an outcome",
+                        |event| match event {
+                            CopilotCodeEvent::Code {
+                                verification_url,
+                                user_code,
+                                expires_in,
+                            } => (
+                                Reply::CopilotCode {
+                                    url: verification_url,
+                                    code: user_code,
+                                    expires_in,
+                                },
+                                false,
+                            ),
+                            CopilotCodeEvent::SignedIn { login } => {
+                                (Reply::CopilotSignedIn(login), true)
+                            }
+                            CopilotCodeEvent::Failed { error } => (Reply::Failed(error), true),
+                        },
+                    )
+                    .await;
+                });
+                self.setup_task = Some((at, task));
+                None
+            }
             Call::Ollama(address) => Some(Box::pin(async move {
                 Ok(Reply::Ollama(client.ollama(&address).await?))
             })),

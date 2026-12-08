@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Activity;
 use crate::chatgpt::chatgpt_failure;
+use crate::copilot::copilot_failure;
 
 #[derive(Clone)]
 pub struct ChatState {
@@ -534,7 +535,7 @@ async fn accept_difference(State(state): State<ChatState>, Path(id): Path<i64>) 
 struct ErrorBody {
     /// Stable, for the interfaces: `not_configured`, `missing_key`, `missing_base_url`, `busy`, `stopping`,
     /// `deleting`, `not_found`, `not_running`, `not_waiting`, `not_queued`, `invalid`, `internal`, and those of
-    /// [`chatgpt_failure`].
+    /// [`chatgpt_failure`] and [`copilot_failure`].
     code: &'static str,
     error: String,
 }
@@ -562,6 +563,7 @@ fn failure(failure: &AgentError) -> Response {
             | StoreError::DifferenceNotFound(_),
         ) => (StatusCode::NOT_FOUND, "not_found"),
         AgentError::ChatGpt(failure) => return chatgpt_failure(failure),
+        AgentError::Copilot(failure) => return copilot_failure(failure),
         AgentError::Vault(_) => (StatusCode::CONFLICT, "vault_state"),
         AgentError::Provider(_)
         | AgentError::Store(_)

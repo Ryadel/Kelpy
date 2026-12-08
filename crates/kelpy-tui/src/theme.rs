@@ -144,6 +144,21 @@ impl Theme {
         self.dark.then_some(PANEL)
     }
 
+    /// Minion mode's violet: its pill and its clients' names. Kelpy's own turquoise stays for the rest.
+    pub fn minion(self) -> Color {
+        self.pick([0xB2, 0x94, 0xFF], [0x6B, 0x45, 0xC9], Color::Magenta)
+    }
+
+    /// Behind the band on top of Minion mode's console.
+    pub fn minion_band(self) -> Color {
+        self.pick([0x3A, 0x2A, 0x66], [0xE4, 0xDA, 0xFF], Color::Magenta)
+    }
+
+    /// Text on `minion_band`.
+    pub fn on_minion_band(self) -> Color {
+        self.pick([0xEE, 0xE8, 0xFF], [0x1A, 0x12, 0x30], Color::White)
+    }
+
     /// Behind a chip that is not lit.
     pub fn chip(self) -> Color {
         self.pick([0x26, 0x30, 0x33], [0xE1, 0xE8, 0xEA], Color::DarkGray)

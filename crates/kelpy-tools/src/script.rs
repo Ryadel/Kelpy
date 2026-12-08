@@ -266,6 +266,8 @@ fn names_secret_file(text: &str) -> bool {
 struct Simple {
     name: String,
     args: Vec<String>,
+    /// Its arguments as written, in their case: paths keep theirs.
+    written: Vec<String>,
     text: String,
 }
 
@@ -332,6 +334,7 @@ fn simple(mut words: Vec<String>, text: &str) -> Option<Simple> {
             return Some(Simple {
                 name: name.to_owned(),
                 args: rest.iter().map(|arg| arg.to_lowercase()).collect(),
+                written: rest.to_vec(),
                 text: text.to_lowercase(),
             });
         }
@@ -814,9 +817,905 @@ impl Simple {
     }
 }
 
+/// What a command line changes, by the words it names it with: the files it writes, by a redirection or as the
+/// arguments of a program that writes, copies, moves or removes files; the services it starts, stops or configures;
+/// the packages it installs, upgrades or removes, and their services. Found by patterns on its text, as [`risks`]: the
+/// evidence Kelpy takes that a change found after the command is the command's own. What the command only reads is
+/// not here, nor what it changes without naming it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub files: Vec<String>,
+    pub services: Vec<String>,
+    pub packages: Vec<String>,
+}
+
+/// What the command line `text` changes: see [`Written`].
+pub fn written(text: &str) -> Written {
+    let mut written = Written::default();
+    for command in commands(text) {
+        let words = &command.written;
+        let name = command.name.as_str();
+        written.files.extend(redirections(words));
+        written.files.extend(files(name, words));
+        written.services.extend(services(name, words));
+        let packages = packages(name, words);
+        // Installing or removing a package starts or stops its service.
+        written.services.extend(packages.iter().cloned());
+        written.packages.extend(packages);
+    }
+    written
+}
+
+/// The files the program `name` writes, moves or removes with the arguments `words`: only the arguments that say
+/// where it writes, never what it reads nor the values of its other options, so that a file named as a value (a
+/// text written, an archive read, a pattern) is not taken for one it changes.
+fn files(name: &str, words: &[String]) -> Vec<String> {
+    match name {
+        // Every argument is a file it writes, moves away or removes.
+        "tee" | "rm" | "unlink" | "srm" | "wipe" | "attrib" | "del" | "erase" | "dos2unix"
+        | "unix2dos" | "sponge" | "ren" | "mv" | "move" => arguments(
+            words,
+            &[
+                "-S",
+                "-t",
+                "-filter",
+                "-include",
+                "-exclude",
+                "-credential",
+                "-stream",
+            ],
+        ),
+        "touch" => arguments(words, &["-r", "-d", "-t", "--reference", "--date"]),
+        "truncate" => arguments(words, &["-s", "-r", "--size", "--reference"]),
+        "shred" => arguments(words, &["-n", "-s", "--iterations", "--size"]),
+        "chattr" => arguments(words, &["-v", "-p"]),
+        "ed" | "ex" => arguments(words, &["-c", "-p", "-S"]),
+        "rename" => arguments(words, &[]).into_iter().skip(1).collect(),
+        // The mode or the owner first, unless taken from a reference file.
+        "chmod" | "chown" | "chgrp" => {
+            let arguments = arguments(words, &[]);
+            let skip = usize::from(!words.iter().any(|word| word.starts_with("--reference")));
+            arguments.into_iter().skip(skip).collect()
+        }
+        "setfacl" => arguments(
+            words,
+            &[
+                "-m",
+                "-M",
+                "-x",
+                "-X",
+                "--set",
+                "--set-file",
+                "--modify",
+                "--modify-file",
+                "--remove",
+                "--remove-file",
+            ],
+        ),
+        "icacls" => arguments(words, &[]).into_iter().take(1).collect(),
+        "takeown" => {
+            let mut rest = words.iter();
+            let mut files = Vec::new();
+            while let Some(word) = rest.next() {
+                if word.eq_ignore_ascii_case("/f") {
+                    files.extend(rest.next().cloned());
+                }
+            }
+            files
+        }
+        "visudo" => values(words, &['f'], &["file"]),
+        "htpasswd" => arguments(words, &["-C", "-r"])
+            .into_iter()
+            .take(1)
+            .collect(),
+        "patch" => {
+            let mut files = values(words, &['o', 'r'], &["output", "reject-file"]);
+            files.extend(
+                arguments(
+                    words,
+                    &[
+                        "-i",
+                        "-p",
+                        "-d",
+                        "-o",
+                        "-r",
+                        "-B",
+                        "-z",
+                        "-Y",
+                        "-V",
+                        "-D",
+                        "-F",
+                        "--input",
+                        "--directory",
+                    ],
+                )
+                .into_iter()
+                .take(1),
+            );
+            files
+        }
+        "dd" => words
+            .iter()
+            .filter_map(|word| word.strip_prefix("of="))
+            .map(str::to_owned)
+            .collect(),
+        "curl" => values(
+            words,
+            &['o', 'D', 'c'],
+            &["output", "dump-header", "cookie-jar"],
+        ),
+        "wget" => values(
+            words,
+            &['O', 'o', 'a'],
+            &["output-document", "output-file", "append-output"],
+        ),
+        "tar" | "bsdtar" => tar(words),
+        "unzip" => {
+            let members: Vec<String> = arguments(words, &["-d", "-P", "-x"])
+                .into_iter()
+                .skip(1)
+                .collect();
+            match values(words, &['d'], &[]).pop() {
+                Some(folder) => in_folder(&folder, &members)
+                    .into_iter()
+                    .chain([folder])
+                    .collect(),
+                None => members,
+            }
+        }
+        "sed" if in_place(name, words) => edited(
+            words,
+            &['e', 'f'],
+            &["expression", "file"],
+            &["-l", "--line-length"],
+        ),
+        "perl" if in_place(name, words) => edited(words, &['e', 'E'], &[], &["-I", "-M", "-m"]),
+        "awk" | "gawk" if in_place(name, words) => edited(
+            words,
+            &['f', 'e'],
+            &["file", "source"],
+            &[
+                "-i",
+                "-v",
+                "-F",
+                "-l",
+                "--include",
+                "--assign",
+                "--field-separator",
+                "--load",
+            ],
+        )
+        .into_iter()
+        // `name=value` sets a variable.
+        .filter(|argument| !argument.contains('='))
+        .collect(),
+        // PowerShell: the parameters that name the file, or the first positional argument (the second is the text
+        // written, the encoding or the access list).
+        "set-content" | "sc" | "add-content" | "ac" | "clear-content" | "clc" | "out-file"
+        | "export-csv" | "export-clixml" | "set-acl" | "new-item" | "ni" => {
+            let (named, positional) = cmdlet(words);
+            let mut files = paths(
+                &named,
+                &["path", "literalpath", "lp", "pspath", "filepath", "name"],
+            );
+            if files.is_empty() {
+                files.extend(positional.into_iter().take(1));
+            }
+            files
+        }
+        "remove-item" | "ri" => {
+            let (named, positional) = cmdlet(words);
+            let mut files = paths(&named, &["path", "literalpath", "lp", "pspath"]);
+            files.extend(positional);
+            files
+        }
+        "rename-item" | "rni" => {
+            let (named, positional) = cmdlet(words);
+            let mut files = paths(&named, &["path", "literalpath", "lp", "pspath", "newname"]);
+            files.extend(positional.into_iter().take(2));
+            files
+        }
+        "expand-archive" => {
+            let (named, positional) = cmdlet(words);
+            let mut files = paths(&named, &["destinationpath"]);
+            if files.is_empty() {
+                files.extend(positional.into_iter().nth(1));
+            }
+            files
+        }
+        // What a copy writes: the destination, and in it each file by its name. A move also takes its files away.
+        "copy-item" | "cpi" | "move-item" | "mi" => {
+            let (named, positional) = cmdlet(words);
+            let mut sources = paths(&named, &["path", "literalpath", "lp", "pspath"]);
+            let mut rest = positional.into_iter();
+            if sources.is_empty() {
+                sources.extend(rest.next());
+            }
+            let destination = paths(&named, &["destination"])
+                .pop()
+                .or_else(|| rest.next());
+            let mut files = destination.map_or_else(Vec::new, |destination| {
+                in_folder(&destination, &sources)
+                    .into_iter()
+                    .chain([destination])
+                    .collect()
+            });
+            if matches!(name, "move-item" | "mi") {
+                files.extend(sources);
+            }
+            files
+        }
+        "cp" | "ln" | "install" => copied(
+            words,
+            true,
+            &["-S", "-m", "-o", "-g", "--mode", "--owner", "--group"],
+        ),
+        "rsync" => copied(
+            words,
+            false,
+            &[
+                "-e",
+                "-f",
+                "-T",
+                "-B",
+                "-M",
+                "--rsh",
+                "--exclude",
+                "--include",
+                "--filter",
+                "--files-from",
+                "--exclude-from",
+                "--include-from",
+                "--rsync-path",
+                "--chmod",
+                "--chown",
+                "--log-file",
+                "--password-file",
+                "--port",
+                "--bwlimit",
+                "--backup-dir",
+                "--suffix",
+                "--temp-dir",
+                "--link-dest",
+                "--compare-dest",
+                "--copy-dest",
+                "--timeout",
+            ],
+        ),
+        "scp" => copied(
+            words,
+            false,
+            &["-i", "-P", "-o", "-F", "-c", "-l", "-S", "-J", "-D", "-X"],
+        ),
+        "copy" => copied(
+            words,
+            false,
+            &["-filter", "-include", "-exclude", "-credential"],
+        ),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .chain(match name {
+        // `mv a b`, `move a b`: the destination, and in it the files moved, besides the files moved away.
+        "mv" => copied(words, true, &["-S"]),
+        "move" => copied(
+            words,
+            false,
+            &["-filter", "-include", "-exclude", "-credential"],
+        ),
+        _ => Vec::new(),
+    })
+    .collect()
+}
+
+/// Whether the program `name` edits its files in place by its options `words`: `sed -i`, `perl -pi`, `gawk -i inplace`.
+fn in_place(name: &str, words: &[String]) -> bool {
+    let short = |word: &String, letters: &[char]| {
+        word.starts_with('-') && !word.starts_with("--") && word.contains(letters)
+    };
+    match name {
+        // BSD's sed writes in place with `-I` too.
+        "sed" => words
+            .iter()
+            .any(|word| short(word, &['i', 'I']) || word.starts_with("--in-place")),
+        "perl" => words.iter().any(|word| short(word, &['i'])),
+        "awk" | "gawk" => words.iter().any(|word| word.ends_with("inplace")),
+        _ => false,
+    }
+}
+
+/// The targets of the output redirections among `words`: `> file`, `>>file`, `2> file`, PowerShell's `*> file`.
+fn redirections(words: &[String]) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let rest = word.trim_start_matches(|char: char| char.is_ascii_digit() || char == '*');
+        let Some(rest) = rest.strip_prefix('>') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(['>', '|']);
+        if rest.is_empty() {
+            targets.extend(words.next().cloned());
+        } else {
+            targets.push(rest.to_owned());
+        }
+    }
+    targets
+}
+
+/// Whether `word` is one of the options `valued`: short ones (`-C`) as written, since `-c` may differ; longer ones
+/// in any case, as PowerShell's.
+fn is_option(word: &str, options: &[&str]) -> bool {
+    options.iter().any(|option| {
+        if option.len() <= 2 {
+            word == *option
+        } else {
+            word.eq_ignore_ascii_case(option)
+        }
+    })
+}
+
+/// The arguments among `words` that are not options (`-x`, `--name=value`, `-`), nor the values of the options
+/// `valued`, which take one written apart.
+fn arguments(words: &[String], valued: &[&str]) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if word.starts_with('-') {
+            if is_option(word, valued) {
+                rest.next();
+            }
+        } else {
+            arguments.push(word.clone());
+        }
+    }
+    arguments
+}
+
+/// The values given among `words` to the short options `short` (`-o file`, `-ofile`, last in a group as `-sSLo
+/// file`) and to the long ones `long`, named without their dashes (`--output file`, `--output=file`).
+fn values(words: &[String], short: &[char], long: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if let Some(option) = word.strip_prefix("--") {
+            match option.split_once('=') {
+                Some((name, value)) if long.contains(&name) => values.push(value.to_owned()),
+                None if long.contains(&option) => values.extend(rest.next().cloned()),
+                _ => {}
+            }
+        } else if let Some(letters) = word.strip_prefix('-')
+            && let Some(at) = letters.find(short)
+        {
+            match &letters[at + 1..] {
+                "" => values.extend(rest.next().cloned()),
+                value => values.push(value.to_owned()),
+            }
+        }
+    }
+    values
+}
+
+/// The files a program that runs a script edits in place: its arguments, but for the script itself, given by an
+/// option among `scripts` (short, as `-e`, last of a group as `-ne`) or `long_scripts`, else the first argument; and
+/// but for the values of its options `valued`.
+fn edited(
+    words: &[String],
+    scripts: &[char],
+    long_scripts: &[&str],
+    valued: &[&str],
+) -> Vec<String> {
+    let mut given = false;
+    let mut arguments = Vec::new();
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if let Some(option) = word.strip_prefix("--") {
+            let (name, attached) = option
+                .split_once('=')
+                .map_or((option, false), |(name, _)| (name, true));
+            if long_scripts.contains(&name) {
+                given = true;
+                if !attached {
+                    rest.next();
+                }
+            } else if !attached && is_option(word, valued) {
+                rest.next();
+            }
+        } else if let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+            // The letters of a group, before a value written with them, as `-i.bak`.
+            let group = letters
+                .find(|char: char| !char.is_ascii_alphabetic())
+                .map_or(letters, |end| &letters[..end]);
+            if let Some(at) = group.find(scripts) {
+                given = true;
+                if at + 1 == letters.len() {
+                    rest.next();
+                }
+            } else if is_option(word, valued) {
+                rest.next();
+            }
+        } else {
+            arguments.push(word.clone());
+        }
+    }
+    if !given && !arguments.is_empty() {
+        arguments.remove(0);
+    }
+    arguments
+}
+
+/// What tar writes: the archive when it creates, appends to or updates one; the members it names when it extracts,
+/// in the folder given by `-C`. Listing writes nothing.
+fn tar(words: &[String]) -> Vec<String> {
+    // The old way, with no dash: `tar czf out.tgz dir`.
+    let old = words.first().filter(|word| !word.starts_with('-'));
+    let letters: String = words
+        .iter()
+        .filter(|word| word.starts_with('-') && !word.starts_with("--"))
+        .map(|word| &word[1..])
+        .chain(old.map(String::as_str))
+        .collect();
+    let long = |names: &[&str]| {
+        words.iter().any(|word| {
+            word.strip_prefix("--")
+                .is_some_and(|name| names.contains(&name))
+        })
+    };
+    let mut archives = values(words, &['f'], &["file"]);
+    let mut skip = 0;
+    if let Some(old) = old {
+        skip = 1;
+        if old.contains('f') {
+            archives.extend(words.get(1).cloned());
+            skip = 2;
+        }
+    }
+    if letters.contains(['c', 'r', 'u', 'A'])
+        || long(&["create", "append", "update", "catenate", "concatenate"])
+    {
+        archives
+    } else if letters.contains('x') || long(&["extract", "get"]) {
+        let mut members: Vec<String> = arguments(
+            &words[skip.min(words.len())..],
+            &[
+                "-f",
+                "-C",
+                "-T",
+                "-X",
+                "-b",
+                "-H",
+                "--file",
+                "--directory",
+                "--files-from",
+                "--exclude-from",
+            ],
+        );
+        // The archive given in a group, as `-xzf a.tgz`, is read.
+        members.retain(|member| !archives.contains(member));
+        match values(words, &['C'], &["directory"]).pop() {
+            Some(folder) => in_folder(&folder, &members),
+            None => members,
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// A PowerShell command's arguments: the parameters given a value (`-Path x`, `-Path:x`), by name in lower case
+/// without the dash, and the positional arguments. A parameter followed by nothing or by another is a switch, as are
+/// those known to be.
+fn cmdlet(words: &[String]) -> (Vec<(String, String)>, Vec<String>) {
+    const SWITCHES: &[&str] = &[
+        "force",
+        "recurse",
+        "nonewline",
+        "append",
+        "noclobber",
+        "whatif",
+        "confirm",
+        "passthru",
+        "notypeinformation",
+        "includetypeinformation",
+        "asbytestream",
+        "usetransaction",
+        "useculture",
+        "noheader",
+        "container",
+    ];
+    let mut named = Vec::new();
+    let mut positional = Vec::new();
+    let mut rest = words.iter().peekable();
+    while let Some(word) = rest.next() {
+        let Some(parameter) = word
+            .strip_prefix('-')
+            .filter(|parameter| !parameter.is_empty())
+        else {
+            positional.push(word.clone());
+            continue;
+        };
+        if let Some((name, value)) = parameter.split_once(':') {
+            named.push((name.to_lowercase(), value.to_owned()));
+            continue;
+        }
+        let name = parameter.to_lowercase();
+        if SWITCHES.contains(&name.as_str()) {
+            continue;
+        }
+        if let Some(value) = rest.next_if(|next| !next.starts_with('-')) {
+            named.push((name, value.clone()));
+        }
+    }
+    (named, positional)
+}
+
+/// The values of the parameters `names` among `named`, each list of paths (`a,b`) split.
+fn paths(named: &[(String, String)], names: &[&str]) -> Vec<String> {
+    named
+        .iter()
+        .filter(|(name, _)| names.contains(&name.as_str()))
+        .flat_map(|(_, value)| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Each of `files` by its name in `folder`, for a destination that is a folder.
+fn in_folder(folder: &str, files: &[String]) -> Vec<String> {
+    let folder = folder.trim_end_matches(['/', '\\']);
+    files
+        .iter()
+        .filter_map(|file| Path::new(file).file_name())
+        .map(|name| format!("{folder}/{}", name.to_string_lossy()))
+        .collect()
+}
+
+/// Where a copy of the files `words` goes: the destination, given by `-t` where `targets`, `--target-directory` or
+/// `-Destination`, else the last argument; and in it, each file by its name, for a destination that is a folder. The
+/// options `valued` take a value written apart, which is no file.
+fn copied(words: &[String], targets: bool, valued: &[&str]) -> Vec<String> {
+    let mut destination = None;
+    let mut sources = Vec::new();
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        let lower = word.to_lowercase();
+        if (targets && word == "-t") || lower == "--target-directory" || lower == "-destination" {
+            destination = rest.next().cloned();
+        } else if let Some(value) = lower.strip_prefix("--target-directory=") {
+            destination = Some(word[word.len() - value.len()..].to_owned());
+        } else if is_option(word, valued) {
+            rest.next();
+        } else if !word.starts_with('-') {
+            sources.push(word.clone());
+        }
+    }
+    let Some(destination) = destination.or_else(|| sources.pop()) else {
+        return Vec::new();
+    };
+    let mut copied = in_folder(&destination, &sources);
+    copied.push(destination);
+    copied
+}
+
+/// What systemctl and its like change a service with.
+const SERVICE_VERBS: &[&str] = &[
+    "start",
+    "stop",
+    "restart",
+    "reload",
+    "try-restart",
+    "reload-or-restart",
+    "try-reload-or-restart",
+    "condrestart",
+    "force-reload",
+    "enable",
+    "disable",
+    "reenable",
+    "mask",
+    "unmask",
+    "kill",
+    "preset",
+    "revert",
+    "edit",
+    "set-property",
+    "link",
+    "up",
+    "down",
+    "once",
+    "load",
+    "unload",
+    "kickstart",
+    "bootstrap",
+    "bootout",
+    "run",
+    "config",
+    "create",
+    "delete",
+    "failure",
+    "pause",
+    "continue",
+];
+
+/// The services the program `name` changes with the arguments `words`.
+fn services(name: &str, words: &[String]) -> Vec<String> {
+    let operands = arguments(words, &[]);
+    let verb = |operand: &String| SERVICE_VERBS.contains(&operand.to_lowercase().as_str());
+    let after_verb = |operands: &[String]| -> Vec<String> {
+        operands
+            .iter()
+            .position(verb)
+            .map(|at| operands[at + 1..].to_vec())
+            .unwrap_or_default()
+    };
+    match name {
+        // A verb, then the units.
+        "systemctl" | "sv" | "launchctl" | "sc" | "net" => after_verb(&operands),
+        "brew"
+            if operands
+                .first()
+                .is_some_and(|first| first.eq_ignore_ascii_case("services")) =>
+        {
+            after_verb(&operands[1..])
+        }
+        // The service, then the verb.
+        "service" | "rc-service" if operands.get(1).is_some_and(verb) => {
+            operands.into_iter().take(1).collect()
+        }
+        "start-service" | "stop-service" | "restart-service" | "set-service"
+        | "suspend-service" | "resume-service" | "new-service" | "remove-service" | "sasv"
+        | "spsv" => operands,
+        _ => Vec::new(),
+    }
+}
+
+/// What package managers install, upgrade or remove with.
+const PACKAGE_VERBS: &[&str] = &[
+    "install",
+    "reinstall",
+    "remove",
+    "purge",
+    "erase",
+    "upgrade",
+    "update",
+    "dist-upgrade",
+    "full-upgrade",
+    "downgrade",
+    "autoremove",
+    "add",
+    "del",
+    "uninstall",
+    "in",
+    "rm",
+    "up",
+];
+
+/// The packages the program `name` installs, upgrades or removes with the arguments `words`.
+fn packages(name: &str, words: &[String]) -> Vec<String> {
+    // A version pinned with the name, as `nginx=1.24.0` or `requests==2.32`, is not part of it.
+    let operands = || -> Vec<String> {
+        arguments(words, &[])
+            .into_iter()
+            .map(|argument| argument.split('=').next().unwrap_or_default().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect()
+    };
+    let any = |test: &dyn Fn(&str) -> bool| words.iter().any(|word| test(word));
+    match name {
+        "apt" | "apt-get" | "aptitude" | "dnf" | "yum" | "microdnf" | "zypper" | "apk" | "snap"
+        | "brew" | "port" | "choco" | "winget" | "scoop" | "pkg" | "pip" | "pip3" | "flatpak" => {
+            let operands = operands();
+            operands
+                .iter()
+                .position(|operand| PACKAGE_VERBS.contains(&operand.to_lowercase().as_str()))
+                .map(|at| operands[at + 1..].to_vec())
+                .unwrap_or_default()
+        }
+        "pacman"
+            if any(&|word| {
+                matches!(word, "--sync" | "--remove" | "--upgrade")
+                    || word
+                        .strip_prefix("-S")
+                        .is_some_and(|rest| rest.chars().all(|char| "yuwdn".contains(char)))
+                    || word.starts_with("-R")
+                    || word.starts_with("-U")
+            }) =>
+        {
+            operands()
+        }
+        "dpkg"
+            if any(&|word| {
+                matches!(
+                    word,
+                    "-i" | "--install"
+                        | "-r"
+                        | "--remove"
+                        | "-P"
+                        | "--purge"
+                        | "--unpack"
+                        | "--configure"
+                )
+            }) =>
+        {
+            operands()
+        }
+        "rpm"
+            if any(&|word| {
+                matches!(word, "--install" | "--upgrade" | "--freshen" | "--erase")
+                    || (!word.starts_with("--")
+                        && ["-i", "-U", "-F", "-e"]
+                            .iter()
+                            .any(|start| word.starts_with(start)))
+            }) =>
+        {
+            operands()
+        }
+        "install-package" | "uninstall-package" | "install-module" | "uninstall-module"
+        | "update-module" => operands(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_line_writes_only_what_it_names_where_it_writes() {
+        let files = |text: &str| written(text).files;
+        assert_eq!(files("echo x > /etc/a.conf"), ["/etc/a.conf"]);
+        assert_eq!(
+            files("echo x >>/etc/a.conf 2>/dev/null"),
+            ["/etc/a.conf", "/dev/null"]
+        );
+        assert!(
+            files("sudo sed -i 's/80/81/' /etc/nginx/site.conf")
+                .contains(&"/etc/nginx/site.conf".to_owned())
+        );
+        assert!(files("sed -i.bak s/a/b/ Site.conf").contains(&"Site.conf".to_owned()));
+        assert!(
+            files("(Get-Content a.conf) -replace 'x','y' | Set-Content -Path C:\\a.conf")
+                .contains(&"C:\\a.conf".to_owned())
+        );
+        assert!(files("cp new.conf /etc/nginx/").contains(&"/etc/nginx/new.conf".to_owned()));
+        assert!(
+            !files("cp /etc/nginx/site.conf /root/backup.conf")
+                .contains(&"/etc/nginx/site.conf".to_owned())
+        );
+        assert!(files("bash -c 'tee /etc/motd < x'").contains(&"/etc/motd".to_owned()));
+        assert!(files("dd if=/dev/zero of=/srv/disk.img").contains(&"/srv/disk.img".to_owned()));
+        // What only reads writes nothing.
+        for reads in [
+            "cat /etc/nginx/site.conf",
+            "Get-Content C:\\a.conf",
+            "sed -n 1,5p /etc/a.conf",
+            "grep -i listen /etc/a.conf | head",
+            "perl -I lib -ne print /etc/a.conf",
+            "diff /etc/a.conf /etc/b.conf < /dev/null",
+        ] {
+            assert!(files(reads).is_empty(), "{reads}: {:?}", files(reads));
+        }
+        // A file named as a value, or only read, is not one written: only where the command writes counts.
+        for (command, writes) in [
+            ("Set-Content -Path out.txt -Value tracked.conf", "out.txt"),
+            ("Set-Content out.txt tracked.conf", "out.txt"),
+            (
+                "Add-Content -Value tracked.conf -LiteralPath:out.txt",
+                "out.txt",
+            ),
+            (
+                "'tracked.conf' | Out-File -FilePath out.txt -Encoding utf8",
+                "out.txt",
+            ),
+            (
+                "New-Item -ItemType File -Path out.txt -Value tracked.conf -Force",
+                "out.txt",
+            ),
+            ("Remove-Item -Path out.txt -Filter tracked.conf", "out.txt"),
+            (
+                "Copy-Item -Path tracked.conf -Destination out.txt",
+                "out.txt",
+            ),
+            (
+                "Expand-Archive -Path tracked.conf -DestinationPath out",
+                "out",
+            ),
+            ("tar -czf out.tgz tracked.conf", "out.tgz"),
+            ("tar czf out.tgz tracked.conf", "out.tgz"),
+            ("dd if=tracked.conf of=out.img", "out.img"),
+            (
+                "curl -sSLo out.txt https://example.com/tracked.conf",
+                "out.txt",
+            ),
+            (
+                "wget -qO out.txt https://example.com/tracked.conf",
+                "out.txt",
+            ),
+            ("touch -r tracked.conf out.txt", "out.txt"),
+            ("chmod --reference=tracked.conf out.txt", "out.txt"),
+            ("sed -i -e s/a/b/ -f tracked.conf out.txt", "out.txt"),
+            ("sed -i tracked.conf out.txt", "out.txt"),
+            ("perl -pi -e tracked.conf out.txt", "out.txt"),
+            (
+                "gawk -i inplace -v name=tracked.conf -f tracked.conf out.txt",
+                "out.txt",
+            ),
+            ("htpasswd -b out.txt admin tracked.conf", "out.txt"),
+            ("patch -i tracked.conf out.txt", "out.txt"),
+            (
+                "scp -i tracked.conf a.txt host:/srv/out.txt",
+                "host:/srv/out.txt",
+            ),
+        ] {
+            let found = files(command);
+            assert!(found.contains(&writes.to_owned()), "{command}: {found:?}");
+            // `out.txt/tracked.conf` would be the copy's, were `out.txt` a folder.
+            assert!(
+                !found.iter().any(|file| file == "tracked.conf"),
+                "{command}: {found:?}"
+            );
+        }
+        for reads in [
+            "tar -tzf tracked.conf",
+            "crontab tracked.conf",
+            "unzip -l tracked.conf",
+            "curl -d @tracked.conf https://example.com",
+        ] {
+            assert!(files(reads).is_empty(), "{reads}: {:?}", files(reads));
+        }
+        assert_eq!(
+            files("tar -xzf a.tgz -C /etc nginx.conf"),
+            ["/etc/nginx.conf"]
+        );
+        assert_eq!(
+            files("unzip a.zip site.conf -d /srv"),
+            ["/srv/site.conf", "/srv"]
+        );
+        assert_eq!(
+            files("Remove-Item a.conf, b.conf -Recurse"),
+            ["a.conf", "b.conf"]
+        );
+        assert!(files("Move-Item a.conf /srv").contains(&"a.conf".to_owned()));
+        assert!(files("Move-Item a.conf /srv").contains(&"/srv/a.conf".to_owned()));
+        assert!(files("chmod 600 /etc/a.conf") == ["/etc/a.conf"]);
+
+        let services = |text: &str| written(text).services;
+        assert_eq!(
+            services("sudo systemctl restart nginx php8.1-fpm"),
+            ["nginx", "php8.1-fpm"]
+        );
+        assert_eq!(services("service nginx reload"), ["nginx"]);
+        assert_eq!(services("Restart-Service W3SVC"), ["W3SVC"]);
+        assert_eq!(services("apt-get install -y nginx"), ["nginx"]);
+        for reads in [
+            "systemctl status nginx",
+            "systemctl is-active nginx",
+            "Get-Service W3SVC",
+            "service nginx status",
+        ] {
+            assert!(services(reads).is_empty(), "{reads}");
+        }
+
+        let packages = |text: &str| written(text).packages;
+        assert_eq!(
+            packages("DEBIAN_FRONTEND=noninteractive apt-get -y install curl jq"),
+            ["curl", "jq"]
+        );
+        assert_eq!(packages("pacman -Syu --noconfirm nginx"), ["nginx"]);
+        assert_eq!(packages("dpkg -i nginx.deb"), ["nginx.deb"]);
+        assert_eq!(packages("apt-get install -y nginx=1.24.0-1"), ["nginx"]);
+        for reads in [
+            "apt-cache policy curl",
+            "apt list --installed curl",
+            "dpkg -l curl",
+            "rpm -qi curl",
+            "pacman -Ss curl",
+        ] {
+            assert!(packages(reads).is_empty(), "{reads}");
+        }
+    }
 
     #[test]
     fn ordinary_commands_run_and_those_that_could_lose_data_or_lock_you_out_ask() {

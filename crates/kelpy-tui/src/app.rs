@@ -33,6 +33,20 @@ pub enum Effect {
     SetMinion(bool),
     /// Replaces Minion mode's token: the clients connected are dropped.
     RenewMinionToken,
+    /// Drops the minion's client `id`: its call under way stops, and it cannot connect again until Minion mode
+    /// starts again or the token is renewed.
+    DisconnectClient(u64),
+    /// Changes what Minion mode's new clients start with.
+    SetMinionModes {
+        access: Access,
+        approval: Approval,
+    },
+    /// Reads the actions of the minion's clients' conversations `sessions`, for the console's activity; `read`
+    /// numbers the read (only the last one begun is taken).
+    LoadActivity {
+        read: u64,
+        sessions: Vec<i64>,
+    },
     DecideConnection {
         id: u64,
         allow: bool,
@@ -104,6 +118,18 @@ pub enum Update {
     Connections(Vec<Connection>),
     /// Minion mode, if on.
     Minion(Option<Minion>),
+    /// What Minion mode's new clients start with.
+    MinionModes {
+        access: Access,
+        approval: Approval,
+    },
+    /// The remote connections allowed and open: the minion's clients among them.
+    Clients(Vec<Connection>),
+    /// The actions of the minion's clients' conversations, for the read `read`.
+    Activity {
+        read: u64,
+        actions: Vec<Action>,
+    },
     /// The conversations with an action waiting for approval, as listed.
     Waiting(Vec<i64>),
     Sessions {
@@ -140,6 +166,16 @@ pub enum Focus {
     Conversations,
     Message,
 }
+
+/// Where the console's keys go: the clients, or what new clients start with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleFocus {
+    Clients,
+    NewClients,
+}
+
+/// The most calls the console keeps in its activity, besides those waiting for approval, kept whatever their age.
+const ACTIVITY: usize = 200;
 
 pub struct App {
     pub banner: Banner,
@@ -231,8 +267,24 @@ pub struct App {
     minion_read: bool,
     /// The setup would have opened by itself before Minion mode was read: it opens once read, if Minion mode is off.
     setup_deferred: bool,
-    /// Minion mode's window, opened over the screen with F7: Enter turns it on or off.
+    /// Minion mode's window, opened over the screen with F7 while it is off: Enter turns it on.
     pub minion_window: bool,
+    /// Kelpy's own conversations shown while Minion mode is on, in place of its console: F7 goes from one to the
+    /// other.
+    pub console_hidden: bool,
+    /// What new clients start with, as last read: shown, and changed, while Minion mode is off too.
+    pub minion_modes: (Access, Approval),
+    /// The minion's clients connected now.
+    pub clients: Vec<Connection>,
+    /// The calls of the minion's clients, newest first.
+    pub activity: Vec<Action>,
+    /// Raised by each read of the activity begun: only the last one is taken.
+    activity_reads: u64,
+    pub console_focus: ConsoleFocus,
+    /// The client highlighted in the console.
+    pub client_cursor: usize,
+    /// In a narrow console, how to connect shows in place of the activity.
+    pub connection_details: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +353,14 @@ impl App {
             minion_read: false,
             setup_deferred: false,
             minion_window: false,
+            console_hidden: false,
+            minion_modes: (Access::ReadOnly, Approval::Ask),
+            clients: Vec::new(),
+            activity: Vec::new(),
+            activity_reads: 0,
+            console_focus: ConsoleFocus::Clients,
+            client_cursor: 0,
+            connection_details: false,
         }
     }
 
@@ -460,6 +520,59 @@ impl App {
                 .is_some_and(|action| self.offers_always(action))
     }
 
+    /// Whether Minion mode's console shows, in place of the conversations.
+    pub fn console(&self) -> bool {
+        self.minion.is_some() && !self.console_hidden
+    }
+
+    /// What new clients start with: as Minion mode says while on, else as last read.
+    pub fn starting_modes(&self) -> (Access, Approval) {
+        self.minion
+            .as_ref()
+            .map_or(self.minion_modes, |minion| (minion.access, minion.approval))
+    }
+
+    /// The conversation of the minion's client `client`, once it has called: by its id, however it is renamed.
+    pub fn client_session(&self, client: &Connection) -> Option<&Session> {
+        self.session(client.session_id?)
+    }
+
+    /// The client a minion's conversation is of, as `claude-code/2.1 at 192.0.2.7`.
+    pub fn client_of(&self, session: i64) -> Option<&str> {
+        self.session(session)?.minion.as_deref()
+    }
+
+    /// The first call of the minion's clients that waits for approval.
+    pub fn console_waiting(&self) -> Option<&Action> {
+        self.activity
+            .iter()
+            .rev()
+            .find(|action| action.state == ActionState::Waiting)
+    }
+
+    /// Reads the activity again, while Minion mode is on.
+    fn load_activity(&mut self) -> Vec<Effect> {
+        if self.minion.is_none() {
+            return Vec::new();
+        }
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|session| session.minion.is_some())
+            .map(|session| session.id)
+            .collect();
+        self.activity_reads += 1;
+        vec![Effect::LoadActivity {
+            read: self.activity_reads,
+            sessions,
+        }]
+    }
+
+    /// Whether `session` is a minion's client's conversation, while Minion mode is on.
+    fn minion_session(&self, session: i64) -> bool {
+        self.minion.is_some() && self.client_of(session).is_some()
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
@@ -492,6 +605,9 @@ impl App {
         }
         if self.minion_window {
             return self.minion_key(key);
+        }
+        if self.console() {
+            return self.console_key(key);
         }
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -546,8 +662,13 @@ impl App {
             }),
             KeyCode::F(4) => self.change_modes(|modes| modes.explanations = !modes.explanations),
             KeyCode::F(5) => vec![Effect::SetSuggestions(!self.suggestions)],
+            // On, back to its console; off, its window.
             KeyCode::F(7) => {
-                self.minion_window = true;
+                if self.minion.is_some() {
+                    self.console_hidden = false;
+                } else {
+                    self.minion_window = true;
+                }
                 self.focus = Focus::Message;
                 self.overlay = false;
                 Vec::new()
@@ -616,14 +737,16 @@ impl App {
         Vec::new()
     }
 
-    /// The keys while Minion mode's window is open: Enter turns it on or off, Esc or F7 closes the window; a client
-    /// asking to connect is still allowed or refused.
+    /// The keys while Minion mode's window is open: Enter turns it on or off, `a` and `p` change what new clients
+    /// start with, Esc or F7 closes the window; a client asking to connect is still allowed or refused.
     fn minion_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('y') if control => self.decide(true),
             KeyCode::Char('n') if control => self.decide(false),
             KeyCode::Enter => vec![Effect::SetMinion(self.minion.is_none())],
+            KeyCode::Char('a') if !control => self.set_starting(other_access, |approval| approval),
+            KeyCode::Char('p') if !control => self.set_starting(|access| access, other_approval),
             KeyCode::Char('n') if self.minion.is_some() && !control => {
                 vec![Effect::RenewMinionToken]
             }
@@ -633,6 +756,92 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The keys of Minion mode's console: Tab between the clients and what new clients start with, Up and Down
+    /// choose a client, `a` and `p` change the System access and Approval mode of the one chosen (its conversation)
+    /// or of new clients, `d` disconnects the one chosen, `n` a new token, `t` turns Minion mode off, `c` how to connect in a narrow console, F7
+    /// Kelpy's own conversations; Ctrl+Y and Ctrl+N decide a client asking, then a call waiting.
+    fn console_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('y') if control => self.decide(true),
+            KeyCode::Char('n') if control => self.decide(false),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.console_focus = match self.console_focus {
+                    ConsoleFocus::Clients => ConsoleFocus::NewClients,
+                    ConsoleFocus::NewClients => ConsoleFocus::Clients,
+                };
+                Vec::new()
+            }
+            KeyCode::Up => {
+                self.client_cursor = self.client_cursor.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Down => {
+                self.client_cursor =
+                    (self.client_cursor + 1).min(self.clients.len().saturating_sub(1));
+                Vec::new()
+            }
+            KeyCode::Char('a') if !control => self.console_modes(other_access, |approval| approval),
+            KeyCode::Char('p') if !control => self.console_modes(|access| access, other_approval),
+            KeyCode::Char('n') if !control => vec![Effect::RenewMinionToken],
+            KeyCode::Char('t') if !control => vec![Effect::SetMinion(false)],
+            KeyCode::Char('d') if !control && self.console_focus == ConsoleFocus::Clients => self
+                .clients
+                .get(self.client_cursor)
+                .map(|client| Effect::DisconnectClient(client.id))
+                .into_iter()
+                .collect(),
+            KeyCode::Char('c') if !control => {
+                self.connection_details = !self.connection_details;
+                Vec::new()
+            }
+            KeyCode::F(7) => {
+                self.console_hidden = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Changes the System access and Approval mode of the client chosen, in its conversation, or of new clients.
+    fn console_modes(
+        &mut self,
+        access: impl FnOnce(Access) -> Access,
+        approval: impl FnOnce(Approval) -> Approval,
+    ) -> Vec<Effect> {
+        if self.console_focus == ConsoleFocus::NewClients {
+            return self.set_starting(access, approval);
+        }
+        let Some(session) = self
+            .clients
+            .get(self.client_cursor)
+            .and_then(|client| self.client_session(client))
+        else {
+            // Its conversation is made at its first call.
+            return Vec::new();
+        };
+        vec![Effect::Change {
+            session: session.id,
+            change: json!({
+                "access": access(session.access),
+                "approval": approval(session.approval),
+            }),
+        }]
+    }
+
+    /// Changes what new clients start with.
+    fn set_starting(
+        &self,
+        access: impl FnOnce(Access) -> Access,
+        approval: impl FnOnce(Approval) -> Approval,
+    ) -> Vec<Effect> {
+        let (current_access, current_approval) = self.starting_modes();
+        vec![Effect::SetMinionModes {
+            access: access(current_access),
+            approval: approval(current_approval),
+        }]
     }
 
     /// Closes the list of what the conversation always approves once it has nothing left, and keeps its
@@ -838,6 +1047,18 @@ impl App {
                 allow: approve,
             }];
         }
+        if self.console() {
+            return self
+                .console_waiting()
+                .map(|action| Effect::Decide {
+                    session: action.session_id,
+                    action: action.id,
+                    approve,
+                    always: false,
+                })
+                .into_iter()
+                .collect();
+        }
         match (self.selected, self.waiting()) {
             (Some(session), Some(action)) => vec![Effect::Decide {
                 session,
@@ -906,8 +1127,18 @@ impl App {
             Update::Suggestions(enabled) => self.suggestions = enabled,
             Update::Connections(connections) => self.connections = connections,
             Update::Minion(minion) => {
+                let was_on = self.minion.is_some();
                 self.minion = minion;
                 self.minion_read = true;
+                if self.minion.is_none() {
+                    self.console_hidden = false;
+                    self.activity.clear();
+                } else if !was_on {
+                    // Turned on: its console takes the screen.
+                    self.minion_window = false;
+                    self.console_hidden = false;
+                    self.console_focus = ConsoleFocus::Clients;
+                }
                 // The setup put off until now opens, unless Kelpy serves as a minion, which needs no AI.
                 if std::mem::take(&mut self.setup_deferred)
                     && self.minion.is_none()
@@ -916,6 +1147,27 @@ impl App {
                 {
                     let (opened, calls) = Setup::lacking(info, missing);
                     return self.show_setup(opened, calls);
+                }
+                return self.load_activity();
+            }
+            Update::MinionModes { access, approval } => self.minion_modes = (access, approval),
+            Update::Clients(open) => {
+                self.clients = open
+                    .into_iter()
+                    .filter(|connection| connection.kind == "minion")
+                    .collect();
+                self.client_cursor = self.client_cursor.min(self.clients.len().saturating_sub(1));
+            }
+            Update::Activity { read, mut actions } => {
+                if read == self.activity_reads {
+                    actions.sort_by_key(|action| std::cmp::Reverse((action.created_at, action.id)));
+                    let older = actions.split_off(ACTIVITY.min(actions.len()));
+                    actions.extend(
+                        older
+                            .into_iter()
+                            .filter(|action| action.state == ActionState::Waiting),
+                    );
+                    self.activity = actions;
                 }
             }
             Update::Waiting(sessions) => self.waiting_approval = sessions,
@@ -936,6 +1188,7 @@ impl App {
                 self.loaded = true;
                 self.sort();
                 self.fit_always_list();
+                return self.load_activity();
             }
             Update::Conversation {
                 id,
@@ -1107,7 +1360,11 @@ impl App {
         match event {
             RuntimeEvent::SessionCreated { session } => {
                 self.listing += 1;
+                let minion = session.minion.is_some();
                 self.upsert(session);
+                if minion {
+                    return self.load_activity();
+                }
             }
             RuntimeEvent::SessionChanged { session } => self.upsert(session),
             RuntimeEvent::SessionDeleted { id } => {
@@ -1122,10 +1379,15 @@ impl App {
             }
             RuntimeEvent::AnswerStarted { session_id } => {
                 self.set_answering(session_id, true);
+                let mut effects = Vec::new();
                 if self.selected == Some(session_id) {
                     self.running_set = self.change();
-                    return vec![Effect::Follow(session_id)];
+                    effects.push(Effect::Follow(session_id));
                 }
+                if self.minion_session(session_id) {
+                    effects.extend(self.load_activity());
+                }
+                return effects;
             }
             RuntimeEvent::AnswerEnded {
                 session_id,
@@ -1135,6 +1397,9 @@ impl App {
                 if self.selected == Some(session_id) {
                     self.running_set = self.change();
                     self.context = context.or(self.context);
+                }
+                if self.minion_session(session_id) {
+                    return self.load_activity();
                 }
             }
             RuntimeEvent::QueueChanged {
@@ -1174,7 +1439,10 @@ impl App {
             RuntimeEvent::ProviderChanged => return vec![Effect::LoadProvider],
             RuntimeEvent::ConnectionsChanged => return vec![Effect::LoadConnections],
             RuntimeEvent::MinionChanged => return vec![Effect::LoadMinion],
-            RuntimeEvent::ApprovalsWaiting { sessions } => self.waiting_approval = sessions,
+            RuntimeEvent::ApprovalsWaiting { sessions } => {
+                self.waiting_approval = sessions;
+                return self.load_activity();
+            }
             RuntimeEvent::Resync => {
                 let read = self.selected.map(|id| self.read(id));
                 return [
@@ -1223,6 +1491,22 @@ impl App {
             self.cursor = index + 1;
         }
         self.cursor = self.cursor.min(self.sessions.len());
+    }
+}
+
+/// The other System access a minion's client may have: Read-only or Full.
+fn other_access(access: Access) -> Access {
+    match access {
+        Access::Full => Access::ReadOnly,
+        _ => Access::Full,
+    }
+}
+
+/// The other Approval mode a minion's client may have: Ask or Auto, since a minion serves no plans.
+fn other_approval(approval: Approval) -> Approval {
+    match approval {
+        Approval::Ask => Approval::Auto,
+        _ => Approval::Ask,
     }
 }
 
@@ -1486,11 +1770,16 @@ pub(crate) mod tests {
             fingerprint: "AB".into(),
             ca_pem: Some("pem".into()),
             urls: vec!["https://server:7439/mcp".into()],
+            since: 0,
             idle_close: Some(3600),
             allowed: Vec::new(),
+            access: Default::default(),
+            approval: Default::default(),
         })));
+        // On, its console takes the screen.
+        assert!(!app.minion_window && app.console());
         assert_eq!(app.key(key(KeyCode::Char('n'))), [Effect::RenewMinionToken]);
-        assert_eq!(app.key(key(KeyCode::Enter)), [Effect::SetMinion(false)]);
+        assert_eq!(app.key(key(KeyCode::Char('t'))), [Effect::SetMinion(false)]);
         // A client asking meanwhile is decided from the window too; typing goes nowhere.
         app.apply(Update::Connections(vec![Connection {
             id: 3,
@@ -1498,6 +1787,7 @@ pub(crate) mod tests {
             address: "10.0.0.5".into(),
             user: "claude-code/2.1".into(),
             key: String::new(),
+            session_id: None,
         }]));
         assert_eq!(
             app.key(control('y')),
@@ -1510,6 +1800,161 @@ pub(crate) mod tests {
         assert_eq!(
             app.apply(Update::Runtime(RuntimeEvent::MinionChanged)),
             [Effect::LoadMinion]
+        );
+    }
+
+    #[test]
+    fn the_minion_console_changes_modes_decides_calls_and_reads_its_activity() {
+        let mut app = crate::ui::tests::serving();
+        assert!(app.console());
+        // `a` and `p` change the client's conversation, from its row.
+        assert_eq!(
+            app.key(key(KeyCode::Char('a'))),
+            [Effect::Change {
+                session: 9,
+                change: json!({ "access": "read_only", "approval": "auto" }),
+            }]
+        );
+        assert_eq!(
+            app.key(key(KeyCode::Char('p'))),
+            [Effect::Change {
+                session: 9,
+                change: json!({ "access": "full", "approval": "ask" }),
+            }]
+        );
+        // Tab: what new clients start with.
+        app.key(key(KeyCode::Tab));
+        assert_eq!(
+            app.key(key(KeyCode::Char('a'))),
+            [Effect::SetMinionModes {
+                access: Access::Full,
+                approval: Approval::Ask,
+            }]
+        );
+        // The call waiting is decided here; a client asking is decided first.
+        assert_eq!(
+            app.key(control('y')),
+            [Effect::Decide {
+                session: 9,
+                action: 21,
+                approve: true,
+                always: false,
+            }]
+        );
+        app.connections = vec![Connection {
+            id: 4,
+            kind: "minion".into(),
+            address: "10.0.0.4".into(),
+            user: "codex/0.98.0".into(),
+            key: String::new(),
+            session_id: None,
+        }];
+        assert_eq!(
+            app.key(control('n')),
+            [Effect::DecideConnection {
+                id: 4,
+                allow: false
+            }]
+        );
+        // `d` disconnects the client chosen.
+        assert_eq!(
+            app.key(key(KeyCode::Char('d'))),
+            Vec::<Effect>::new(),
+            "not from new clients"
+        );
+        app.key(key(KeyCode::Tab));
+        assert_eq!(
+            app.key(key(KeyCode::Char('d'))),
+            [Effect::DisconnectClient(1)]
+        );
+        // Typing goes nowhere; `n` renews the token, `t` turns Minion mode off.
+        assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+        assert!(app.input.is_empty());
+        assert_eq!(app.key(key(KeyCode::Char('n'))), [Effect::RenewMinionToken]);
+        assert_eq!(app.key(key(KeyCode::Char('t'))), [Effect::SetMinion(false)]);
+        // F7: Kelpy's own conversations, and back.
+        app.key(key(KeyCode::F(7)));
+        assert!(!app.console() && app.minion.is_some());
+        app.key(key(KeyCode::F(7)));
+        assert!(app.console());
+
+        // The activity is read again when a client's call waits or ends; an older read is dropped.
+        let [Effect::LoadActivity { read, sessions }] =
+            &app.apply(Update::Runtime(RuntimeEvent::ApprovalsWaiting {
+                sessions: vec![9],
+            }))[..]
+        else {
+            panic!("the activity is read again");
+        };
+        assert_eq!(sessions, &[9]);
+        let read = *read;
+        assert!(matches!(
+            &app.apply(Update::Runtime(RuntimeEvent::AnswerEnded {
+                session_id: 9,
+                context: None,
+            }))[..],
+            [Effect::LoadActivity { .. }]
+        ));
+        app.apply(Update::Activity {
+            read,
+            actions: Vec::new(),
+        });
+        assert_eq!(app.activity.len(), 2, "an older read is dropped");
+        app.apply(Update::Activity {
+            read: read + 1,
+            actions: vec![
+                waiting(30, json!({ "session_id": 9, "created_at": 5 })),
+                waiting(31, json!({ "session_id": 9, "created_at": 9 })),
+            ],
+        });
+        assert_eq!(
+            app.activity
+                .iter()
+                .map(|action| action.id)
+                .collect::<Vec<_>>(),
+            [31, 30],
+            "newest first"
+        );
+        // A call waiting stays, however many calls came after it.
+        let mut many: Vec<Action> = (0..250)
+            .map(|id| {
+                waiting(
+                    100 + id,
+                    json!({ "session_id": 9, "state": "done", "created_at": 1000 + id }),
+                )
+            })
+            .collect();
+        many.push(waiting(40, json!({ "session_id": 9, "created_at": 1 })));
+        app.apply(Update::Activity {
+            read: read + 1,
+            actions: many,
+        });
+        assert_eq!(app.activity.len(), ACTIVITY + 1);
+        assert_eq!(app.console_waiting().map(|action| action.id), Some(40));
+        // A conversation not of a client changes nothing.
+        assert!(
+            app.apply(Update::Runtime(RuntimeEvent::AnswerEnded {
+                session_id: 1,
+                context: None,
+            }))
+            .is_empty()
+        );
+
+        // Turned off: the activity goes, and F7 opens the window that turns it on, with what new clients start with.
+        app.apply(Update::Minion(None));
+        assert!(!app.console() && app.activity.is_empty());
+        app.apply(Update::MinionModes {
+            access: Access::Full,
+            approval: Approval::Auto,
+        });
+        app.key(key(KeyCode::F(7)));
+        assert!(app.minion_window);
+        assert_eq!(
+            app.key(key(KeyCode::Char('p'))),
+            [Effect::SetMinionModes {
+                access: Access::Full,
+                approval: Approval::Ask,
+            }]
         );
     }
 
@@ -1578,8 +2023,11 @@ pub(crate) mod tests {
             fingerprint: "AB".into(),
             ca_pem: None,
             urls: Vec::new(),
+            since: 0,
             idle_close: None,
             allowed: Vec::new(),
+            access: Default::default(),
+            approval: Default::default(),
         })));
         assert!(app.setup.is_none());
         assert!(app.provider.problem.is_some());
@@ -2031,6 +2479,7 @@ pub(crate) mod tests {
             address: "203.0.113.5:51234".into(),
             user: "root".into(),
             key: "ssh-ed25519 SHA256:abc".into(),
+            session_id: None,
         }]));
         assert_eq!(
             app.key(control('n')),

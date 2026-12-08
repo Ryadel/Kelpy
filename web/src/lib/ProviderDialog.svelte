@@ -5,11 +5,13 @@
   import GiftIcon from '@lucide/svelte/icons/gift';
   import KeyRoundIcon from '@lucide/svelte/icons/key-round';
   import ServerIcon from '@lucide/svelte/icons/server';
+  import SparklesIcon from '@lucide/svelte/icons/sparkles';
   import { Button } from '$lib/components/ui/button';
   import * as Dialog from '$lib/components/ui/dialog';
   import { Input } from '$lib/components/ui/input';
   import { Label } from '$lib/components/ui/label';
   import ChatGptAccount from './ChatGptAccount.svelte';
+  import CopilotAccount from './CopilotAccount.svelte';
   import OllamaPanel from './OllamaPanel.svelte';
   import WelcomePanel from './WelcomePanel.svelte';
   import {
@@ -34,7 +36,7 @@
   let { open = $bindable(), info, afterChatGpt, onSaved }: Props = $props();
 
   /** What each way of the first question looks like. */
-  const WAY_ICONS = { plan: CreditCardIcon, free: GiftIcon, key: KeyRoundIcon, local: ServerIcon };
+  const WAY_ICONS = { plan: CreditCardIcon, copilot: SparklesIcon, free: GiftIcon, key: KeyRoundIcon, local: ServerIcon };
   /** How long typing in the key or the address pauses before the service is asked for its models. */
   const LIST_DELAY = 500;
 
@@ -43,7 +45,8 @@
   let model = $state('');
   let baseUrl = $state('');
   let apiKey = $state('');
-  let chatgptSignedIn = $state(false);
+  /** Whether the plan of the chosen service is signed in: ChatGPT's or Copilot's. */
+  let planSignedIn = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
   /** The service's models, once listed for the current key and address. */
@@ -64,7 +67,7 @@
       !(configuredHere && info.key !== 'missing') &&
       !(kindInfo?.key_variable && kindInfo.key_in_environment),
   );
-  /** What to ask the service for its models, once its key and address are known; ChatGPT and Ollama list their own. */
+  /** What to ask the service for its models, once its key and address are known; ChatGPT, Copilot and Ollama list their own. */
   const modelQuery = $derived<ModelQuery | null>(
     service && kindInfo?.accepts_key && !keyMissing && !(needsBaseUrl && baseUrl.trim() === '')
       ? {
@@ -83,7 +86,7 @@
     service !== null &&
       model.trim() !== '' &&
       !keyMissing &&
-      (!kindInfo?.signs_in || chatgptSignedIn) &&
+      (!kindInfo?.signs_in || planSignedIn) &&
       (!needsBaseUrl || baseUrl.trim() !== ''),
   );
 
@@ -263,8 +266,10 @@
               <p class="text-muted-foreground text-xs">{service.description}</p>
             </div>
 
-            {#if kindInfo?.signs_in}
-              <ChatGptAccount methods={info.sign_in_methods} bind:model bind:signedIn={chatgptSignedIn} />
+            {#if service.kind === 'copilot'}
+              <CopilotAccount methods={info.copilot_sign_in_methods} bind:model bind:signedIn={planSignedIn} />
+            {:else if kindInfo?.signs_in}
+              <ChatGptAccount methods={info.sign_in_methods} bind:model bind:signedIn={planSignedIn} />
             {:else if service.kind === 'ollama'}
               <OllamaPanel {service} bind:model bind:baseUrl />
             {:else}

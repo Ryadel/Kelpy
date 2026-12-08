@@ -48,10 +48,12 @@
   import Chat from './lib/Chat.svelte';
   import ConnectionDialog from './lib/ConnectionDialog.svelte';
   import MinionDialog from './lib/MinionDialog.svelte';
+  import MinionConsole from './lib/MinionConsole.svelte';
   import FilesDialog from './lib/FilesDialog.svelte';
   import NewConversation from './lib/NewConversation.svelte';
   import type { Outgoing } from './lib/Composer.svelte';
   import ProviderDialog from './lib/ProviderDialog.svelte';
+  import CopilotSummary from './lib/CopilotSummary.svelte';
   import ResizeHandle from './lib/ResizeHandle.svelte';
   import RestartDialog from './lib/RestartDialog.svelte';
   import SecretsDialog from './lib/SecretsDialog.svelte';
@@ -99,6 +101,11 @@
   let restartedNotice = $state(false);
   /** The conversations with an action waiting for approval. */
   let waiting = $state<number[]>([]);
+  /**
+   * How many times Kelpy told which conversations wait: a list of conversations asked before the last time is older
+   * than what it told, and does not replace it.
+   */
+  let waitingTold = 0;
   /** The waiting ones the notice was closed for: it shows again when another starts waiting. */
   let waitingDismissed = $state<number[]>([]);
   /** The conversations waiting, other than the one open, that the notice points to. */
@@ -111,9 +118,23 @@
   let secretsChanges = $state(0);
   let filesChanges = $state(0);
   let connectionsChanges = $state(0);
-  /** Minion mode, when on, and whether its dialog is open. */
+  /** Minion mode, when on, and whether the dialog that turns it on is open. */
   let minion = $state<MinionView | null>(null);
   let minionOpen = $state(false);
+  /**
+   * While Minion mode is on, its console takes the page; Kelpy's own conversations stay one link away. Each time
+   * it turns on, the console shows again.
+   */
+  let consoleShown = $state(true);
+  const showConsole = $derived(minion !== null && consoleShown);
+  let minionSince: number | null = null;
+  $effect(() => {
+    const since = minion?.since ?? null;
+    if (since !== null && since !== untrack(() => minionSince)) consoleShown = true;
+    minionSince = since;
+  });
+  /** Counts the changes of answers and actions Kelpy announced: the console reads the clients' calls again. */
+  let activityChanges = $state(0);
   /** On wide screens the conversations are a sidebar, which can be hidden. */
   let sidebarOpen = $state(true);
   /** Its width, dragged by its edge and kept in this browser. */
@@ -178,10 +199,11 @@
   async function catchUp() {
     try {
       let fetched: Session[];
+      const told = waitingTold;
       [runtime.status, provider, fetched] = await Promise.all([fetchStatus(), fetchProvider(), fetchSessions()]);
       void refreshSuggestions();
       void refreshMinion();
-      listedNow(fetched);
+      listedNow(fetched, told);
       void refreshElevation();
       connection.resumed += 1;
     } catch (reason: unknown) {
@@ -201,6 +223,7 @@
     try {
       await events.subscribed;
       // Asked now, after the subscription, so that no change is missed; awaited only by the list.
+      const told = waitingTold;
       const listing = fetchSessions();
       listing.catch(() => {});
       const [loadedStatus, loadedProvider] = await Promise.all([fetchStatus(), fetchProvider()]);
@@ -210,7 +233,7 @@
       void refreshSuggestions();
       const minionRead = refreshMinion();
       view = { kind: 'ready' };
-      void list(listing, events.stop);
+      void list(listing, events.stop, told);
       await refreshElevation();
       if (justRestarted() && elevation.view?.elevated) {
         restartedNotice = true;
@@ -236,24 +259,32 @@
     }
   }
 
-  /** Puts the conversations read in the list; the first time, opens the most recent unless the user chose meanwhile. */
-  function listedNow(fetched: Session[]) {
+  /**
+   * Puts the conversations read in the list; the first time, opens the most recent unless the user chose meanwhile.
+   * Which wait is taken from them only if Kelpy told nothing newer since they were asked for, when it had told `told`.
+   */
+  function listedNow(fetched: Session[], told: number) {
     sessions = merged(sessions, fetched);
-    waiting = fetched.filter((session) => session.waiting).map((session) => session.id);
+    if (told === waitingTold) {
+      waiting = fetched.filter((session) => session.waiting).map((session) => session.id);
+    }
     if (!listed && !picked) selected ??= sessions[0]?.id ?? null;
     listed = true;
   }
 
   /** Waits for the list of conversations, asked again while Kelpy cannot be reached. */
-  async function list(listing: Promise<Session[]>, watch: () => void) {
+  async function list(listing: Promise<Session[]>, watch: () => void, told: number) {
     try {
       const fetched = await listing;
       if (stopEvents !== watch) return;
-      listedNow(fetched);
+      listedNow(fetched, told);
     } catch (reason: unknown) {
       if (stopEvents !== watch) return;
       if (reason instanceof Unreachable) {
-        loadRetry = setTimeout(() => void list(fetchSessions(), watch), 2_000);
+        loadRetry = setTimeout(() => {
+          const again = waitingTold;
+          void list(fetchSessions(), watch, again);
+        }, 2_000);
       } else {
         fail(reason);
       }
@@ -320,6 +351,7 @@
       case 'session_created':
       case 'session_changed':
         keep(event.session);
+        if (minion) activityChanges += 1;
         break;
       case 'session_deleted':
         forget(event.id);
@@ -327,6 +359,7 @@
       case 'answer_started':
       case 'answer_ended':
         chat?.receive(event);
+        if (minion) activityChanges += 1;
         break;
       case 'queue_changed':
         // Given back in a conversation not open: kept with its text, for when it opens.
@@ -338,6 +371,7 @@
         break;
       case 'action_changed':
         chat?.receiveAction(event.action);
+        if (minion) activityChanges += 1;
         break;
       case 'differences_changed':
         void chat?.refreshDifferences();
@@ -365,6 +399,8 @@
         void refreshMinion();
         break;
       case 'approvals_waiting':
+        if (minion) activityChanges += 1;
+        waitingTold += 1;
         waiting = event.sessions;
         waitingDismissed = waitingDismissed.filter((id) => event.sessions.includes(id));
         break;
@@ -456,6 +492,17 @@
 {/snippet}
 
 {#if view.kind === 'ready'}
+  {#if minion && showConsole}
+    <MinionConsole
+      {minion}
+      {sessions}
+      {connectionsChanges}
+      {activityChanges}
+      onChanged={(changed) => (minion = changed)}
+      onSessionChanged={keep}
+      onConversations={() => (consoleShown = false)}
+    />
+  {:else}
   <div class="flex h-dvh overflow-hidden">
     {#if sidebarOpen}
       <aside
@@ -567,6 +614,9 @@
                   <CheckIcon class="text-primary mt-0.5 ml-auto size-4 shrink-0" />
                 {/if}
               </div>
+              {#if configured.kind === 'copilot' && !needed}
+                <CopilotSummary model={configured.model} />
+              {/if}
               <DropdownMenu.Item class="mt-1 px-2.5 py-2" onSelect={() => (providerOpen = true)}>
                 {provider.needs === 'sign_in' ? 'Sign in' : provider.needs === 'key' ? 'Enter the API key' : 'Change provider'}
               </DropdownMenu.Item>
@@ -623,8 +673,8 @@
               variant="ghost"
               size="sm"
               class="text-primary gap-1.5 rounded-full"
-              title="Minion mode is on: other Kelpys and MCP clients you allow can use this Kelpy's tools"
-              onclick={() => (minionOpen = true)}
+              title="Minion mode is on: back to its console"
+              onclick={() => (consoleShown = true)}
             >
               <NetworkIcon class="size-4" /> Minion
             </Button>
@@ -668,7 +718,10 @@
                 </span>
               </DropdownMenu.CheckboxItem>
               <DropdownMenu.Separator />
-              <DropdownMenu.Item class="items-start gap-2.5 px-2.5 py-2" onSelect={() => (minionOpen = true)}>
+              <DropdownMenu.Item
+                class="items-start gap-2.5 px-2.5 py-2"
+                onSelect={() => (minion ? (consoleShown = true) : (minionOpen = true))}
+              >
                 <NetworkIcon class="mt-0.5" />
                 <span>
                   Minion mode{minion ? ': on' : ''}
@@ -724,6 +777,7 @@
       {/if}
     </main>
   </div>
+  {/if}
 
   {#if provider}
     <ProviderDialog bind:open={providerOpen} info={provider} {afterChatGpt} onSaved={(info) => (provider = info)} />
@@ -732,9 +786,9 @@
   <SecretsDialog bind:open={secretsOpen} {sessions} changes={secretsChanges} />
   <FilesDialog bind:open={filesOpen} changes={filesChanges} />
   <ConnectionDialog changes={connectionsChanges} />
-  <MinionDialog bind:open={minionOpen} {minion} changes={connectionsChanges} onChanged={(view) => (minion = view)} />
+  <MinionDialog bind:open={minionOpen} onChanged={(view) => (minion = view)} />
   <RestartDialog />
-  {#if waitingElsewhere.length > 0}
+  {#if waitingElsewhere.length > 0 && !showConsole}
     {@const first = sessions.find((session) => session.id === waitingElsewhere[0])}
     <div
       role="status"

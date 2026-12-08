@@ -1,0 +1,564 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import * as Alert from '$lib/components/ui/alert';
+  import ActionCard from './ActionCard.svelte';
+  import { Button } from '$lib/components/ui/button';
+  import {
+    decideAction,
+    decideConnection,
+    describe,
+    disconnectMinionClient,
+    fetchConnections,
+    fetchConversation,
+    saveMinionModes,
+    setMinion,
+    setModes,
+    stopAction,
+    type Access,
+    type Action,
+    type Approval,
+    type MinionView,
+    type RemoteConnection,
+    type Session,
+  } from './api';
+  import MinionConnect from './MinionConnect.svelte';
+  import MinionModes from './MinionModes.svelte';
+  import ThemeToggle from './ThemeToggle.svelte';
+
+  /**
+   * Minion mode's console, in place of the chat while it is on: how clients connect, what new clients start with,
+   * the clients with their own modes, and what they do, live. Minion mode uses no AI model: nothing here asks one.
+   */
+  interface Props {
+    minion: MinionView;
+    /** Every conversation, kept current by the page: the clients' are those with `minion`, however renamed. */
+    sessions: Session[];
+    /** Count the changes Kelpy announced: connections, and the clients' calls. */
+    connectionsChanges: number;
+    activityChanges: number;
+    onChanged: (minion: MinionView | null) => void;
+    onSessionChanged: (session: Session) => void;
+    /** Shows Kelpy's own conversations instead. */
+    onConversations: () => void;
+  }
+
+  let { minion, sessions, connectionsChanges, activityChanges, onChanged, onSessionChanged, onConversations }: Props =
+    $props();
+
+  /** The latest calls shown in the activity; those waiting for approval show whatever their age. */
+  const SHOWN = 60;
+
+  let error = $state<string | null>(null);
+  let busy = $state(false);
+  let open = $state<RemoteConnection[]>([]);
+  let asking = $state<RemoteConnection[]>([]);
+  /** Every call of the clients, newest first, each with its client. */
+  let calls = $state<{ client: string; action: Action }[]>([]);
+  let now = $state(Date.now() / 1000);
+
+  const clientSessions = $derived(sessions.filter((session) => session.minion));
+  const waiting = $derived(calls.filter((call) => call.action.state === 'waiting'));
+  const latest = $derived(calls.slice(0, SHOWN));
+  const host = $derived.by(() => {
+    try {
+      return new URL(minion.urls[0] ?? '').hostname;
+    } catch {
+      return 'This computer';
+    }
+  });
+  const minutesLeft = $derived(
+    minion.idle_close ? Math.max(0, Math.round((minion.since + minion.idle_close - now) / 60)) : null,
+  );
+
+  $effect(() => {
+    const clock = setInterval(() => (now = Date.now() / 1000), 30_000);
+    return () => clearInterval(clock);
+  });
+
+  $effect(() => {
+    void connectionsChanges;
+    untrack(() => void loadConnections());
+  });
+
+  // The calls are read at once, then again after a change, at most every half second.
+  let reading: ReturnType<typeof setTimeout> | undefined;
+  let read = false;
+  $effect(() => {
+    void activityChanges;
+    void clientSessions.map((session) => session.id).join();
+    untrack(() => {
+      clearTimeout(reading);
+      reading = setTimeout(() => void loadCalls(), read ? 500 : 0);
+      read = true;
+    });
+    return () => clearTimeout(reading);
+  });
+
+  async function loadConnections() {
+    try {
+      const read = await fetchConnections();
+      open = read.open.filter((connection) => connection.kind === 'minion');
+      asking = read.waiting.filter((connection) => connection.kind === 'minion');
+    } catch {
+      // Read again at the next change.
+    }
+  }
+
+  async function loadCalls() {
+    const read = await Promise.all(
+      clientSessions.map(async (session) => {
+        try {
+          const conversation = await fetchConversation(session.id);
+          const client = session.minion ?? '';
+          return conversation.messages.flatMap((message) => message.actions.map((action) => ({ client, action })));
+        } catch {
+          return [];
+        }
+      }),
+    );
+    calls = read.flat().sort((a, b) => b.action.created_at - a.action.created_at || b.action.id - a.action.id);
+  }
+
+  /** A client's conversation, made at its first call: by its id, however it is renamed. */
+  function sessionOf(connection: RemoteConnection): Session | undefined {
+    return clientSessions.find((session) => session.id === connection.session_id);
+  }
+
+  function callsOf(session: Session | undefined) {
+    return session ? calls.filter((call) => call.action.session_id === session.id) : [];
+  }
+
+  /** The client's name without its address, as the activity shows it. */
+  function shortName(client: string): string {
+    return client.replace(/ at [^ ]+$/, '');
+  }
+
+  async function act(what: () => Promise<unknown>) {
+    busy = true;
+    error = null;
+    try {
+      await what();
+    } catch (reason: unknown) {
+      error = describe(reason);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const changeNew = (access: Access, approval: Approval) =>
+    act(async () => {
+      await saveMinionModes({ access, approval });
+      onChanged({ ...minion, access, approval });
+    });
+
+  const changeClient = (session: Session, access: Access, approval: Approval) =>
+    act(async () => onSessionChanged(await setModes(session.id, { access, approval })));
+
+  /** A decision from the card, as in the chat: refused, the card shows why. */
+  async function decide(action: Action, decision: 'approve' | 'deny', switchTo?: Approval, always = false) {
+    await decideAction(action.session_id, action.id, decision, switchTo, always);
+    await loadCalls();
+  }
+
+  async function stop(action: Action) {
+    await stopAction(action.session_id, action.id);
+  }
+
+  function sessionById(id: number): Session | undefined {
+    return clientSessions.find((session) => session.id === id);
+  }
+
+  const admit = (connection: RemoteConnection, allow: boolean) =>
+    act(async () => {
+      await decideConnection(connection.id, allow);
+      await loadConnections();
+    });
+
+  const disconnect = (connection: RemoteConnection) =>
+    act(async () => {
+      await disconnectMinionClient(connection.id);
+      await loadConnections();
+    });
+
+  const turnOff = () => act(async () => onChanged(await setMinion(false)));
+
+  function time(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  /**
+   * What a call does, in one line: the command a client wrote, or what Kelpy's own tool changes or reads (the
+   * scripts behind its inspections say little).
+   */
+  function what(action: Action): string {
+    return action.tool === 'run_command' && action.command ? action.command.split('\n')[0] : action.summary;
+  }
+
+  function outcome(action: Action): { text: string; tone: 'ok' | 'no' | 'wait' | 'run' } {
+    switch (action.state) {
+      case 'done':
+        return {
+          text:
+            action.exit_code && action.exit_code !== 0
+              ? `✗ exit ${action.exit_code}`
+              : `✓${(action.duration_ms ?? 0) >= 100 ? ` ${((action.duration_ms ?? 0) / 1000).toFixed(1)} s` : ''}`,
+          tone: action.exit_code && action.exit_code !== 0 ? 'no' : 'ok',
+        };
+      case 'waiting':
+        return { text: '◌ waits for approval', tone: 'wait' };
+      case 'running':
+        return { text: action.phase ?? 'running…', tone: 'run' };
+      case 'denied':
+        return { text: '✗ denied', tone: 'no' };
+      case 'failed':
+        return { text: '✗ failed', tone: 'no' };
+      default:
+        return { text: '? not known', tone: 'wait' };
+    }
+  }
+</script>
+
+<div class="minion-console flex h-dvh flex-col">
+  <header class="minion-top flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
+    <span class="text-lg font-bold tracking-tight">kelpy<span class="text-[#5fdde5]">_</span></span>
+    <span class="minion-pill">MINION</span>
+    <span class="min-w-0 truncate text-sm">{host} serves its tools to the clients you allow</span>
+    <span class="ml-auto text-xs opacity-80">
+      since {time(minion.since).slice(0, 5)}{minutesLeft !== null
+        ? ` · closes after ${Math.round((minion.idle_close ?? 0) / 60)} min without calls (${minutesLeft} min left)`
+        : ''}
+    </span>
+    <span class="[&_button]:!text-current"><ThemeToggle /></span>
+    <Button variant="outline" size="sm" class="minion-off" disabled={busy} onclick={turnOff}>Turn off</Button>
+  </header>
+  <p class="minion-note shrink-0 px-4 py-2 text-sm">
+    Minion mode <b>uses no AI model and consumes no tokens</b>: each client's own model decides what to do, and every
+    call goes through this computer's access and approvals, its Command log and its records.
+  </p>
+
+  <div class="min-h-0 flex-1 overflow-y-auto">
+    {#if error}
+      <div class="px-4 pt-4">
+        <Alert.Root variant="destructive"><Alert.Description>{error}</Alert.Description></Alert.Root>
+      </div>
+    {/if}
+    <div class="grid gap-4 p-4 lg:grid-cols-[24rem_1fr]">
+      <div class="grid content-start gap-4">
+        <section class="minion-card">
+          <h2 class="minion-heading">Connect</h2>
+          <MinionConnect {minion} {onChanged} onError={(failure) => (error = failure)} />
+        </section>
+        <section class="minion-card">
+          <h2 class="minion-heading">New clients start with</h2>
+          <MinionModes
+            label="New clients"
+            access={minion.access ?? 'read_only'}
+            approval={minion.approval ?? 'ask'}
+            disabled={busy}
+            onChange={changeNew}
+          />
+          <p class="minion-hint mt-2.5">
+            Restrictive by default. At start: <code>--minion-access</code>, <code>--minion-approval</code>.
+            {#if minion.allowed.length > 0}
+              Clients from {minion.allowed.join(', ')} connect without asking, with the token.
+            {/if}
+          </p>
+        </section>
+      </div>
+
+      <div class="grid min-w-0 content-start gap-4">
+        {#each waiting as call (call.action.id)}
+          {@const session = sessionById(call.action.session_id)}
+          <section class="minion-ask grid gap-2" aria-live="polite">
+            <p class="text-xs text-amber-800 dark:text-amber-200">
+              Asked on the client too, when it can ask its user: the first answer counts.
+            </p>
+            <ActionCard
+              action={call.action}
+              approval={session?.approval ?? 'ask'}
+              access={session?.access ?? 'read_only'}
+              author={shortName(call.client)}
+              offersPlan={false}
+              canDecide={!busy}
+              onDecide={(decision, switchTo, always) => decide(call.action, decision, switchTo, always)}
+              onStop={() => stop(call.action)}
+            />
+          </section>
+        {/each}
+
+        <section class="minion-card">
+          <h2 class="minion-heading">
+            Clients
+            <span class="minion-hint font-normal">{open.length} connected{asking.length > 0 ? ` · ${asking.length} asking` : ''}</span>
+          </h2>
+          {#if open.length === 0 && asking.length === 0}
+            <p class="minion-hint">None yet: a client connects with the address and the token.</p>
+          {/if}
+          <div class="grid gap-1">
+            {#each asking as connection (connection.id)}
+              <div class="minion-row minion-asking">
+                <div class="min-w-0">
+                  <p class="truncate font-medium"><i class="minion-dot bg-amber-500"></i>{connection.user}</p>
+                  <p class="minion-hint">{connection.address} · asks to connect</p>
+                </div>
+                <p class="text-xs text-amber-800 dark:text-amber-200">
+                  Would start with {minion.access === 'full' ? 'Full' : 'Read-only'} · {minion.approval === 'auto' ? 'Auto' : 'Ask'}.
+                  Allow it only if you started it.
+                </p>
+                <span class="flex gap-2">
+                  <Button size="sm" class="bg-amber-500 text-black hover:bg-amber-400" disabled={busy} onclick={() => admit(connection, true)}>
+                    Allow
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={busy} onclick={() => admit(connection, false)}>Refuse</Button>
+                </span>
+              </div>
+            {/each}
+            {#each open as connection (connection.id)}
+              {@const session = sessionOf(connection)}
+              {@const made = callsOf(session)}
+              <div class="minion-row">
+                <div class="min-w-0">
+                  <p class="truncate font-medium"><i class="minion-dot bg-emerald-500"></i>{connection.user}</p>
+                  <p class="minion-hint">{connection.address} · since {time(connection.since).slice(0, 5)}</p>
+                </div>
+                {#if session}
+                  <MinionModes
+                    label={connection.user}
+                    access={session.access}
+                    approval={session.approval}
+                    disabled={busy}
+                    onChange={(access, approval) => changeClient(session, access, approval)}
+                  />
+                {:else}
+                  <p class="minion-hint" title="Its conversation is made at its first call">
+                    Starts with {minion.access === 'full' ? 'Full' : 'Read-only'} · {minion.approval === 'auto' ? 'Auto' : 'Ask'} at its
+                    first call
+                  </p>
+                {/if}
+                <p class="minion-hint whitespace-nowrap">
+                  {made.length} {made.length === 1 ? 'call' : 'calls'}{made[0] ? ` · last ${time(made[0].action.created_at).slice(0, 5)}` : ''}
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  title="Its call under way stops, and it cannot connect again until Minion mode starts again or you renew the token"
+                  onclick={() => disconnect(connection)}
+                >
+                  Disconnect
+                </Button>
+              </div>
+            {/each}
+          </div>
+        </section>
+
+        <section class="minion-card">
+          <h2 class="minion-heading">
+            Activity <span class="minion-hint font-normal">every call, live; the Command log of each conversation has the details</span>
+          </h2>
+          {#if calls.length === 0}
+            <p class="minion-hint">No calls yet.</p>
+          {/if}
+          <ol class="grid">
+            {#each latest as call (call.action.id)}
+              {@const result = outcome(call.action)}
+              <li class="minion-call">
+                <span class="minion-time">{time(call.action.created_at)}</span>
+                <span class="minion-client truncate" title={call.client}>{shortName(call.client)}</span>
+                <span class="minion-tool">{call.action.tool}</span>
+                <span class="minion-what truncate" title={what(call.action)}>{what(call.action)}</span>
+                <span class={`minion-result minion-${result.tone}`}>{result.text}</span>
+                {#if call.action.reason}<span class="minion-why minion-reason">{call.action.reason}</span>{/if}
+              </li>
+            {/each}
+          </ol>
+        </section>
+      </div>
+    </div>
+  </div>
+  <footer class="flex shrink-0 justify-end px-4 py-2.5 text-xs">
+    <button type="button" class="text-muted-foreground hover:text-foreground underline-offset-4 hover:underline" onclick={onConversations}>
+      Kelpy's own conversations
+    </button>
+  </footer>
+</div>
+
+<style>
+  .minion-console {
+    background: var(--minion-page);
+  }
+
+  .minion-top {
+    background: var(--minion-bar);
+    color: var(--minion-bar-text);
+    border-bottom: 1px solid var(--minion-border);
+  }
+
+  .minion-top :global(.minion-off) {
+    border-color: rgb(240 122 122 / 55%);
+    background: transparent;
+    color: inherit;
+  }
+
+  .minion-note {
+    border-bottom: 1px solid var(--minion-border);
+    background: var(--minion-soft);
+    color: var(--minion-text);
+  }
+
+  .minion-note b {
+    color: var(--color-foreground);
+    font-weight: 500;
+  }
+
+  .minion-card {
+    border: 1px solid var(--minion-border);
+    border-radius: 0.75rem;
+    background: var(--minion-card);
+    padding: 0.875rem 1rem;
+  }
+
+  .minion-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+
+  .minion-row {
+    display: grid;
+    grid-template-columns: minmax(10rem, 1fr) auto auto auto;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    border-top: 1px solid var(--color-border);
+    padding: 0.5rem 0.25rem;
+    font-size: 0.875rem;
+  }
+
+  .minion-row:first-child {
+    border-top: 0;
+  }
+
+  .minion-asking {
+    border-radius: 0.5rem;
+    background: rgb(240 178 62 / 7%);
+  }
+
+  .minion-dot {
+    display: inline-block;
+    width: 0.5rem;
+    height: 0.5rem;
+    margin-right: 0.45rem;
+    border-radius: 9999px;
+  }
+
+  .minion-ask {
+    border: 1px solid rgb(240 178 62 / 55%);
+    border-radius: 0.75rem;
+    background: rgb(240 178 62 / 8%);
+    padding: 0.75rem 0.875rem;
+    font-size: 0.875rem;
+  }
+
+  .minion-call {
+    display: grid;
+    grid-template-columns: 4.75rem 8rem 8rem minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+    border-top: 1px solid var(--color-border);
+    padding: 0.45rem 0;
+    font-size: 0.8125rem;
+  }
+
+  .minion-call:first-child {
+    border-top: 0;
+  }
+
+  .minion-time {
+    color: var(--color-muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+  }
+
+  .minion-client {
+    color: var(--minion);
+  }
+
+  .minion-tool {
+    color: var(--color-muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+  }
+
+  .minion-what {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.78rem;
+  }
+
+  .minion-result {
+    white-space: nowrap;
+    font-size: 0.78rem;
+  }
+
+  .minion-ok {
+    color: rgb(16 150 90);
+  }
+
+  .minion-no {
+    color: rgb(220 70 70);
+  }
+
+  .minion-wait {
+    color: rgb(200 130 10);
+  }
+
+  .minion-run {
+    color: var(--minion);
+  }
+
+  :global(.dark) .minion-ok {
+    color: #7fd39b;
+  }
+
+  :global(.dark) .minion-no {
+    color: #f07a7a;
+  }
+
+  :global(.dark) .minion-wait {
+    color: #f0b23e;
+  }
+
+  .minion-why {
+    color: var(--minion-text);
+    font-size: 0.8rem;
+    font-style: italic;
+  }
+
+  .minion-why::before {
+    content: '↳ ';
+    font-style: normal;
+    color: var(--color-muted-foreground);
+  }
+
+  .minion-reason {
+    grid-column: 2 / -1;
+  }
+
+  @media (max-width: 720px) {
+    .minion-row {
+      grid-template-columns: 1fr;
+    }
+
+    .minion-call {
+      grid-template-columns: 4.75rem minmax(0, 1fr) auto;
+    }
+
+    .minion-client,
+    .minion-tool {
+      display: none;
+    }
+  }
+</style>

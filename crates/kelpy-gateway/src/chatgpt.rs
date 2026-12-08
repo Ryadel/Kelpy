@@ -141,7 +141,7 @@ async fn code(State(state): State<ChatGptState>, Json(request): Json<Keep>) -> R
 }
 
 /// `text` as a QR code, an SVG image; empty if it does not fit in one.
-fn qr_code(text: &str) -> String {
+pub(crate) fn qr_code(text: &str) -> String {
     QrCode::new(text.as_bytes())
         .map(|code| {
             code.render::<svg::Color<'_>>()

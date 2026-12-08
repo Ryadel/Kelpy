@@ -1,7 +1,7 @@
 use super::*;
 use crate::Banner;
 use crate::app::tests::{message, session, waiting};
-use crate::model::{ContextUse, ProviderState, Role};
+use crate::model::{Connection, ContextUse, Minion, ProviderState, Role};
 use crate::theme::Colours;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
@@ -658,7 +658,7 @@ fn any_size_of_terminal_draws_without_panicking() {
     listing.focus = Focus::Conversations;
     let mut typing = working();
     typing.input = "word ".repeat(80);
-    let apps = [started(), working(), overlay, listing, typing];
+    let apps = [started(), working(), overlay, listing, typing, serving()];
     for app in &apps {
         for width in [1, 2, 3, 4, 6, 8, 12, 20, 33, 40, 56, 80, 121] {
             for height in (1..=12).chain([24, 40]) {
@@ -676,4 +676,163 @@ fn any_size_of_terminal_draws_without_panicking() {
             }
         }
     }
+}
+
+/// `started` serving as a minion: one client connected in Full and Auto with two calls, one of them waiting, and
+/// another asking to connect.
+pub(crate) fn serving() -> App {
+    let mut app = started();
+    app.minion = Some(Minion {
+        port: 7439,
+        local: false,
+        token: "9f2c".into(),
+        fingerprint: "5E:1A:9C:04".into(),
+        ca_pem: Some("pem".into()),
+        urls: vec!["https://web-01:7439/mcp".into()],
+        since: unix_now() - 600,
+        idle_close: Some(3600),
+        allowed: vec!["192.0.2.0/24".into()],
+        access: Access::ReadOnly,
+        approval: Approval::Ask,
+    });
+    let mut client = session(9, unix_now());
+    // Renamed on the minion: still the client's.
+    client.title = "Web servers".into();
+    client.minion = Some("claude-code/2.1.290 at 192.0.2.7".into());
+    client.access = Access::Full;
+    client.approval = Approval::Auto;
+    app.sessions.push(client);
+    app.clients = vec![Connection {
+        id: 1,
+        kind: "minion".into(),
+        address: "192.0.2.7".into(),
+        user: "claude-code/2.1.290".into(),
+        key: String::new(),
+        session_id: Some(9),
+    }];
+    let now = unix_now();
+    app.activity = vec![
+        waiting(
+            21,
+            json!({ "session_id": 9, "command": "rm -rf /var/www/old-blog", "created_at": now,
+                    "reason": "Remove the old blog's files", "risk": "it deletes files" }),
+        ),
+        waiting(
+            20,
+            json!({ "session_id": 9, "command": "systemctl reload nginx", "state": "done", "exit_code": 0,
+                    "duration_ms": 400, "created_at": now - 5,
+                    "reason": "Reload nginx so that the blog's new server block applies" }),
+        ),
+    ];
+    app
+}
+
+#[test]
+fn a_minion_shows_its_console_in_place_of_the_conversations() {
+    let mut app = serving();
+    let wide = drawn(&app, (120, 32), DARK);
+    shows(
+        &wide,
+        &[
+            " MINION ",
+            "web-01 serves its tools to the clients you allow",
+            "Minion mode uses no AI model and consumes no tokens: each client's own model decides what to do.",
+            "Connect",
+            "https://web-01:7439/mcp",
+            "New clients start with",
+            "Read-only",
+            "Clients",
+            "claude-code/2.1.290",
+            "Full · Auto",
+            "Activity",
+            "systemctl reload nginx",
+            "✓ 0.4 s",
+            "↳ Reload nginx so that the blog's new server block applies",
+            "◌ waiting",
+            "◆ claude-code: rm -rf /var/www/old-blog · it deletes files",
+            "Ctrl+Y approve · Ctrl+N deny",
+            "F7 Kelpy's own conversations",
+            // The call waiting, as its conversation shows it.
+            " claude-code asks for approval ",
+            "Why: Remove the old blog's files",
+            "$ rm -rf /var/www/old-blog",
+            "! it deletes files",
+        ],
+    );
+    // The band is violet; the rest keeps the terminal's background.
+    assert_eq!(wide[(0, 0)].bg, DARK.minion_band());
+    assert_eq!(wide[(60, 20)].bg, Color::Reset);
+    // No message box, no conversations.
+    assert!(!text(&wide).contains("Harden SSH"));
+
+    // A change waiting shows its diff and notes before it is approved, narrow too.
+    let calls = std::mem::take(&mut app.activity);
+    app.activity = vec![waiting(
+        22,
+        json!({ "session_id": 9, "tool": "write_file", "summary": "Change /etc/nginx/sites-available/blog",
+                "command": null, "created_at": unix_now(), "reason": "Serve the blog over HTTPS",
+                "change": { "diff": "--- a
++++ b
+-listen 80;
++listen 443 ssl;", "notes": ["Checked with `nginx -t`"],
+                            "floor": null } }),
+    )];
+    for size in [(120, 32), (80, 30)] {
+        shows(
+            &drawn(&app, size, DARK),
+            &[
+                "Why: Serve the blog over HTTPS",
+                "-listen 80;",
+                "+listen 443 ssl;",
+                "Note: Checked with nginx -t",
+            ],
+        );
+    }
+    app.activity = calls;
+
+    // Narrow, the clients and the calls stack; `c` shows how to connect instead.
+    let narrow = drawn(&app, (80, 24), DARK);
+    shows(
+        &narrow,
+        &["claude-code/2.1.290", "systemctl reload nginx", "c connect"],
+    );
+    assert!(!text(&narrow).contains("https://web-01:7439/mcp"));
+    app.connection_details = true;
+    shows(
+        &drawn(&app, (80, 24), DARK),
+        &["https://web-01:7439/mcp", "Token    9f2c"],
+    );
+
+    // Inline, over SSH: the console in the footer.
+    shows(
+        &drawn_inline(&app, 80, Vec::new()),
+        &[" MINION ", "claude-code/2.1.290"],
+    );
+
+    // A client asking to connect comes first.
+    app.connections = vec![Connection {
+        id: 4,
+        kind: "minion".into(),
+        address: "10.0.0.4".into(),
+        user: "codex/0.98.0".into(),
+        key: String::new(),
+        session_id: None,
+    }];
+    shows(
+        &drawn(&app, (120, 32), DARK),
+        &[
+            "◌ codex/0.98.0",
+            "asks to connect",
+            "◆ codex/0.98.0 at 10.0.0.4 asks to use Kelpy's tools; it starts with Read-only · Ask.",
+            "Ctrl+Y allow · Ctrl+N refuse",
+        ],
+    );
+
+    // F7: Kelpy's own conversations, as before.
+    app.console_hidden = true;
+    let own = text(&drawn(&app, (120, 32), DARK));
+    assert!(
+        own.contains("Harden SSH") && !own.contains(" MINION "),
+        "{own}"
+    );
 }

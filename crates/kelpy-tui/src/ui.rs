@@ -39,7 +39,9 @@ const SIDES: Margin = Margin::new(1, 0);
 
 pub fn draw(frame: &mut Frame, app: &App, transcript: &mut Transcript, terminal: Capabilities) {
     let area = frame.area();
-    if app.starting() {
+    if app.console() {
+        crate::console::draw(frame, app, terminal.theme, area);
+    } else if app.starting() {
         start(frame, app, terminal, area);
     } else {
         work(frame, app, transcript, terminal, area);
@@ -80,6 +82,10 @@ pub fn draw_inline(frame: &mut Frame, app: &App, terminal: Capabilities, live: V
             };
             key_line(frame, app, theme, last);
         }
+        return;
+    }
+    if app.console() {
+        crate::console::draw(frame, app, theme, area);
         return;
     }
     if app.focus == Focus::Conversations {
@@ -1057,7 +1063,7 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             if app.minion.is_some() {
                 " Enter turn Minion mode off · n new token · Esc close"
             } else {
-                " Enter turn Minion mode on · Esc close"
+                " Enter turn Minion mode on · a access · p approval · Esc close"
             },
             Style::new().fg(theme.dim()),
         )
@@ -1107,7 +1113,7 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             "F5 suggestions off"
         });
         keys.push(if app.minion.is_some() {
-            "F7 Minion mode on"
+            "F7 Minion mode console"
         } else {
             "F7 Minion mode"
         });
@@ -1294,7 +1300,22 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
         ])
     };
     let Some(minion) = &app.minion else {
+        let (access, approval) = app.starting_modes();
         return vec![
+            Line::styled(
+                "Minion mode uses no AI model and consumes no tokens: each client's own model decides what to do.",
+                text,
+            ),
+            Line::default(),
+            field(
+                "New clients",
+                format!(
+                    "start with {} and {}: a and p change them",
+                    access_name(access),
+                    approval_name(approval)
+                ),
+            ),
+            Line::default(),
             Line::styled(
                 "Another Kelpy, or an MCP client such as Claude Code or Codex, uses this Kelpy's tools on this \
                  computer, as Kelpy's model would. Each client sends a token and waits for your approval here; its \
@@ -1334,6 +1355,14 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
         ));
         lines.push(field("SHA-256", minion.fingerprint.clone()));
     }
+    lines.push(field(
+        "New clients",
+        format!(
+            "start with {} and {}; change each client's in its conversation",
+            access_name(minion.access),
+            approval_name(minion.approval)
+        ),
+    ));
     if !minion.allowed.is_empty() {
         lines.push(field(
             "Allowed",
@@ -1359,7 +1388,7 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
 }
 
 /// `seconds` as a span of time, such as `1 h` or `15 min`.
-fn span_of(seconds: u64) -> String {
+pub(crate) fn span_of(seconds: u64) -> String {
     if seconds >= 3600 && seconds.is_multiple_of(3600) {
         let hours = seconds / 3600;
         if hours == 1 {

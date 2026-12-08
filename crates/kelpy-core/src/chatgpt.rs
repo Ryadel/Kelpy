@@ -1006,6 +1006,8 @@ pub(crate) mod tests {
             base_url: None,
             api_key: None,
             headers: Vec::new(),
+            protocol: None,
+            max_output: None,
         };
         after.authorize(&mut settings).await.unwrap();
         assert_eq!(settings.api_key.as_deref(), Some("access-user-1"));
@@ -1440,6 +1442,8 @@ pub(crate) mod tests {
             base_url: Some("https://elsewhere.example/v1".into()),
             api_key: None,
             headers: Vec::new(),
+            protocol: None,
+            max_output: None,
         }
     }
 

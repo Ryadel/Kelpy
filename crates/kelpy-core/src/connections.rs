@@ -49,6 +49,9 @@ pub struct ConnectionView {
     pub since: i64,
     /// Who allowed it, once allowed.
     pub allowed_by: Option<String>,
+    /// A minion's client: its conversation, once made at its first call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,7 +119,7 @@ impl Connections {
     }
 
     /// Asks for `request` to be allowed, within [`APPROVAL_WAIT`]. Allowed, the connection is open until the
-    /// returned guard is dropped.
+    /// returned guard is dropped. Dropped before a decision, the request is no longer shown as waiting.
     pub async fn ask(self: &Arc<Self>, request: Request) -> Option<Open> {
         let (answer, answered) = oneshot::channel();
         let view = {
@@ -131,9 +134,13 @@ impl Connections {
         };
         self.log(&view, "asks to connect");
         self.events.publish(Event::ConnectionsChanged);
+        let unwaiting = Unwaiting {
+            connections: self,
+            id: view.id,
+        };
         let decision = tokio::time::timeout(APPROVAL_WAIT, answered).await;
         // Taken out under the lock: a decision arriving now finds it gone.
-        lock(&self.state).waiting.remove(&view.id);
+        unwaiting.done();
         match decision {
             Ok(Ok((true, by))) => Some(self.open(view, by)),
             Ok(Ok((false, by))) => {
@@ -168,6 +175,7 @@ impl Connections {
             fingerprint: request.fingerprint,
             since: unix_now(),
             allowed_by: None,
+            session_id: None,
         }
     }
 
@@ -236,6 +244,45 @@ pub struct Open {
 impl Open {
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Links the connection to the conversation `session_id`, where its calls show: the interfaces find it by this,
+    /// however it is renamed.
+    pub fn set_session(&self, session_id: i64) {
+        let changed = lock(&self.connections.state)
+            .open
+            .get_mut(&self.id)
+            .is_some_and(|view| view.session_id.replace(session_id) != Some(session_id));
+        if changed {
+            self.connections.events.publish(Event::ConnectionsChanged);
+        }
+    }
+}
+
+/// Takes a request out of those waiting, at the latest when the asking ends: decided, or given up.
+struct Unwaiting<'a> {
+    connections: &'a Connections,
+    id: u64,
+}
+
+impl Unwaiting<'_> {
+    /// Decided: taken out now, the decision says the rest.
+    fn done(self) {
+        lock(&self.connections.state).waiting.remove(&self.id);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Unwaiting<'_> {
+    /// Given up before a decision, such as for a minion's token renewed meanwhile.
+    fn drop(&mut self) {
+        if lock(&self.connections.state)
+            .waiting
+            .remove(&self.id)
+            .is_some()
+        {
+            self.connections.events.publish(Event::ConnectionsChanged);
+        }
     }
 }
 

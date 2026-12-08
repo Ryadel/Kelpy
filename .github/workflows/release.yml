@@ -10,7 +10,8 @@
 # Windows executables are signed with Azure Artifact Signing once the repository variables AZURE_TENANT_ID,
 # AZURE_SUBSCRIPTION_ID, AZURE_CLIENT_ID, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT and
 # AZURE_CERTIFICATE_PROFILE exist; the Entra application trusts this workflow through a federated credential for the
-# `release` environment (subject repo:Ryadel/Kelpy:environment:release).
+# `release` environment. The repository uses GitHub's immutable OIDC subject, so the subject carries the owner's and
+# the repository's numeric ids: repo:Ryadel@13741159/Kelpy@1440090674:environment:release.
 
 name: Release
 

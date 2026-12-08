@@ -283,6 +283,12 @@ impl Turns {
         } else {
             Default::default()
         };
+        let written = match &prepared.work {
+            Work::Script { shells, directory } => shells
+                .first()
+                .map(|shell| (shell.display.clone(), directory.clone())),
+            _ => None,
+        };
         let halt = CancellationToken::new();
         self.running(session_id, |running| {
             running.halts.insert(action.id, halt.clone())
@@ -356,8 +362,11 @@ impl Turns {
         // What the change left, as Kelpy expects to find it: a record missed only loses a later difference.
         let _ = self.server.record(action.id, records).await;
         // What the command changed among Kelpy's records is Kelpy's own change, whatever its end.
-        if script {
-            let _ = self.server.absorb(action.id, &outside).await;
+        if let Some((command, directory)) = &written {
+            let _ = self
+                .server
+                .absorb(action.id, &outside, command, directory)
+                .await;
         }
         if stopped { Err(End::Stopped) } else { Ok(()) }
     }

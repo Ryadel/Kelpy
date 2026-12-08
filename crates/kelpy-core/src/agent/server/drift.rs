@@ -207,14 +207,20 @@ impl Server {
             .unwrap_or_default()
     }
 
-    /// After a command Kelpy ran for the action `action_id`: what it changed among Kelpy's records is Kelpy's own
-    /// change, recorded as that action left it, never a change made outside Kelpy. The records `outside`, differing
-    /// already when the command started (see [`Server::differing`]), stay as they are; a difference found since, by
-    /// a check that ran meanwhile, is the command's and is replaced.
+    /// After the command `command` Kelpy ran in `directory` for the action `action_id`: what it changed among
+    /// Kelpy's records is Kelpy's own change, recorded as that action left it, never a change made outside Kelpy.
+    ///
+    /// A change found after the command is taken as its own only with evidence of it: the command names what changed
+    /// where it writes it (see [`names`]). Something else may change the same things while it runs, and the timing
+    /// alone does not tell who did: a change the command does not name, or names only to read it, stays a change made
+    /// outside Kelpy, for the administrator to settle. The records `outside`, differing already when the command started (see [`Server::differing`]), stay
+    /// as they are; a difference found since, by a check that ran meanwhile, is replaced only if the command names it.
     pub(in crate::agent) async fn absorb(
         &self,
         action_id: i64,
         outside: &std::collections::HashSet<i64>,
+        command: &str,
+        directory: &Path,
     ) -> Result<(), AgentError> {
         let _checking = self.checking.lock().await;
         let records = self.store.call(|store| store.records()).await?;
@@ -225,7 +231,10 @@ impl Server {
             .into_owned();
         let mut changed = Vec::new();
         for record in records {
-            if outside.contains(&record.id) || record.subject == page {
+            if outside.contains(&record.id)
+                || record.subject == page
+                || !names(command, directory, record.kind, &record.subject)
+            {
                 continue;
             }
             let (state, content) = match self
@@ -432,6 +441,101 @@ fn kind(kind: RecordedKind) -> RecordKind {
     }
 }
 
+/// Whether the command `command`, run in `directory`, names the subject of a record where it changes it (see
+/// [`kelpy_tools::written`]): the evidence that a change of it found after the command is the command's. A command
+/// that only reads a file, or asks for a service's state, names nothing it changes. A file by its path, by its path
+/// from `directory`, or by its name with its folder named too, anywhere in the command; a service or a package by its
+/// name. A file is matched as a whole argument, a name never within a longer name; on Windows without regard to case
+/// or to the kind of slash. A command that changes what it does not name, such as an upgrade of every package, leaves
+/// its changes to be settled as made outside Kelpy.
+fn names(command: &str, directory: &Path, kind: RecordKind, subject: &str) -> bool {
+    let written = kelpy_tools::written(command);
+    let command = fold(command);
+    match kind {
+        RecordKind::File => {
+            let path = Path::new(subject);
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            let name = fold(&name.to_string_lossy());
+            // Each file the command writes, as written: `./site.conf` is `site.conf`.
+            let files: Vec<String> = written
+                .files
+                .iter()
+                .map(|file| {
+                    let file = fold(file);
+                    file.strip_prefix("./").map(str::to_owned).unwrap_or(file)
+                })
+                .collect();
+            let writes = |file: &str| files.iter().any(|written| written == file);
+            // By its path, or from the command's folder, in the forms the paths may take (Windows names a folder in
+            // two forms).
+            for subject in forms(path) {
+                if writes(&fold(&subject.to_string_lossy())) {
+                    return true;
+                }
+                for directory in forms(directory) {
+                    if let Ok(relative) = subject.strip_prefix(&directory)
+                        && writes(&fold(&relative.to_string_lossy()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            // By its name, its folder named too, as in `cd /etc/nginx && sed -i ... nginx.conf`.
+            let folder = path
+                .parent()
+                .map(|folder| fold(&folder.to_string_lossy()))
+                .unwrap_or_default();
+            !folder.is_empty()
+                && folder != "/"
+                && writes(&name)
+                && word(&command, folder.trim_end_matches('/'))
+        }
+        RecordKind::Service => {
+            let services = fold(&written.services.join("\n"));
+            let subject = fold(subject);
+            let unit = subject.strip_suffix(".service").unwrap_or(&subject);
+            word(&services, unit) || word(&services, &format!("{unit}.service"))
+        }
+        RecordKind::Package => word(&fold(&written.packages.join("\n")), &fold(subject)),
+    }
+}
+
+/// `text` compared as the system compares names: on Windows without regard to case, with either slash.
+fn fold(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace('\\', "/").to_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// `path` as given, and with its folder resolved where it exists: on Windows a folder has a short and a long name.
+fn forms(path: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![path.to_path_buf()];
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if !folder.as_os_str().is_empty() => {
+            std::fs::canonicalize(folder).map(|folder| folder.join(name))
+        }
+        _ => std::fs::canonicalize(path),
+    };
+    forms.extend(resolved.ok().filter(|resolved| resolved != path));
+    forms
+}
+
+/// Whether `text` holds `name` as a whole: not within a longer name or path.
+fn word(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let part = |c: char| c.is_alphanumeric() || "._-@+".contains(c);
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + name.len()..].chars().next().is_some_and(part)
+    })
+}
+
 fn recorded_kind(kind: RecordKind) -> RecordedKind {
     match kind {
         RecordKind::File => RecordedKind::File,
@@ -463,6 +567,84 @@ fn cut(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_owns_a_change_only_of_what_it_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("site.conf");
+        let subject = file.to_string_lossy().into_owned();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (here, there) = (folder.path(), elsewhere.path());
+        let file_kind = RecordKind::File;
+        // By its path, from the command's folder, or by its name with its folder named.
+        let by_path = format!("sed -i s/80/81/ '{subject}'");
+        assert!(names(&by_path, there, file_kind, &subject));
+        assert!(names("echo x > site.conf", here, file_kind, &subject));
+        assert!(names(
+            "echo x > ./site.conf; cat site.conf",
+            here,
+            file_kind,
+            &subject
+        ));
+        let parent = here.to_string_lossy().into_owned();
+        let by_folder = format!("cd {parent} && sed -i s/a/b/ site.conf");
+        assert!(names(&by_folder, there, file_kind, &subject));
+        // Not by a name alone in another folder, nor within a longer name.
+        assert!(!names("echo x > site.conf", there, file_kind, &subject));
+        assert!(!names("echo x > site.conf.bak", here, file_kind, &subject));
+        assert!(!names("echo x > mysite.conf", here, file_kind, &subject));
+        assert!(!names("sleep 5", here, file_kind, &subject));
+        // Nor where it only reads it.
+        assert!(!names("cat site.conf", here, file_kind, &subject));
+        assert!(!names(
+            &format!("cat '{subject}'"),
+            there,
+            file_kind,
+            &subject
+        ));
+        assert!(!names(
+            "cp site.conf /tmp/backup.conf",
+            here,
+            file_kind,
+            &subject
+        ));
+        // Its name written as a value into another file.
+        for value in [
+            "Set-Content -Path other.conf -Value site.conf",
+            "Set-Content other.conf site.conf",
+            "tar czf backup.tgz site.conf",
+        ] {
+            assert!(!names(value, here, file_kind, &subject), "{value}");
+        }
+        // Services by their unit, packages by their name.
+        let service = RecordKind::Service;
+        assert!(names(
+            "systemctl restart nginx",
+            here,
+            service,
+            "nginx.service"
+        ));
+        assert!(names(
+            "systemctl restart nginx.service",
+            here,
+            service,
+            "nginx"
+        ));
+        assert!(!names("nginx -t", here, service, "php8.1-fpm"));
+        assert!(!names("systemctl status nginx", here, service, "nginx"));
+        assert!(names("apt-get install -y nginx", here, service, "nginx"));
+        assert!(!names(
+            "systemctl restart php8.1-fpm-old",
+            here,
+            service,
+            "php8.1-fpm"
+        ));
+        let package = RecordKind::Package;
+        assert!(names("apt-get install -y curl", here, package, "curl"));
+        assert!(!names("apt-get upgrade -y", here, package, "curl"));
+        assert!(!names("apt-cache policy curl", here, package, "curl"));
+        assert!(!names("apt-get install -y libcurl4", here, package, "curl"));
+    }
 
     #[test]
     fn the_server_page_says_whose_kelpy_made_each_change_when_known() {

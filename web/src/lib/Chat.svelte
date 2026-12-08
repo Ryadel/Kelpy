@@ -27,6 +27,7 @@
   import { splitImages } from './images';
   import type { ComposerImage, Outgoing } from './Composer.svelte';
   import { advance, revealed } from './reveal';
+  import { Newest } from './newest';
   import {
     ApiError,
     cancelAnswer,
@@ -72,6 +73,8 @@
   let administrator = $state<Action[]>([]);
   /** What Kelpy changed on the server and was changed outside it since, not settled yet. */
   let differences = $state<Difference[]>([]);
+  /** Its reads, after an event or a button: one answered late does not put back an older list. */
+  const differencesRead = new Newest<Difference[]>((read) => (differences = read));
   /** The last message summarised for the model, if the older messages are. */
   let summarisedThrough = $state<number | null>(null);
   let loaded = $state(false);
@@ -364,7 +367,7 @@
   /** Reads again the changes made outside Kelpy. */
   export async function refreshDifferences() {
     try {
-      differences = await fetchDifferences();
+      await differencesRead.read(fetchDifferences);
     } catch {
       // The conversation stays usable; the next change or check reads them again.
     }
@@ -833,7 +836,7 @@
       {differences}
       sessionId={session.id}
       onOperated={receiveAction}
-      onChanged={(changed) => (differences = changed)}
+      read={(read, otherwise) => differencesRead.read(read, otherwise)}
     />
     {#if empty}
       <Welcome onSuggest={suggest}>{@render messageBox()}</Welcome>

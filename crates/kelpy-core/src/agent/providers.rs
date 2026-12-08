@@ -10,9 +10,12 @@ use kelpy_common::lock;
 use kelpy_providers::{Kind, Provider, ProviderError, Settings};
 use serde::{Deserialize, Serialize};
 
+use kelpy_providers::copilot::Client;
+
 use super::AgentError;
-use crate::chatgpt::ChatGpt;
+use crate::chatgpt::{ChatGpt, Method};
 use crate::config::{self, ProviderConfig};
+use crate::copilot::Copilot;
 use crate::ollama::Ollama;
 use crate::services::{self, Service, SignInMethod, WayInfo};
 
@@ -50,7 +53,8 @@ pub struct ProviderInfo {
     pub kinds: Vec<KindInfo>,
     pub ways: &'static [WayInfo],
     pub services: &'static [Service],
-    pub sign_in_methods: &'static [SignInMethod],
+    pub sign_in_methods: &'static [SignInMethod<Method>],
+    pub copilot_sign_in_methods: &'static [SignInMethod<Client>],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,10 +142,11 @@ impl ModelList {
     }
 }
 
-/// The provider in use and the services behind it: ChatGPT sign-ins and local Ollama models.
+/// The provider in use and the services behind it: ChatGPT and Copilot sign-ins, and local Ollama models.
 pub(super) struct Providers {
     client: Provider,
     chatgpt: ChatGpt,
+    copilot: Copilot,
     ollama: Arc<Ollama>,
     config_path: PathBuf,
     /// The provider and its session key, changed together with `config.toml` under this one lock.
@@ -173,6 +178,7 @@ impl Providers {
     pub(super) fn new(
         client: Provider,
         chatgpt: ChatGpt,
+        copilot: Copilot,
         ollama: Arc<Ollama>,
         config_path: PathBuf,
         provider: Option<ProviderConfig>,
@@ -187,6 +193,7 @@ impl Providers {
         Self {
             client,
             chatgpt,
+            copilot,
             ollama,
             config_path,
             selection: Mutex::new(Selection { config, key: None }),
@@ -195,6 +202,18 @@ impl Providers {
 
     pub(super) fn chatgpt(&self) -> &ChatGpt {
         &self.chatgpt
+    }
+
+    pub(super) fn copilot(&self) -> &Copilot {
+        &self.copilot
+    }
+
+    /// Which plans are signed in, read before the selection is locked: the locks are never held together.
+    fn signed_in(&self) -> SignedIn {
+        SignedIn {
+            chatgpt: self.chatgpt.signed_in(),
+            copilot: self.copilot.signed_in(),
+        }
     }
 
     /// The key entered for the provider in this session, for the Kelpy restarted in this one's place.
@@ -212,7 +231,7 @@ impl Providers {
     }
 
     pub(super) fn info(&self) -> ProviderInfo {
-        let signed_in = self.chatgpt.signed_in();
+        let signed_in = self.signed_in();
         info(&lock(&self.selection), signed_in)
     }
 
@@ -233,7 +252,7 @@ impl Providers {
             service: service.map(|service| service.id.to_owned()),
         };
 
-        let signed_in = self.chatgpt.signed_in();
+        let signed_in = self.signed_in();
         let mut selection = lock(&self.selection);
         config::save_provider(&self.config_path, &config)?;
         let same_endpoint = selection
@@ -315,25 +334,46 @@ impl Providers {
             base_url: config.base_url,
             api_key,
             headers: Vec::new(),
+            protocol: None,
+            max_output: None,
         })
     }
 
-    /// The settings for an answer: a ChatGPT session is renewed first if needed, so that an ended one is reported
-    /// before anything is stored.
+    /// The settings for an answer: a ChatGPT or Copilot session is renewed first if needed, so that an ended one is
+    /// reported before anything is stored.
     pub(super) async fn ready(&self) -> Result<Settings, AgentError> {
         let mut settings = self.settings()?;
-        if settings.kind.signs_in() {
-            self.chatgpt.authorize(&mut settings).await?;
+        match settings.kind {
+            Kind::ChatGpt => self.chatgpt.authorize(&mut settings).await?,
+            Kind::Copilot => self.copilot.authorize(&mut settings).await?,
+            _ => {}
         }
         Ok(settings)
     }
 }
 
-/// `signed_in` is read by the caller before it locks the selection: the two locks are never held together.
-fn info(selection: &Selection, signed_in: bool) -> ProviderInfo {
+/// Which plans are signed in.
+#[derive(Clone, Copy)]
+struct SignedIn {
+    chatgpt: bool,
+    copilot: bool,
+}
+
+impl SignedIn {
+    fn to(self, kind: Kind) -> bool {
+        match kind {
+            Kind::ChatGpt => self.chatgpt,
+            Kind::Copilot => self.copilot,
+            _ => false,
+        }
+    }
+}
+
+/// `signed_in` is read by the caller before it locks the selection: the locks are never held together.
+fn info(selection: &Selection, signed_in: SignedIn) -> ProviderInfo {
     let needs = selection.config.as_ref().and_then(|config| {
         if config.kind.signs_in() {
-            (!signed_in).then_some(Needed::SignIn)
+            (!signed_in.to(config.kind)).then_some(Needed::SignIn)
         } else {
             (requires_key(config) && selection.key(config.kind).0.is_none()).then_some(Needed::Key)
         }
@@ -361,6 +401,7 @@ fn info(selection: &Selection, signed_in: bool) -> ProviderInfo {
         ways: services::WAYS,
         services: services::SERVICES,
         sign_in_methods: services::SIGN_IN_METHODS,
+        copilot_sign_in_methods: services::COPILOT_SIGN_IN_METHODS,
     }
 }
 

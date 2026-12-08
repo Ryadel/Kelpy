@@ -9,6 +9,7 @@ mod auth;
 mod chat;
 mod chatgpt;
 mod connections;
+mod copilot;
 mod elevation;
 mod events;
 mod files;
@@ -152,6 +153,7 @@ pub fn router(
         .merge(connections::routes().with_state(Arc::clone(&agent)))
         .merge(minion::routes().with_state(minion))
         .merge(events::routes().with_state(agent))
+        .merge(copilot::routes().with_state(chatgpt.clone()))
         .merge(chatgpt::routes().with_state(chatgpt))
         .merge(ollama::routes().with_state(ollama))
         .merge(stop::routes().with_state(stop))

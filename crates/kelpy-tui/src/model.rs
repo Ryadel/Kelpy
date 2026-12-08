@@ -116,11 +116,24 @@ pub struct Connection {
     pub address: String,
     pub user: String,
     pub key: String,
+    /// A minion's client: its conversation, once made at its first call.
+    #[serde(default)]
+    pub session_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Connections {
     pub waiting: Vec<Connection>,
+    /// Those allowed and still open: Minion mode's console lists its clients.
+    #[serde(default)]
+    pub open: Vec<Connection>,
+}
+
+/// What a minion's new clients' conversations start with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct StartingModes {
+    pub access: kelpy_core::agent::Access,
+    pub approval: kelpy_core::agent::Approval,
 }
 
 /// Minion mode, while on: where clients connect, with what, and how they trust the certificate.
@@ -136,12 +149,20 @@ pub struct Minion {
     #[serde(default)]
     pub ca_pem: Option<String>,
     pub urls: Vec<String>,
+    /// When it was turned on, Unix time in seconds.
+    #[serde(default)]
+    pub since: i64,
     /// Closes after this many seconds without calls, if it does.
     #[serde(default)]
     pub idle_close: Option<u64>,
     /// Where clients connect from without asking.
     #[serde(default)]
     pub allowed: Vec<String>,
+    /// What a new client's conversation starts with.
+    #[serde(default)]
+    pub access: kelpy_core::agent::Access,
+    #[serde(default)]
+    pub approval: kelpy_core::agent::Approval,
 }
 
 /// The provider as the terminal UI shows it: its name and model, and what keeps it from answering, if anything.

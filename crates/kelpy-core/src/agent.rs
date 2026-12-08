@@ -32,6 +32,7 @@ use tokio_util::task::TaskTracker;
 use crate::chatgpt::{ChatGpt, ChatGptError};
 use crate::config::{ConfigError, ProviderConfig};
 use crate::connections::Connections;
+use crate::copilot::{Copilot, CopilotError};
 use crate::events::{Event, Events, Subscription};
 use crate::files::Files;
 use crate::home::Home;
@@ -92,6 +93,8 @@ pub enum AgentError {
     #[error(transparent)]
     ChatGpt(#[from] ChatGptError),
     #[error(transparent)]
+    Copilot(#[from] CopilotError),
+    #[error(transparent)]
     Vault(#[from] VaultError),
 }
 
@@ -136,6 +139,7 @@ impl Agent {
         let providers = Providers::new(
             client.clone(),
             ChatGpt::new(home, client.clone(), chatgpt, events.clone()),
+            Copilot::new(home, client.clone(), events.clone()),
             Arc::new(Ollama::new(client.clone(), tasks.clone(), executor.clone())),
             home.config_path(),
             provider,
@@ -271,16 +275,29 @@ impl Agent {
     }
 
     /// What a minion's clients are told when they connect: this computer, how their calls are approved, how to work,
-    /// Kelpy's memory index and what was changed outside Kelpy.
-    pub async fn minion_guide(&self) -> String {
-        self.turns.minion_guide().await
+    /// Kelpy's memory index and what was changed outside Kelpy. Their conversations start with `modes`.
+    pub async fn minion_guide(&self, modes: Modes) -> String {
+        self.turns.minion_guide(modes).await
     }
 
     /// Opens the conversation where the calls of the minion client `client` show, as an answer each, with the modes
-    /// of a new conversation: the administrator changes them there, as in any other.
-    pub async fn minion_conversation(&self, client: &str) -> Result<Session, AgentError> {
-        self.create_session(Some(&format!("Minion: {client}")), Modes::default())
-            .await
+    /// the minion's administrator chose for new clients (`--minion-access`, `--minion-approval`); they change them
+    /// there afterwards, as in any other. A client never changes them.
+    pub async fn minion_conversation(
+        &self,
+        client: &str,
+        modes: Modes,
+    ) -> Result<Session, AgentError> {
+        let title = format!("Minion: {client}");
+        let client = client.to_owned();
+        let session = self
+            .store
+            .call(move |store| store.create_minion_session(&title, modes, &client))
+            .await?;
+        self.events.publish(Event::SessionCreated {
+            session: session.clone(),
+        });
+        Ok(session)
     }
 
     /// Carries out, for the minion client `client`, the call of the tool `name` with `arguments` (JSON), in its
@@ -386,6 +403,10 @@ impl Agent {
 
     pub fn chatgpt(&self) -> &ChatGpt {
         self.providers.chatgpt()
+    }
+
+    pub fn copilot(&self) -> &Copilot {
+        self.providers.copilot()
     }
 
     pub fn ollama(&self) -> &Arc<Ollama> {
@@ -2278,8 +2299,26 @@ mod tests {
         assert!(served("list_directory") && served("write_file") && served("remember"));
         assert!(!served("propose_plan"));
 
-        // A conversation like a new one: its modes are the administrator's to change.
-        let session = agent.minion_conversation("controller@pc").await.unwrap();
+        // Its modes are those chosen for new clients, then the administrator's to change.
+        let chosen = agent
+            .minion_conversation(
+                "trusted@pc",
+                Modes {
+                    access: Access::Full,
+                    approval: Approval::Auto,
+                    ..Modes::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (chosen.access, chosen.approval),
+            (Access::Full, Approval::Auto)
+        );
+        let session = agent
+            .minion_conversation("controller@pc", Modes::default())
+            .await
+            .unwrap();
         assert_eq!(session.title, "Minion: controller@pc");
         assert_eq!(
             (session.access, session.approval),
@@ -3123,6 +3162,81 @@ mod tests {
         let events = collect(agent.send(session.id, "B", ()).await.unwrap().started()).await;
         assert_eq!(done(&events).0.status, Status::Complete);
         assert_eq!(agent.messages(session.id).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_copilot_plan_is_saved_without_an_address_and_answers_once_signed_in() {
+        use crate::chatgpt::Lifetime;
+        use crate::copilot::tests::{fake_github, sign_in};
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::init(dir.path()).unwrap();
+        let server = fake_github(Some(28800)).await;
+        server.respond(
+            "POST /chat/completions",
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}
+
+             data: [DONE]
+
+"
+            .to_owned(),
+        );
+        let agent = Arc::new(
+            Agent::new(
+                &home,
+                Store::in_memory().unwrap(),
+                None,
+                Endpoints::default(),
+            )
+            .unwrap(),
+        );
+        agent
+            .copilot()
+            .use_endpoints(kelpy_providers::copilot::Endpoints {
+                site: server.url.clone(),
+                api: server.url.clone(),
+            });
+        let info = agent
+            .configure_provider(ProviderUpdate {
+                kind: Kind::Copilot,
+                model: "gpt-4.1".into(),
+                base_url: None,
+                service: Some("copilot".into()),
+                api_key: None,
+            })
+            .unwrap();
+        assert_eq!(info.needs, Some(Needed::SignIn));
+        let session = agent.create_session(None, Modes::default()).await.unwrap();
+        assert!(matches!(
+            agent.send(session.id, "Hi", ()).await,
+            Err(AgentError::Copilot(
+                crate::copilot::CopilotError::NotSignedIn
+            ))
+        ));
+
+        sign_in(agent.copilot(), Lifetime::Run).await.unwrap();
+        assert_eq!(agent.provider_info().needs, None);
+        // A model the plan lists with Chat Completions only.
+        server.respond(
+            "GET /models",
+            "200 OK",
+            serde_json::json!({ "data": [{ "id": "gpt-4.1", "model_picker_enabled": true,
+                "supported_endpoints": ["/chat/completions"] }] })
+            .to_string(),
+        );
+        let events = collect(agent.send(session.id, "Hi", ()).await.unwrap().started()).await;
+        assert_eq!(done(&events).0.content, "Done");
+        let inference = server
+            .requests()
+            .into_iter()
+            .find(|request| request.starts_with("POST /chat/completions"))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            inference.contains("authorization: bearer ghu_1"),
+            "{inference}"
+        );
+        assert!(inference.contains("x-initiator: user"), "{inference}");
     }
 
     #[tokio::test]
@@ -4124,8 +4238,13 @@ mod tests {
     async fn what_kelpys_own_command_changes_is_not_a_change_made_outside_kelpy() {
         let dir = tempfile::tempdir().unwrap();
         let (mine, theirs) = (dir.path().join("mine.conf"), dir.path().join("theirs.conf"));
+        let meanwhile = dir.path().join("meanwhile.conf");
         let server = model("Done.").await;
-        for (path, content) in [(&mine, "listen 80;\n"), (&theirs, "listen 90;\n")] {
+        for (path, content) in [
+            (&mine, "listen 80;\n"),
+            (&theirs, "listen 90;\n"),
+            (&meanwhile, "listen 70;\n"),
+        ] {
             let write = json!({ "reason": "Site", "path": path, "content": content });
             server.respond_once(CHAT, "200 OK", calling("write_file", &write));
         }
@@ -4149,13 +4268,14 @@ mod tests {
             .started();
         approve(&mut answer).await;
         approve(&mut answer).await;
+        approve(&mut answer).await;
         collect(answer).await;
 
         // Changed outside Kelpy before the command: still a difference after it.
         fs::write(&theirs, "listen 91;\n").unwrap();
         let command = json!({
             "reason": "Change the port",
-            "command": "echo changed > mine.conf",
+            "command": "echo changed > mine.conf; sleep 2",
             "directory": dir.path(),
         });
         server.respond_once(CHAT, "200 OK", calling("run_command", &command));
@@ -4164,7 +4284,16 @@ mod tests {
             .await
             .unwrap()
             .started();
-        let ran = approve(&mut answer).await;
+        let waiting = until(&mut answer, ActionState::Waiting).await;
+        agent
+            .decide(session.id, waiting.id, true, None, false)
+            .await
+            .unwrap();
+        // Changed outside Kelpy while the command runs, by something it does not name: not the command's.
+        until(&mut answer, ActionState::Running).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        fs::write(&meanwhile, "listen 71;\n").unwrap();
+        let ran = until(&mut answer, ActionState::Done).await;
         collect(answer).await;
         // PowerShell writes it as UTF-16.
         assert_ne!(fs::read(&mine).unwrap(), b"listen 80;\n");
@@ -4172,8 +4301,16 @@ mod tests {
         agent.check_server().await.unwrap();
         let differences = agent.differences().await.unwrap();
         // Kelpy may name the folder in its long form.
-        assert_eq!(differences.len(), 1, "{differences:?}");
-        assert!(differences[0].subject.ends_with("theirs.conf"));
+        let mut changed: Vec<_> = differences
+            .iter()
+            .map(|difference| difference.subject.rsplit(['/', '\\']).next().unwrap())
+            .collect();
+        changed.sort_unstable();
+        assert_eq!(
+            changed,
+            ["meanwhile.conf", "theirs.conf"],
+            "{differences:?}"
+        );
         // The command's change is recorded as left by it.
         let page = fs::read_to_string(dir.path().join("memory").join("server.md")).unwrap();
         assert!(page.contains("mine.conf"), "{page}");
@@ -4183,6 +4320,63 @@ mod tests {
             .find(|record| record.subject.ends_with("mine.conf"))
             .unwrap();
         assert_eq!(record.action_id, Some(ran.id));
+    }
+
+    #[tokio::test]
+    async fn a_command_that_only_reads_a_file_changed_outside_kelpy_leaves_the_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, during) = (
+            dir.path().join("before.conf"),
+            dir.path().join("during.conf"),
+        );
+        let server = model("Done.").await;
+        for (path, content) in [(&before, "listen 80;\n"), (&during, "listen 90;\n")] {
+            let write = json!({ "reason": "Site", "path": path, "content": content });
+            server.respond_once(CHAT, "200 OK", calling("write_file", &write));
+        }
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let session = agent
+            .create_session(None, full(Approval::Auto))
+            .await
+            .unwrap();
+        collect(
+            agent
+                .send(session.id, "Write them", ())
+                .await
+                .unwrap()
+                .started(),
+        )
+        .await;
+
+        // Changed outside Kelpy before the command, and while it runs; the command only reads them.
+        fs::write(&before, "listen 81;\n").unwrap();
+        let reader = if cfg!(windows) { "Get-Content" } else { "cat" };
+        let command = json!({
+            "reason": "Look at the sites",
+            "command": format!("{reader} before.conf; sleep 2; {reader} during.conf"),
+            "directory": dir.path(),
+        });
+        server.respond_once(CHAT, "200 OK", calling("run_command", &command));
+        let mut answer = agent
+            .send(session.id, "Show them", ())
+            .await
+            .unwrap()
+            .started();
+        until(&mut answer, ActionState::Running).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        fs::write(&during, "listen 91;\n").unwrap();
+        let ran = until(&mut answer, ActionState::Done).await;
+        collect(answer).await;
+        assert!(ran.output.contains("listen 91;"), "{}", ran.output);
+
+        agent.check_server().await.unwrap();
+        let differences = agent.differences().await.unwrap();
+        let mut changed: Vec<_> = differences
+            .iter()
+            .map(|difference| difference.subject.rsplit(['/', '\\']).next().unwrap())
+            .collect();
+        changed.sort_unstable();
+        assert_eq!(changed, ["before.conf", "during.conf"], "{differences:?}");
     }
 
     #[tokio::test]

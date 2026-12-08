@@ -25,10 +25,14 @@ pub fn request(
     api_key: Option<&str>,
     model: &str,
     chat: &ChatRequest<'_>,
+    max_output: Option<u64>,
 ) -> reqwest::RequestBuilder {
+    let max_tokens = max_output.map_or(MAX_TOKENS, |limit| {
+        MAX_TOKENS.min(u32::try_from(limit).unwrap_or(u32::MAX))
+    });
     let mut body = json!({
         "model": model,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens,
         "messages": messages(chat.messages),
         "stream": true,
     });
@@ -312,9 +316,16 @@ mod tests {
             messages: &messages,
             tools: &[],
         };
-        let built = request(&client, DEFAULT_BASE_URL, Some("key"), DEFAULT_MODEL, &chat)
-            .build()
-            .unwrap();
+        let built = request(
+            &client,
+            DEFAULT_BASE_URL,
+            Some("key"),
+            DEFAULT_MODEL,
+            &chat,
+            None,
+        )
+        .build()
+        .unwrap();
         assert_eq!(
             built.url().as_str(),
             "https://api.anthropic.com/v1/messages"
@@ -335,6 +346,7 @@ mod tests {
             Some("key"),
             DEFAULT_MODEL,
             &chat,
+            None,
         )
         .build()
         .unwrap();
@@ -372,9 +384,16 @@ mod tests {
             messages: &messages,
             tools: &tools,
         };
-        let built = request(&client, DEFAULT_BASE_URL, Some("key"), DEFAULT_MODEL, &chat)
-            .build()
-            .unwrap();
+        let built = request(
+            &client,
+            DEFAULT_BASE_URL,
+            Some("key"),
+            DEFAULT_MODEL,
+            &chat,
+            None,
+        )
+        .build()
+        .unwrap();
         let body: Value =
             serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body["tools"][0]["name"], "disk_usage");

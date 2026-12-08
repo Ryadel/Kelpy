@@ -6,13 +6,13 @@
 //! gone) stops on the minion as an answer stopped there would: an action waiting is not carried out, one running is
 //! stopped.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kelpy_common::lock;
-use kelpy_core::agent::{Agent, AgentError};
-use kelpy_core::storage::{Action, Approval, StoreError};
+use kelpy_core::agent::{Agent, AgentError, Modes};
+use kelpy_core::storage::{Action, StoreError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
     DiscoverResult, ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema,
@@ -45,9 +45,9 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 /// The name of the question in a call's `input_required`.
 const QUESTION: &str = "approval";
 
-/// The answers offered.
+/// The answers offered. A client approves or denies one call; it never changes its conversation's Approval mode:
+/// Auto is granted on the minion, by its administrator.
 const APPROVE: &str = "approve";
-const APPROVE_AUTO: &str = "approve_auto";
 const DENY: &str = "deny";
 
 /// A call whose question went back to the client: its result, once it has one.
@@ -71,6 +71,9 @@ pub struct Handler {
     pub agent: Arc<Agent>,
     /// Seals the tickets, with a key of this start.
     pub seal: Arc<RequestStateCodec>,
+    /// What a new client's conversation starts with: the System access and Approval mode chosen for new
+    /// clients, changed by the administrator while the minion serves.
+    pub modes: Arc<Mutex<Modes>>,
 }
 
 impl ServerHandler for Handler {
@@ -91,7 +94,7 @@ impl ServerHandler for Handler {
     ) -> Result<InitializeResult, McpError> {
         context.peer.set_peer_info(request.clone());
         let mut result = self.negotiate_initialize(&request)?;
-        result.instructions = Some(self.agent.minion_guide().await);
+        result.instructions = Some(self.agent.minion_guide(self.modes()).await);
         Ok(result)
     }
 
@@ -101,7 +104,7 @@ impl ServerHandler for Handler {
         _context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, McpError> {
         let mut info = self.get_info();
-        info.instructions = Some(self.agent.minion_guide().await);
+        info.instructions = Some(self.agent.minion_guide(self.modes()).await);
         Ok(DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             info,
@@ -150,8 +153,9 @@ impl ServerHandler for Handler {
             .arguments
             .map(|arguments| serde_json::Value::Object(arguments).to_string())
             .unwrap_or_else(|| "{}".to_owned());
-        // Dropped with this request, the guard stops the call: the client gave it up.
-        let stop = CancellationToken::new();
+        // Dropped with this request, the guard stops the call: the client gave it up. Revoked, the client's calls
+        // stop too.
+        let stop = client.call_stop();
         let giving_up = stop.clone().drop_guard();
         let (mut result, waited) = self.start(
             Arc::clone(&client),
@@ -213,6 +217,11 @@ impl ServerHandler for Handler {
 }
 
 impl Handler {
+    /// What a new client's conversation starts with, now.
+    fn modes(&self) -> Modes {
+        *lock(&self.modes)
+    }
+
     /// Starts a call of `client` in its conversation, one at a time, made at its first call and again if it was
     /// deleted on the minion. It runs on whether or not the request waits for it: returns its result and, should it
     /// wait for approval, its action.
@@ -226,22 +235,28 @@ impl Handler {
         let (give_result, result) = oneshot::channel();
         let (tell, waited) = oneshot::channel();
         let agent = Arc::clone(&self.agent);
+        let modes = self.modes();
         tokio::spawn(async move {
-            // Given up while an earlier call of the client runs: never started.
-            let mut conversation = tokio::select! {
-                conversation = Arc::clone(&client.conversation).lock_owned() => conversation,
-                () = stop.cancelled() => {
-                    let _ = give_result.send(given_up());
-                    return;
-                }
+            // Given up, or the client revoked, while an earlier call of the client runs: never started.
+            let conversation = tokio::select! {
+                biased;
+                () = stop.cancelled() => None,
+                conversation = Arc::clone(&client.conversation).lock_owned() => Some(conversation),
+            };
+            let Some(mut conversation) = conversation.filter(|_| !stop.is_cancelled()) else {
+                let _ = give_result.send(given_up());
+                return;
             };
             let mut tell = Some(tell);
             let mut ended = None;
             for attempt in 0..2 {
                 let session_id = match *conversation {
                     Some(id) => id,
-                    None => match agent.minion_conversation(&client.label).await {
-                        Ok(session) => *conversation.insert(session.id),
+                    None => match agent.minion_conversation(&client.label, modes).await {
+                        Ok(session) => {
+                            client.attach(session.id);
+                            *conversation.insert(session.id)
+                        }
                         Err(error) => {
                             ended = Some(failed(&error));
                             break;
@@ -401,16 +416,13 @@ impl Handler {
         self.decide_ids(action.session_id, action.id, decided).await;
     }
 
-    /// Gives the client's decision on the waiting action. Decided on the minion already, it is not needed.
+    /// Gives the client's decision on the waiting action, that action alone: the conversation's modes stay as the
+    /// minion's administrator set them. Decided on the minion already, it is not needed.
     async fn decide_ids(&self, session_id: i64, action_id: i64, decided: Decision) {
-        let (approve, switch_to) = match decided {
-            Decision::Approve => (true, None),
-            Decision::ApproveAuto => (true, Some(Approval::Auto)),
-            Decision::Deny => (false, None),
-        };
+        let approve = decided == Decision::Approve;
         let _ = self
             .agent
-            .decide(session_id, action_id, approve, switch_to, false)
+            .decide(session_id, action_id, approve, None, false)
             .await;
     }
 }
@@ -418,8 +430,6 @@ impl Handler {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decision {
     Approve,
-    /// Approve, and switch the conversation to the Approval mode Auto.
-    ApproveAuto,
     Deny,
 }
 
@@ -430,7 +440,6 @@ fn decision(action: ElicitationAction, content: Option<&serde_json::Value>) -> D
         .and_then(serde_json::Value::as_str);
     match (action, chosen) {
         (ElicitationAction::Accept, Some(APPROVE)) => Decision::Approve,
-        (ElicitationAction::Accept, Some(APPROVE_AUTO)) => Decision::ApproveAuto,
         _ => Decision::Deny,
     }
 }
@@ -472,12 +481,8 @@ fn question(client: &Client, action: &Action) -> ElicitRequestParams {
     if let Some(risk) = &action.risk {
         message.push_str(&format!("\n\nRisk: {risk}"));
     }
-    let choices = EnumSchema::builder(vec![APPROVE.into(), APPROVE_AUTO.into(), DENY.into()])
-        .enum_titles(vec![
-            "Approve".into(),
-            "Approve, and switch this conversation to Auto (only risky changes ask)".into(),
-            "Deny".into(),
-        ])
+    let choices = EnumSchema::builder(vec![APPROVE.into(), DENY.into()])
+        .enum_titles(vec!["Approve".into(), "Deny".into()])
         .map(|choices| choices.title("Decision").build())
         .unwrap_or_else(|_| EnumSchema::builder(vec![APPROVE.into(), DENY.into()]).build());
     let schema = ElicitationSchema::builder()
