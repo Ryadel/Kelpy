@@ -735,7 +735,7 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
         &wide,
         &[
             " MINION ",
-            "web-01 serves its tools to the clients you allow",
+            "Clients you allow can work on web-01 using Kelpy",
             "Minion mode uses no AI model and consumes no tokens: each client's own model decides what to do.",
             "Connect",
             "https://web-01:7439/mcp",
@@ -745,9 +745,9 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
             "claude-code/2.1.290",
             "Full · Auto",
             "Activity",
-            "systemctl reload nginx",
+            "systemctl reload ng",
             "✓ 0.4 s",
-            "↳ Reload nginx so that the blog's new server block applies",
+            "↳ Reload nginx so that the blog's new server block",
             "◌ waiting",
             "◆ claude-code: rm -rf /var/www/old-blog · it deletes files",
             "Ctrl+Y approve · Ctrl+N deny",
@@ -757,6 +757,20 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
             "Why: Remove the old blog's files",
             "$ rm -rf /var/www/old-blog",
             "! it deletes files",
+        ],
+    );
+    // Each call shows its date, and its time under it beside the reason.
+    let reload = app.activity[1].created_at;
+    let at = chrono::DateTime::from_timestamp(reload, 0)
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    let date = at.format("%b %-d %Y").to_string();
+    let time = at.format("%H:%M:%S").to_string();
+    shows(
+        &wide,
+        &[
+            format!("{date:<12}claude-code").as_str(),
+            format!("{time}    ↳ Reload nginx").as_str(),
         ],
     );
     // The band is violet; the rest keeps the terminal's background.

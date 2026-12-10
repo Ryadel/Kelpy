@@ -63,7 +63,7 @@
     try {
       return new URL(minion.urls[0] ?? '').hostname;
     } catch {
-      return 'This computer';
+      return 'this computer';
     }
   });
   const minutesLeft = $derived(
@@ -186,6 +186,11 @@
     return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
+  /** The date of a call, above its time in the activity: Minion mode can stay on for days. */
+  function day(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' });
+  }
+
   /**
    * What a call does, in one line: the command a client wrote, or what Kelpy's own tool changes or reads (the
    * scripts behind its inspections say little).
@@ -220,9 +225,16 @@
 
 <div class="minion-console flex h-dvh flex-col">
   <header class="minion-top flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
-    <span class="text-lg font-bold tracking-tight">kelpy<span class="text-[#5fdde5]">_</span></span>
+    <span class="flex shrink-0 items-center gap-2 text-[17px] font-semibold tracking-tight">
+      <!-- The mark as in the conversations' sidebar; on the dark theme the same glow lifts it from the bar. -->
+      <span class="relative inline-grid size-7 shrink-0 place-items-center">
+        <span class="mark-glow -inset-3" aria-hidden="true"></span>
+        <img src="/brand/kelpy-light.svg" alt="" width="28" height="28" class="relative size-7 object-contain" />
+      </span>
+      Kelpy
+    </span>
     <span class="minion-pill">MINION</span>
-    <span class="min-w-0 truncate text-sm">{host} serves its tools to the clients you allow</span>
+    <span class="min-w-0 truncate text-sm">Clients you allow can work on {host} using Kelpy</span>
     <span class="ml-auto text-xs opacity-80">
       since {time(minion.since).slice(0, 5)}{minutesLeft !== null
         ? ` · closes after ${Math.round((minion.idle_close ?? 0) / 60)} min without calls (${minutesLeft} min left)`
@@ -236,14 +248,18 @@
     call goes through this computer's access and approvals, its Command log and its records.
   </p>
 
-  <div class="min-h-0 flex-1 overflow-y-auto">
+  <!--
+    Wide, the page does not scroll: each column scrolls by itself if it must, and the Activity fills what is left of
+    the right one with a scrollbar of its own. Narrow, the page scrolls and the Activity keeps a fixed height.
+  -->
+  <div class="min-h-0 flex-1 overflow-y-auto lg:flex lg:flex-col lg:overflow-hidden">
     {#if error}
-      <div class="px-4 pt-4">
+      <div class="shrink-0 px-4 pt-4">
         <Alert.Root variant="destructive"><Alert.Description>{error}</Alert.Description></Alert.Root>
       </div>
     {/if}
-    <div class="grid gap-4 p-4 lg:grid-cols-[24rem_1fr]">
-      <div class="grid content-start gap-4">
+    <div class="grid gap-4 p-4 lg:min-h-0 lg:flex-1 lg:grid-cols-[24rem_1fr] lg:grid-rows-[minmax(0,1fr)]">
+      <div class="grid content-start gap-4 lg:min-h-0 lg:overflow-y-auto">
         <section class="minion-card">
           <h2 class="minion-heading">Connect</h2>
           <MinionConnect {minion} {onChanged} onError={(failure) => (error = failure)} />
@@ -266,10 +282,10 @@
         </section>
       </div>
 
-      <div class="grid min-w-0 content-start gap-4">
+      <div class="flex min-w-0 flex-col gap-4 lg:min-h-0 lg:overflow-y-auto">
         {#each waiting as call (call.action.id)}
           {@const session = sessionById(call.action.session_id)}
-          <section class="minion-ask grid gap-2" aria-live="polite">
+          <section class="minion-ask grid shrink-0 gap-2" aria-live="polite">
             <p class="text-xs text-amber-800 dark:text-amber-200">
               Asked on the client too, when it can ask its user: the first answer counts.
             </p>
@@ -286,7 +302,7 @@
           </section>
         {/each}
 
-        <section class="minion-card">
+        <section class="minion-card shrink-0">
           <h2 class="minion-heading">
             Clients
             <span class="minion-hint font-normal">{open.length} connected{asking.length > 0 ? ` · ${asking.length} asking` : ''}</span>
@@ -352,22 +368,25 @@
           </div>
         </section>
 
-        <section class="minion-card">
-          <h2 class="minion-heading">
+        <!-- At least 16rem tall: with many calls waiting above, the column scrolls instead of squeezing it. -->
+        <section class="minion-card flex flex-col lg:min-h-64 lg:flex-1">
+          <h2 class="minion-heading shrink-0">
             Activity <span class="minion-hint font-normal">every call, live; the Command log of each conversation has the details</span>
           </h2>
           {#if calls.length === 0}
             <p class="minion-hint">No calls yet.</p>
           {/if}
-          <ol class="grid">
+          <ol class="minion-calls grid max-h-[60dvh] min-h-0 content-start overflow-y-auto lg:max-h-none lg:flex-1">
             {#each latest as call (call.action.id)}
               {@const result = outcome(call.action)}
               <li class="minion-call">
-                <span class="minion-time">{time(call.action.created_at)}</span>
+                <span class="minion-time">{day(call.action.created_at)}</span>
                 <span class="minion-client truncate" title={call.client}>{shortName(call.client)}</span>
                 <span class="minion-tool">{call.action.tool}</span>
                 <span class="minion-what truncate" title={what(call.action)}>{what(call.action)}</span>
                 <span class={`minion-result minion-${result.tone}`}>{result.text}</span>
+                <!-- The time under the date, the reason beside it, as in the terminal's console. -->
+                <span class="minion-time">{time(call.action.created_at)}</span>
                 {#if call.action.reason}<span class="minion-why minion-reason">{call.action.reason}</span>{/if}
               </li>
             {/each}
@@ -463,9 +482,14 @@
     font-size: 0.875rem;
   }
 
+  /* The Activity's own scrollbar: its room kept, so the rows do not shift when it appears. */
+  .minion-calls {
+    scrollbar-gutter: stable;
+  }
+
   .minion-call {
     display: grid;
-    grid-template-columns: 4.75rem 8rem 8rem minmax(0, 1fr) auto;
+    grid-template-columns: 5.25rem 8rem 8rem minmax(0, 1fr) auto;
     align-items: baseline;
     gap: 0.25rem 0.75rem;
     border-top: 1px solid var(--color-border);
@@ -553,7 +577,7 @@
     }
 
     .minion-call {
-      grid-template-columns: 4.75rem minmax(0, 1fr) auto;
+      grid-template-columns: 5.25rem minmax(0, 1fr) auto;
     }
 
     .minion-client,

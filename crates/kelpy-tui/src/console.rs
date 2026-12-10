@@ -26,7 +26,8 @@ const TALL: u16 = 16;
 /// What Minion mode is, under the band.
 const WHAT: &str = " Minion mode uses no AI model and consumes no tokens: each client's own model decides what to do.";
 /// The columns of a call: its time, its client, its tool.
-const TIME: usize = 9;
+/// A call's date (`Dec 10 2026`), its time under it, and a space.
+const TIME: usize = 12;
 const CLIENT: usize = 12;
 const TOOL: usize = 15;
 /// Under this many columns, the calls show without their tool.
@@ -104,7 +105,14 @@ fn band(app: &App, minion: &Minion, theme: Theme, width: u16) -> Line<'static> {
             .idle_close
             .map(|idle| format!(" · closes after {} without calls", span_of(idle)));
         (
-            format!("{server} serves its tools to the clients you allow"),
+            format!(
+                "Clients you allow can work on {} using Kelpy",
+                if app.banner.server.is_empty() {
+                    "this computer"
+                } else {
+                    &server
+                }
+            ),
             [since, idle].into_iter().flatten().collect::<String>(),
         )
     } else {
@@ -480,7 +488,8 @@ fn minion_asking(app: &App) -> usize {
         .count()
 }
 
-/// The clients' calls, newest first, each with its reason under it, in at most `room` rows `width` wide.
+/// The clients' calls, newest first, each on two rows (its date, then its time with its reason), in at most `room`
+/// rows `width` wide.
 fn activity_lines(app: &App, theme: Theme, width: usize, room: usize) -> Vec<Line<'static>> {
     let dim = Style::new().fg(theme.dim());
     let mut lines = Vec::new();
@@ -493,7 +502,7 @@ fn activity_lines(app: &App, theme: Theme, width: usize, room: usize) -> Vec<Lin
         let tool = if width >= WITH_TOOL { TOOL } else { 0 };
         let room_for_what = width.saturating_sub(TIME + CLIENT + tool + 2 + result.width());
         lines.push(Line::from(vec![
-            Span::styled(cell(&clock(action.created_at, "%H:%M:%S"), TIME), dim),
+            Span::styled(cell(&clock(action.created_at, "%b %-d %Y"), TIME), dim),
             Span::styled(cell(client, CLIENT), Style::new().fg(theme.minion())),
             Span::styled(cell(&action.tool, tool), Style::new().fg(theme.text())),
             Span::styled(
@@ -503,14 +512,19 @@ fn activity_lines(app: &App, theme: Theme, width: usize, room: usize) -> Vec<Lin
             Span::raw("  "),
             Span::styled(result, style),
         ]));
-        if !action.reason.is_empty() && lines.len() < room {
-            lines.push(Line::from(vec![
-                Span::raw(" ".repeat(TIME)),
-                Span::styled(
+        // The time under the date, as in the Web UI; the reason beside it.
+        if lines.len() < room {
+            let mut under = vec![Span::styled(
+                cell(&clock(action.created_at, "%H:%M:%S"), TIME),
+                dim,
+            )];
+            if !action.reason.is_empty() {
+                under.push(Span::styled(
                     cut(&format!("↳ {}", action.reason), width.saturating_sub(TIME)),
                     dim.italic(),
-                ),
-            ]));
+                ));
+            }
+            lines.push(Line::from(under));
         }
     }
     if lines.is_empty() && room > 0 {
