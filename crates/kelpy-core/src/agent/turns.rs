@@ -136,6 +136,8 @@ one a call, never a secret.";
 /// conversation starts with (see [`minion_approvals`]).
 const MINION_APPROVALS: &str = "A call that needs approval waits for the administrator at this computer and, when \
 your client can ask its user, for your user too: the first answer counts. It may wait minutes: do not call it again \
+meanwhile. A call not finished within about 20 seconds, waiting or running, answers \"Not finished yet\" with a \
+ticket: call `await_call` with it, again with each new ticket, until it gives the call's result; the call goes on \
 meanwhile. If a call is denied, do not ask for it again unless told to. Every tool takes a `reason`, one short \
 sentence in the user's language, read before approving. There are no plans here: each change is approved on its own, \
 and one call runs at a time.";

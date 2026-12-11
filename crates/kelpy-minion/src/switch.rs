@@ -129,6 +129,7 @@ impl Switch {
                 connections: Arc::clone(options.agent.connections()),
                 idle,
                 busy: Arc::clone(&options.busy),
+                hold: crate::HOLD,
             })
             .await?,
         );

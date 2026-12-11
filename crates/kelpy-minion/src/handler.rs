@@ -2,9 +2,11 @@
 //! under the same rules as the model's own calls. An action that waits for approval is asked about on the minion
 //! and, when the client can ask its user (elicitation), there too: the first answer counts. With protocol 2026-07-28
 //! the question goes back as the call's result (`input_required`), and the client calls again with the answer;
-//! before it, the minion asks the client while the call waits. A call the client gives up (cancelled, or its request
-//! gone) stops on the minion as an answer stopped there would: an action waiting is not carried out, one running is
-//! stopped.
+//! before it, the minion asks the client while the call waits. A call not finished within the hold ([`crate::HOLD`]),
+//! waiting for approval or running, answers "not finished yet" with a ticket, and goes on: the client gets its result
+//! with `await_call`, so that a client giving calls up after its own timeout loses none, and a late approval still
+//! counts. A call the client gives up before that (cancelled, as with Esc, or its request gone) stops on the minion
+//! as an answer stopped there would: an action waiting is not carried out, one running is stopped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +26,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::clients::Client;
@@ -36,7 +38,11 @@ logs, network, and changes to them). Each call is carried out by Kelpy on this c
 there in a conversation of this client, whose modes the person at this computer sets: a call may wait for their \
 approval, or yours when your client can ask you. Give each call a short reason: it is read before approving. Kelpy's \
 memory of this computer: read_memory with page MEMORY lists its pages (server is what Kelpy changed here); remember \
-adds a fact, signed with this client's name.";
+adds a fact, signed with this client's name. A call not finished within about 20 seconds answers \"Not finished yet\" \
+with a ticket: call await_call with it until it gives the call's result, and never make the call again.";
+
+/// The tool a client gets the result of a call not finished yet with, by its ticket.
+const AWAIT_CALL: &str = "await_call";
 
 /// How long the answer to a question sent back with `input_required` is awaited: as long as the approval itself.
 const ANSWER_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -50,13 +56,20 @@ const QUESTION: &str = "approval";
 const APPROVE: &str = "approve";
 const DENY: &str = "deny";
 
-/// A call whose question went back to the client: its result, once it has one.
+/// A call whose request answered before it ended (its question went back to the client, or the hold ran out): its
+/// result, once it has one.
 pub struct Pending {
+    /// When the client last asked about it: kept a while after.
     since: Instant,
-    result: oneshot::Receiver<CallToolResult>,
-    /// Stops the call, should the client give it up.
+    result: Outcome,
+    /// Stops the call, should the client give it up while it answers the question.
     stop: CancellationToken,
+    /// It waited for approval.
+    waited: bool,
 }
+
+/// A call's result: `None` until it ends. Each request that waits for it reads it, and none takes it from another.
+type Outcome = watch::Receiver<Option<CallToolResult>>;
 
 /// What the client sends back with its answer: which call, sealed by the minion.
 #[derive(Serialize, Deserialize)]
@@ -64,6 +77,12 @@ struct Ticket {
     pending: u64,
     session_id: i64,
     action_id: i64,
+}
+
+/// What a call not finished yet gives back, for `await_call`: which call, sealed by the minion.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    held: u64,
 }
 
 #[derive(Clone)]
@@ -74,6 +93,8 @@ pub struct Handler {
     /// What a new client's conversation starts with: the System access and Approval mode chosen for new
     /// clients, changed by the administrator while the minion serves.
     pub modes: Arc<Mutex<Modes>>,
+    /// How long a call keeps its request before it answers that it is not finished yet ([`crate::HOLD`]).
+    pub hold: Duration,
 }
 
 impl ServerHandler for Handler {
@@ -116,7 +137,7 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self
+        let mut tools: Vec<Tool> = self
             .agent
             .minion_tools()
             .into_iter()
@@ -128,6 +149,7 @@ impl ServerHandler for Handler {
                 Tool::new(tool.name, tool.description, Arc::new(schema))
             })
             .collect();
+        tools.push(await_call_tool());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -149,6 +171,12 @@ impl ServerHandler for Handler {
                 .and_then(|responses| responses.get(QUESTION));
             return Ok(self.resume(&client, state, answer, &context).await.into());
         }
+        if request.name == AWAIT_CALL {
+            return Ok(self
+                .await_call(&client, request.arguments.as_ref(), &context)
+                .await
+                .into());
+        }
         let arguments = request
             .arguments
             .map(|arguments| serde_json::Value::Object(arguments).to_string())
@@ -169,22 +197,22 @@ impl ServerHandler for Handler {
         let asks = context.client_capabilities().as_ref().is_some_and(elicits);
         let progress = Progress::new(&context);
         let mut waited = Some(waited);
-        // The question to the client, once the action waits; and the decision it brought.
-        let mut asking: Option<std::pin::Pin<Box<dyn Future<Output = Option<Decision>> + Send>>> =
-            None;
-        let mut waiting: Option<Action> = None;
+        let mut waiting = false;
+        let held = tokio::time::sleep(self.hold);
+        tokio::pin!(held);
         let mut tick = tokio::time::interval(PROGRESS_EVERY);
         tick.tick().await;
         loop {
             tokio::select! {
-                ended = &mut result => {
+                ended = outcome(&mut result) => {
                     giving_up.disarm();
-                    return Ok(ended.unwrap_or_else(|_| not_carried_out()).into());
+                    return Ok(ended.into());
                 }
                 () = context.ct.cancelled() => return Ok(given_up().into()),
                 action = async { waited.as_mut().expect("guarded").await }, if waited.is_some() => {
                     waited = None;
                     let Ok(action) = action else { continue };
+                    waiting = true;
                     if !asks {
                         // Approved or not on the minion only.
                         continue;
@@ -193,22 +221,11 @@ impl ServerHandler for Handler {
                         // The call goes on while the client answers, and stops if it gives the answer up.
                         return Ok(self.question(&client, &action, result, giving_up.disarm()));
                     }
-                    let peer = context.peer.clone();
-                    let params = question(&client, &action);
-                    asking = Some(Box::pin(async move {
-                        match peer.create_elicitation_with_timeout(params, Some(ANSWER_WAIT)).await {
-                            Ok(answer) => Some(decision(answer.action, answer.content.as_ref())),
-                            // Not asked, or no answer: the minion decides.
-                            Err(_) => None,
-                        }
-                    }));
-                    waiting = Some(action);
+                    self.ask(&context, &client, action, result.clone());
                 }
-                decided = async { asking.as_mut().expect("guarded").await }, if asking.is_some() => {
-                    asking = None;
-                    if let (Some(decided), Some(action)) = (decided, waiting.take()) {
-                        self.decide(&action, decided).await;
-                    }
+                // Not finished in time: the call goes on, and the client awaits it with the ticket.
+                () = &mut held => {
+                    return Ok(self.hold(&client, result, giving_up.disarm(), waiting).into());
                 }
                 _ = tick.tick() => progress.tell().await,
             }
@@ -231,8 +248,8 @@ impl Handler {
         name: String,
         arguments: String,
         stop: CancellationToken,
-    ) -> (oneshot::Receiver<CallToolResult>, oneshot::Receiver<Action>) {
-        let (give_result, result) = oneshot::channel();
+    ) -> (Outcome, oneshot::Receiver<Action>) {
+        let (give_result, result) = watch::channel(None);
         let (tell, waited) = oneshot::channel();
         let agent = Arc::clone(&self.agent);
         let modes = self.modes();
@@ -244,7 +261,7 @@ impl Handler {
                 conversation = Arc::clone(&client.conversation).lock_owned() => Some(conversation),
             };
             let Some(mut conversation) = conversation.filter(|_| !stop.is_cancelled()) else {
-                let _ = give_result.send(given_up());
+                give_result.send_replace(Some(given_up()));
                 return;
             };
             let mut tell = Some(tell);
@@ -314,7 +331,7 @@ impl Handler {
                 }
             }
             drop(conversation);
-            let _ = give_result.send(ended.unwrap_or_else(not_carried_out));
+            give_result.send_replace(Some(ended.unwrap_or_else(not_carried_out)));
         });
         (result, waited)
     }
@@ -325,11 +342,10 @@ impl Handler {
         &self,
         client: &Client,
         action: &Action,
-        result: oneshot::Receiver<CallToolResult>,
+        result: Outcome,
         stop: CancellationToken,
     ) -> CallToolResponse {
-        static PENDING: AtomicU64 = AtomicU64::new(0);
-        let pending = PENDING.fetch_add(1, Ordering::Relaxed) + 1;
+        let pending = next_pending();
         let ticket = Ticket {
             pending,
             session_id: action.session_id,
@@ -344,19 +360,16 @@ impl Handler {
             )])
             .into();
         };
-        {
-            let mut pending_calls = lock(&client.pending);
-            pending_calls
-                .retain(|_, pending: &mut Pending| pending.since.elapsed() < ANSWER_WAIT * 2);
-            pending_calls.insert(
-                pending,
-                Pending {
-                    since: Instant::now(),
-                    result,
-                    stop,
-                },
-            );
-        }
+        remember(
+            client,
+            pending,
+            Pending {
+                since: Instant::now(),
+                result,
+                stop,
+                waited: true,
+            },
+        );
         let mut questions = InputRequests::new();
         questions.insert(
             QUESTION.to_owned(),
@@ -389,7 +402,7 @@ impl Handler {
         let answered = answer.and_then(|answer| {
             let action =
                 serde_json::from_value::<ElicitationAction>(answer.get("action")?.clone()).ok()?;
-            Some(decision(action, answer.get("content")))
+            decision(action, answer.get("content"))
         });
         if let Some(decided) = answered {
             self.decide_ids(ticket.session_id, ticket.action_id, decided)
@@ -398,17 +411,145 @@ impl Handler {
         let progress = Progress::new(context);
         let giving_up = pending.stop.drop_guard();
         let mut result = pending.result;
+        let held = tokio::time::sleep(self.hold);
+        tokio::pin!(held);
         let mut tick = tokio::time::interval(PROGRESS_EVERY);
         tick.tick().await;
         loop {
             tokio::select! {
-                ended = &mut result => {
+                ended = outcome(&mut result) => {
                     giving_up.disarm();
-                    return ended.unwrap_or_else(|_| not_carried_out());
+                    return ended;
                 }
                 () = context.ct.cancelled() => return given_up(),
+                () = &mut held => return self.hold(client, result, giving_up.disarm(), true),
                 _ = tick.tick() => progress.tell().await,
             }
+        }
+    }
+
+    /// Asks the client's user about the waiting `action`, in a task of its own: the question outlives the call's
+    /// request, should the hold run out first, and ends with the call (decided on the minion, or stopped).
+    fn ask(
+        &self,
+        context: &RequestContext<RoleServer>,
+        client: &Client,
+        action: Action,
+        mut result: Outcome,
+    ) {
+        let peer = context.peer.clone();
+        let params = question(client, &action);
+        let handler = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                answer = peer.create_elicitation_with_timeout(params, Some(ANSWER_WAIT)) => {
+                    // Not asked, no answer, or the question dismissed: the minion decides.
+                    if let Some(decided) = answer
+                        .ok()
+                        .and_then(|answer| decision(answer.action, answer.content.as_ref()))
+                    {
+                        handler.decide(&action, decided).await;
+                    }
+                }
+                _ = outcome(&mut result) => {}
+            }
+        });
+    }
+
+    /// Answers that the call is not finished yet, keeping its `result` for `await_call`: from now on it goes on
+    /// whatever the client does, but for its disconnection (`stop` is no longer tied to a request).
+    fn hold(
+        &self,
+        client: &Client,
+        result: Outcome,
+        stop: CancellationToken,
+        waited: bool,
+    ) -> CallToolResult {
+        let held = next_pending();
+        let Some(ticket) = self.ticket(client, held) else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "the call is not finished, and no ticket could be made to await it: it goes on on the minion, \
+                 where its result shows",
+            )]);
+        };
+        remember(
+            client,
+            held,
+            Pending {
+                since: Instant::now(),
+                result,
+                stop,
+                waited,
+            },
+        );
+        not_finished(&ticket, waited, self.hold)
+    }
+
+    /// A ticket for the call `held` of `client`, sealed: good for [`ANSWER_WAIT`], and a new one at each wait.
+    fn ticket(&self, client: &Client, held: u64) -> Option<String> {
+        let options = SealOptions::new()
+            .associated_data(client.label.as_bytes())
+            .ttl(ANSWER_WAIT);
+        self.seal.seal_json_with(&Held { held }, &options).ok()
+    }
+
+    /// `await_call`: the result of the client's call whose ticket it gives, awaited for the hold; not finished by
+    /// then, a new ticket. Giving this request up stops nothing.
+    async fn await_call(
+        &self,
+        client: &Client,
+        arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let Some(ticket) = arguments
+            .and_then(|arguments| arguments.get("ticket"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "{AWAIT_CALL} takes the ticket a call answered with when it was not finished yet"
+            ))]);
+        };
+        let Ok(Held { held }) = self
+            .seal
+            .open_json_with::<Held>(ticket.trim(), client.label.as_bytes())
+        else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "this ticket is not for a call of this client, or it is too old: the call's result shows on the \
+                 minion, in this client's conversation",
+            )]);
+        };
+        let found = lock(&client.pending).get_mut(&held).map(|pending| {
+            pending.since = Instant::now();
+            (pending.result.clone(), pending.waited)
+        });
+        let Some((mut result, waited)) = found else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "this call's result was given already, or kept too long: it shows on the minion, in this client's \
+                 conversation",
+            )]);
+        };
+        let progress = Progress::new(context);
+        let held_for = tokio::time::sleep(self.hold);
+        tokio::pin!(held_for);
+        let mut tick = tokio::time::interval(PROGRESS_EVERY);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                ended = outcome(&mut result) => {
+                    lock(&client.pending).remove(&held);
+                    return ended;
+                }
+                () = context.ct.cancelled() => break,
+                () = &mut held_for => break,
+                _ = tick.tick() => progress.tell().await,
+            }
+        }
+        match self.ticket(client, held) {
+            Some(ticket) => not_finished(&ticket, waited, self.hold),
+            None => CallToolResult::error(vec![ContentBlock::text(
+                "the call is not finished, and no new ticket could be made: it goes on on the minion, where its \
+                 result shows",
+            )]),
         }
     }
 
@@ -433,15 +574,82 @@ enum Decision {
     Deny,
 }
 
-/// The decision in an answer: anything but an approval accepted denies.
-fn decision(action: ElicitationAction, content: Option<&serde_json::Value>) -> Decision {
+/// The decision in an answer: an approval accepted approves; anything else accepted, or the question declined,
+/// denies. The question dismissed (cancel) decides nothing: the action still waits on the minion, as it may when the
+/// client closes a question whose call answered meanwhile.
+fn decision(action: ElicitationAction, content: Option<&serde_json::Value>) -> Option<Decision> {
     let chosen = content
         .and_then(|content| content.get("decision"))
         .and_then(serde_json::Value::as_str);
     match (action, chosen) {
-        (ElicitationAction::Accept, Some(APPROVE)) => Decision::Approve,
-        _ => Decision::Deny,
+        (ElicitationAction::Accept, Some(APPROVE)) => Some(Decision::Approve),
+        (ElicitationAction::Cancel, _) => None,
+        _ => Some(Decision::Deny),
     }
+}
+
+/// A number for a call whose request answered before it ended.
+fn next_pending() -> u64 {
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    PENDING.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Keeps `pending` as the call `number` of `client`, forgetting those nobody asked about for long.
+fn remember(client: &Client, number: u64, pending: Pending) {
+    let mut pending_calls = lock(&client.pending);
+    pending_calls.retain(|_, pending: &mut Pending| pending.since.elapsed() < ANSWER_WAIT * 2);
+    pending_calls.insert(number, pending);
+}
+
+/// The call's result, once it has one.
+async fn outcome(result: &mut Outcome) -> CallToolResult {
+    match result.wait_for(Option::is_some).await {
+        Ok(ended) => ended.clone().unwrap_or_else(not_carried_out),
+        Err(_) => not_carried_out(),
+    }
+}
+
+/// What a call not finished within the hold answers: where it is, and the ticket to await it with.
+fn not_finished(ticket: &str, waited: bool, hold: Duration) -> CallToolResult {
+    let state = if waited {
+        format!(
+            "It waits for approval on {} (in Kelpy there, or from your user if they were asked), or was approved \
+             and runs.",
+            host()
+        )
+    } else {
+        format!("It still runs on {}.", host())
+    };
+    CallToolResult::success(vec![ContentBlock::text(format!(
+        "Not finished yet. {state} Do not make the call again: call {AWAIT_CALL} with this ticket to wait for its \
+         result (up to {} s each time; call it again for as long as it answers \"Not finished yet\").\n\nticket: \
+         {ticket}",
+        hold.as_secs().max(1)
+    ))])
+}
+
+/// `await_call`, as clients see it.
+fn await_call_tool() -> Tool {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "ticket": {
+                "type": "string",
+                "description": "The ticket the call answered with."
+            }
+        },
+        "required": ["ticket"]
+    });
+    let serde_json::Value::Object(schema) = schema else {
+        unreachable!("an object")
+    };
+    Tool::new(
+        AWAIT_CALL,
+        "Waits for the result of one of your calls that answered \"Not finished yet\" (it waits for approval on \
+         this computer, or still runs), given the ticket it answered with. Returns the call's result, or \"Not \
+         finished yet\" again with a new ticket: call again with that one. Never make the call itself again.",
+        Arc::new(schema),
+    )
 }
 
 /// Whether the client can ask its user with a form.

@@ -108,7 +108,15 @@ pub struct MinionOptions {
     pub idle: Option<Duration>,
     /// Marks Kelpy busy while a call is served.
     pub busy: Busy,
+    /// How long a call keeps its client's request before answering that it is not finished yet, with a ticket for
+    /// `await_call`: [`HOLD`], shorter in tests.
+    pub hold: Duration,
 }
+
+/// How long a call waiting for approval, or still running, keeps its client's request: well under the time clients
+/// give a call before giving it up (Claude Code in VS Code was seen giving up after about 40 s, Codex waits 60 s by
+/// default), so that a late approval still finds the call.
+pub const HOLD: Duration = Duration::from_secs(20);
 
 /// A minion serving, until stopped.
 pub struct Minion {
@@ -245,6 +253,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
     let agent = Arc::clone(&options.agent);
     let modes = Arc::new(Mutex::new(options.modes));
     let serving_modes = Arc::clone(&modes);
+    let hold = options.hold;
     // Seals what a client sends back with its answer to a question: a key of this start.
     let mut key = [0; 32];
     getrandom::fill(&mut key).expect("the system's random source works");
@@ -262,6 +271,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
                 agent: Arc::clone(&agent),
                 seal: Arc::clone(&seal),
                 modes: Arc::clone(&serving_modes),
+                hold,
             })
         },
         Arc::new(LocalSessionManager::default()),

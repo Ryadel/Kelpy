@@ -18,6 +18,10 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, ErrorData as McpError, RoleClient, ServiceExt};
 
+/// How long a call keeps its request here: long enough for the tests that decide while it waits, short enough for
+/// those that await it with its ticket.
+const HOLD: Duration = Duration::from_secs(3);
+
 fn agent(dir: &tempfile::TempDir) -> Arc<Agent> {
     let home = Home::init(dir.path()).unwrap();
     Arc::new(
@@ -64,6 +68,7 @@ async fn minion_with(
         connections: Arc::clone(agent.connections()),
         idle,
         busy: Arc::new(|| Box::new(())),
+        hold: HOLD,
     })
     .await
     .unwrap()
@@ -661,6 +666,108 @@ async fn a_call_the_client_gives_up_stops_on_the_minion() {
         .expect("the next call runs")
         .unwrap();
     assert_ne!(result.is_error, Some(true), "{result:?}");
+
+    approving.abort();
+    allowing.abort();
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+/// The text of a call's result.
+fn text_of(result: &rmcp::model::CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_with_its_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    let url = minion.url("localhost");
+    let allowing = allow_all(&agent);
+    // A client that cannot ask its user, as Claude Code in VS Code: its calls are approved on the minion alone.
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+    );
+    let service = ().serve(transport).await.unwrap();
+    assert!(told(&service).contains("await_call"));
+    let tools = service.list_all_tools().await.unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "await_call"));
+
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("seen.txt"), "x").unwrap();
+    let arguments = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let params = CallToolRequestParams::new("list_directory")
+        .with_arguments(arguments.as_object().unwrap().clone());
+
+    // Nobody approves within the hold: the call answers that it is not finished, with a ticket, and still waits.
+    let answered = tokio::time::timeout(HOLD * 3, service.call_tool(params))
+        .await
+        .expect("answered within the hold")
+        .unwrap();
+    let text = text_of(&answered);
+    assert_ne!(answered.is_error, Some(true), "{text}");
+    assert!(
+        text.starts_with("Not finished yet. It waits for approval"),
+        "{text}"
+    );
+    let ticket = text.rsplit("ticket: ").next().unwrap().trim().to_owned();
+    assert_eq!(
+        agent.waiting().len(),
+        1,
+        "still waiting after the request answered"
+    );
+
+    // Awaited before anyone decides: not finished yet again, with a new ticket.
+    let await_call = |ticket: &str| {
+        CallToolRequestParams::new("await_call").with_arguments(
+            serde_json::json!({ "ticket": ticket })
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+    };
+    let again = service.call_tool(await_call(&ticket)).await.unwrap();
+    let text = text_of(&again);
+    assert!(text.starts_with("Not finished yet."), "{text}");
+    let ticket = text.rsplit("ticket: ").next().unwrap().trim().to_owned();
+
+    // Approved on the minion long after the client's first request ended: carried out once, its result awaited.
+    let approving = approve_all(&agent);
+    let result = tokio::time::timeout(HOLD * 3, service.call_tool(await_call(&ticket)))
+        .await
+        .expect("the result comes")
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(text_of(&result).contains("seen.txt"), "{result:?}");
+    let session = agent
+        .sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.title.starts_with("Minion: "))
+        .unwrap();
+    let actions: Vec<_> = agent
+        .messages(session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|message| message.actions)
+        .collect();
+    assert_eq!(actions.len(), 1, "carried out once: {actions:?}");
+    assert_eq!(actions[0].state, ActionState::Done);
+
+    // Given once: the same ticket again, or another client's, finds nothing.
+    let given = service.call_tool(await_call(&ticket)).await.unwrap();
+    assert_eq!(given.is_error, Some(true), "{given:?}");
+    assert!(text_of(&given).contains("given already"), "{given:?}");
+    let forged = service.call_tool(await_call("not-a-ticket")).await.unwrap();
+    assert_eq!(forged.is_error, Some(true), "{forged:?}");
 
     approving.abort();
     allowing.abort();
