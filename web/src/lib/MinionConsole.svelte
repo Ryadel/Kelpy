@@ -55,6 +55,12 @@
   /** Every call of the clients, newest first, each with its client. */
   let calls = $state<{ client: string; action: Action }[]>([]);
   let now = $state(Date.now() / 1000);
+  /** The calls whose details are shown, by action id. */
+  let opened = $state<number[]>([]);
+
+  function toggle(id: number) {
+    opened = opened.includes(id) ? opened.filter((shown) => shown !== id) : [...opened, id];
+  }
 
   const clientSessions = $derived(sessions.filter((session) => session.minion));
   const waiting = $derived(calls.filter((call) => call.action.state === 'waiting'));
@@ -335,7 +341,9 @@
               <div class="minion-row">
                 <div class="min-w-0">
                   <p class="truncate font-medium"><i class="minion-dot bg-emerald-500"></i>{connection.user}</p>
-                  <p class="minion-hint">{connection.address} · since {time(connection.since).slice(0, 5)}</p>
+                  <p class="minion-hint">
+                    {connection.address} · since {day(connection.since)} {time(connection.since).slice(0, 5)}
+                  </p>
                 </div>
                 {#if session}
                   <MinionModes
@@ -371,7 +379,7 @@
         <!-- At least 16rem tall: with many calls waiting above, the column scrolls instead of squeezing it. -->
         <section class="minion-card flex flex-col lg:min-h-64 lg:flex-1">
           <h2 class="minion-heading shrink-0">
-            Activity <span class="minion-hint font-normal">every call, live; the Command log of each conversation has the details</span>
+            Activity <span class="minion-hint font-normal">every call, live; Details shows what the client asked and what came of it</span>
           </h2>
           {#if calls.length === 0}
             <p class="minion-hint">No calls yet.</p>
@@ -385,9 +393,33 @@
                 <span class="minion-tool">{call.action.tool}</span>
                 <span class="minion-what truncate" title={what(call.action)}>{what(call.action)}</span>
                 <span class={`minion-result minion-${result.tone}`}>{result.text}</span>
+                <button
+                  type="button"
+                  class="minion-toggle"
+                  aria-expanded={opened.includes(call.action.id)}
+                  onclick={() => toggle(call.action.id)}
+                >
+                  {opened.includes(call.action.id) ? 'Hide' : 'Details'}
+                </button>
                 <!-- The time under the date, the reason beside it, as in the terminal's console. -->
                 <span class="minion-time">{time(call.action.created_at)}</span>
                 {#if call.action.reason}<span class="minion-why minion-reason">{call.action.reason}</span>{/if}
+                {#if opened.includes(call.action.id)}
+                  {@const session = sessionById(call.action.session_id)}
+                  <!-- The call as its conversation shows it: the full command or change, the reason, the output. -->
+                  <div class="minion-details">
+                    <ActionCard
+                      action={call.action}
+                      approval={session?.approval ?? 'ask'}
+                      access={session?.access ?? 'read_only'}
+                      author={shortName(call.client)}
+                      offersPlan={false}
+                      canDecide={!busy}
+                      onDecide={(decision, switchTo, always) => decide(call.action, decision, switchTo, always)}
+                      onStop={() => stop(call.action)}
+                    />
+                  </div>
+                {/if}
               </li>
             {/each}
           </ol>
@@ -489,7 +521,7 @@
 
   .minion-call {
     display: grid;
-    grid-template-columns: 5.25rem 8rem 8rem minmax(0, 1fr) auto;
+    grid-template-columns: 5.25rem 8rem 8rem minmax(0, 1fr) auto auto;
     align-items: baseline;
     gap: 0.25rem 0.75rem;
     border-top: 1px solid var(--color-border);
@@ -571,13 +603,29 @@
     grid-column: 2 / -1;
   }
 
+  .minion-toggle {
+    color: var(--minion);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    text-underline-offset: 3px;
+  }
+
+  .minion-toggle:hover {
+    text-decoration: underline;
+  }
+
+  .minion-details {
+    grid-column: 1 / -1;
+    padding: 0.25rem 0 0.35rem;
+  }
+
   @media (max-width: 720px) {
     .minion-row {
       grid-template-columns: 1fr;
     }
 
     .minion-call {
-      grid-template-columns: 5.25rem minmax(0, 1fr) auto;
+      grid-template-columns: 5.25rem minmax(0, 1fr) auto auto;
     }
 
     .minion-client,
