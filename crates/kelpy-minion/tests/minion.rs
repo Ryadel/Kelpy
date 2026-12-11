@@ -18,9 +18,11 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, ErrorData as McpError, RoleClient, ServiceExt};
 
-/// How long a call keeps its request here: long enough for the tests that decide while it waits, short enough for
-/// those that await it with its ticket.
-const HOLD: Duration = Duration::from_secs(3);
+/// How long a call keeps its request here: long enough for the tests that decide, cancel or disconnect while a call
+/// waits, even on a slow runner.
+const HOLD: Duration = Duration::from_secs(10);
+/// How long it keeps it in the test that awaits a call with its ticket.
+const SHORT_HOLD: Duration = Duration::from_secs(2);
 
 fn agent(dir: &tempfile::TempDir) -> Arc<Agent> {
     let home = Home::init(dir.path()).unwrap();
@@ -45,7 +47,7 @@ async fn minion_allowing(
     idle: Option<Duration>,
     allowed: Vec<kelpy_minion::Network>,
 ) -> Minion {
-    minion_with(dir, agent, idle, allowed, false, Modes::default()).await
+    minion_with(dir, agent, idle, allowed, false, Modes::default(), HOLD).await
 }
 
 async fn minion_with(
@@ -55,6 +57,7 @@ async fn minion_with(
     allowed: Vec<kelpy_minion::Network>,
     local: bool,
     modes: Modes,
+    hold: Duration,
 ) -> Minion {
     kelpy_minion::start(MinionOptions {
         port: 0,
@@ -68,7 +71,7 @@ async fn minion_with(
         connections: Arc::clone(agent.connections()),
         idle,
         busy: Arc::new(|| Box::new(())),
-        hold: HOLD,
+        hold,
     })
     .await
     .unwrap()
@@ -451,7 +454,7 @@ async fn new_clients_start_with_the_modes_chosen_for_them() {
         ..Modes::default()
     };
     let allowed = vec!["127.0.0.0/8".parse().unwrap()];
-    let minion = minion_with(&dir, &agent, None, allowed, false, trusted).await;
+    let minion = minion_with(&dir, &agent, None, allowed, false, trusted, HOLD).await;
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
         StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
@@ -686,7 +689,16 @@ fn text_of(result: &rmcp::model::CallToolResult) -> String {
 async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_with_its_ticket() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
-    let minion = minion(&dir, &agent, None).await;
+    let minion = minion_with(
+        &dir,
+        &agent,
+        None,
+        Vec::new(),
+        false,
+        Modes::default(),
+        SHORT_HOLD,
+    )
+    .await;
     let url = minion.url("localhost");
     let allowing = allow_all(&agent);
     // A client that cannot ask its user, as Claude Code in VS Code: its calls are approved on the minion alone.
@@ -706,7 +718,7 @@ async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_wi
         .with_arguments(arguments.as_object().unwrap().clone());
 
     // Nobody approves within the hold: the call answers that it is not finished, with a ticket, and still waits.
-    let answered = tokio::time::timeout(HOLD * 3, service.call_tool(params))
+    let answered = tokio::time::timeout(SHORT_HOLD * 3, service.call_tool(params))
         .await
         .expect("answered within the hold")
         .unwrap();
@@ -739,7 +751,7 @@ async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_wi
 
     // Approved on the minion long after the client's first request ended: carried out once, its result awaited.
     let approving = approve_all(&agent);
-    let result = tokio::time::timeout(HOLD * 3, service.call_tool(await_call(&ticket)))
+    let result = tokio::time::timeout(SHORT_HOLD * 3, service.call_tool(await_call(&ticket)))
         .await
         .expect("the result comes")
         .unwrap();
@@ -883,7 +895,7 @@ async fn a_client_reaches_the_minion_by_a_name_it_was_not_told() {
 async fn a_local_minion_serves_plain_http_on_this_computer_only() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
-    let minion = minion_with(&dir, &agent, None, Vec::new(), true, Modes::default()).await;
+    let minion = minion_with(&dir, &agent, None, Vec::new(), true, Modes::default(), HOLD).await;
     assert!(minion.local && minion.ca_pem.is_none() && minion.fingerprint.is_empty());
     let url = minion.url("localhost");
     assert!(url.starts_with("http://localhost:"), "{url}");

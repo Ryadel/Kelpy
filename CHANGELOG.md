@@ -3,6 +3,24 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.1 (2026-12-11)
+
+A Minion mode call approved late is no longer lost, and the console shows each call in full, with its date.
+
+- **Approvals given late still count**: a call not finished within 20 seconds, because it waits for approval or
+  still runs, answers the client "Not finished yet" with a ticket and goes on here. The client gets its result with
+  the new tool `await_call`, and is told so as it connects. Clients that give a call up after a timeout of their
+  own, such as Claude Code in VS Code after about 40 seconds, no longer stop it, and the call runs once. A call
+  cancelled within the 20 seconds, with Esc in Claude Code, still stops here.
+- **A question dismissed on the client no longer denies**: the action still waits here for your decision. Denying
+  it on the client still denies it.
+- **Details of each call**: in the Web UI console, *Details* shows a call as its conversation does: the full command
+  or change, the reason, the exit code and the output, with Approve, Deny or Stop while it waits or runs.
+- **Dates in the console**: each call in the Activity shows its date and time, in the Web UI and the terminal UI,
+  and each client the date it connected.
+- **Web UI console**: Kelpy's mark in the header, which now says "Clients you allow can work on <this computer>
+  using Kelpy", and the Activity in a panel with its own scrollbar, instead of a page growing with every call.
+
 ## 0.7.0 (2026-12-08)
 
 Kelpy connects to AI through a GitHub Copilot plan too, and Minion mode has a console of its own in the Web UI and
