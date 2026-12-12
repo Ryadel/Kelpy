@@ -242,8 +242,9 @@ jobs:
           curl -fsSL https://kelpy.io/install.sh | sh -s -- --shutdown-after 10m > kelpy.log 2>&1 &
           install=$!
           kelpy="$HOME/Kelpy/kelpy"
+          # `kelpy status` succeeds while Kelpy is starting too, before it has an address: wait for the address.
           for _ in $(seq 1 60); do
-            if [ -x "$kelpy" ] && "$kelpy" status > status.txt 2>&1; then break; fi
+            if [ -x "$kelpy" ] && "$kelpy" status > status.txt 2>&1 && grep -q '^ *URL:' status.txt; then break; fi
             sleep 2
           done
           cat kelpy.log status.txt
