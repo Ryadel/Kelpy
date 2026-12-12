@@ -3,6 +3,29 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.2 (2026-12-12)
+
+Kelpy follows where each shell of a command goes, so its own writes are no longer taken for changes made by someone
+else, and the Minion console copies the instructions an AI agent needs to work with it.
+
+- **Changes of folder in a command, followed per shell**: a subshell, or a command line given to another shell
+  (`bash -c`, `cmd /c`, `pwsh -Command`), moves only itself. After `bash -c 'cd sub && echo x > f'`, `f` is the one
+  in `sub`; after `cmd /c cd sub`, the next command still runs where the line started. `pushd`/`popd` and
+  `Push-Location`/`Pop-Location` go back where they left, in a child shell too, and `cd sub; cd ..; cd sub` goes
+  down from where the line started. A change someone else made meanwhile to a file of the same name elsewhere stays
+  in the list of changes, and Kelpy's own write is not shown there as someone else's.
+- **Minion mode, a lost question**: a ticket given to `await_call` again, after the client lost the question about
+  its call, asks it again while the call waits for approval, instead of answering that the result was given
+  already. The call still runs once.
+- **Minion console, Copy instructions for your agent**: what an AI agent needs to connect to this minion and to work
+  with it, to paste into its conversation, with the
+  [guide for agents](https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents). The token is never in it.
+- **Minion console**: an approval decided meanwhile no longer shows as waiting again for a moment.
+- **Traces of a cut answer**: a minion connection ending before its answer is noted in `logs/remote.log`, and a
+  panic in `logs/kelpy.log`, never with a token or what the message quotes.
+- **`remember`**: its description tells its limits: one line, at most 2 KiB, any characters, a page name of at most
+  40.
+
 ## 0.7.1 (2026-12-11)
 
 A Minion mode call approved late is no longer lost, and the console shows each call in full, with its date.
