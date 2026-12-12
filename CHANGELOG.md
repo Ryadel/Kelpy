@@ -3,7 +3,7 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
-## 0.7.3 (unreleased)
+## 0.7.3 (2026-12-12)
 
 Minion mode gives each computer or person an access of its own, lets in a client with an access's token without
 asking unless you choose to confirm each one, sets up an AI agent's computer once for every start, pairs a client
