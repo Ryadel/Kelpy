@@ -273,9 +273,12 @@
         <span class="mark-glow -inset-3" aria-hidden="true"></span>
         <img src="/brand/kelpy-light.svg" alt="" width="28" height="28" class="relative size-7 object-contain" />
       </span>
-      Kelpy
+      <!-- The pill's text on Kelpy's baseline. -->
+      <span class="flex items-baseline gap-4">
+        Kelpy
+        <span class="minion-pill">MINION</span>
+      </span>
     </span>
-    <span class="minion-pill">MINION</span>
     <span class="min-w-0 truncate text-sm">Clients you allow can work on {host} using Kelpy</span>
     <span class="ml-auto text-xs opacity-80">
       since {time(minion.since).slice(0, 5)}{minutesLeft !== null

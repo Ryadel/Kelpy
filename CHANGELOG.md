@@ -3,6 +3,10 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.4 (unreleased)
+
+- **Minion console**: the *MINION* pill's text sits on the baseline of *Kelpy* beside it.
+
 ## 0.7.3 (2026-12-12)
 
 Minion mode gives each computer or person an access of its own, lets in a client with an access's token without
