@@ -44,19 +44,34 @@
 
   const url = $derived(minion.address || minion.urls[0] || '');
   const others = $derived(minion.urls.filter((address) => address !== url));
-  /** A name for the server in the clients' configuration, from the address. */
-  const name = $derived.by(() => {
+  /**
+   * The address's computer and port, as a name: two minions, or two SSH tunnels on one computer, get two, so that
+   * their configurations live side by side, each with its own token.
+   */
+  const endpoint = $derived.by(() => {
     try {
-      return `kelpy-${new URL(url).hostname.replace(/[^A-Za-z0-9-]/g, '-')}`;
+      const address = new URL(url);
+      return [address.hostname, address.port]
+        .filter(Boolean)
+        .join('-')
+        .replace(/[^A-Za-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .toLowerCase();
     } catch {
-      return 'kelpy-minion';
+      return '';
     }
   });
+  /** A name for the server in the clients' configuration. */
+  const name = $derived(endpoint ? `kelpy-${endpoint}` : 'kelpy-minion');
+  /** The variable of the user's that holds the token for this minion. */
+  const tokenVariable = $derived(
+    endpoint ? `KELPY_MINION_TOKEN_${endpoint.toUpperCase().replace(/-/g, '_')}` : 'KELPY_MINION_TOKEN',
+  );
   const access = $derived(minion.accesses.find((access) => access.id === chosen) ?? minion.accesses[0]);
   const claudeCode = $derived(
     `claude mcp add --scope user --transport http ${name} ${url} --header "Authorization: Bearer ${access?.token ?? '<token>'}"`,
   );
-  const codex = $derived(`[mcp_servers.${name}]\nurl = "${url}"\nbearer_token_env_var = "KELPY_MINION_TOKEN"`);
+  const codex = $derived(`[mcp_servers.${name}]\nurl = "${url}"\nbearer_token_env_var = "${tokenVariable}"`);
   /** Where a pairing code is exchanged: the address clients use, at /pair. */
   const pairUrl = $derived.by(() => {
     try {
@@ -107,8 +122,8 @@
       'Otherwise set up this computer, so that your client connects when it starts. Do not try to connect in this conversation: a client reads its MCP servers when it starts. Ask me which way: permanently, with an access of mine (steps 1 to 5), or for now only, with a pairing code (steps 1, P, 5).',
       ...certificate,
       `2. Address: ${url}`,
-      "3. Token: I set it myself as the variable KELPY_MINION_TOKEN of my user, from an access in Kelpy's console. You never see it: never ask for it, read it, print it or write it anywhere. Ask me to set it, and wait.",
-      `4. Register the server, its token read from that variable when the client connects. Claude Code: claude mcp add --scope user --transport http ${name} ${url} --header 'Authorization: Bearer \${KELPY_MINION_TOKEN}' (in single quotes, so that the shell leaves the variable to Claude Code). Codex, in ~/.codex/config.toml: [mcp_servers.${name}] with url = "${url}" and bearer_token_env_var = "KELPY_MINION_TOKEN".`,
+      `3. Token: I set it myself as the variable ${tokenVariable} of my user, from an access in Kelpy's console. You never see it: never ask for it, read it, print it or write it anywhere. Ask me to set it, and wait.`,
+      `4. Register the server, its token read from that variable when the client connects. Claude Code: claude mcp add --scope user --transport http ${name} ${url} --header 'Authorization: Bearer \${${tokenVariable}}' (in single quotes, so that the shell leaves the variable to Claude Code). Codex, in ~/.codex/config.toml: [mcp_servers.${name}] with url = "${url}" and bearer_token_env_var = "${tokenVariable}".`,
       `P. For now only: ask me for a pairing code, which I make in Kelpy's console (valid 10 minutes, once). Send it with a POST of the JSON {"code": "<code>", "name": "<your client> on <this computer>"} to ${pairUrl} (with curl, trusting the certificate of step 1: --cacert, and on Windows --ssl-no-revoke). The answer's token works until Minion mode stops or I remove its access: register the server as in step 4 with that token written in the header, at --scope local, and nowhere else.`,
       '5. Tell me to start a new conversation, or to restart the client (in VS Code, all its windows) if a variable of my user changed. Then check with /mcp that the server is connected.',
       "If the minion answers that the client waits to be allowed, tell me: I allow it in Kelpy's console, then you connect again. A certificate error: tell me, with the address you used.",
@@ -322,7 +337,7 @@
       </div>
       <span class="minion-hint">With the token of {access?.name ?? 'an access'}: run it yourself, in a terminal.</span>
     {:else}
-      <span class="minion-hint">In <code>~/.codex/config.toml</code>, with an access's token in <code>KELPY_MINION_TOKEN</code>:</span>
+      <span class="minion-hint">In <code>~/.codex/config.toml</code>, with an access's token in <code>{tokenVariable}</code>:</span>
       <div class="flex min-w-0 items-start gap-1">
         <pre class="minion-code min-w-0 flex-1 overflow-x-auto">{codex}</pre>
         {@render copyButton('Codex configuration', codex)}
@@ -340,7 +355,7 @@
       address, and learns how to work with it (the
       <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents" target="_blank" rel="noreferrer"
         >guide for agents</a
-      >). Never a token: you set it in the variable <code>KELPY_MINION_TOKEN</code> yourself, from an access.
+      >). Never a token: you set it in the variable <code>{tokenVariable}</code> yourself, from an access.
     </p>
   </div>
 </div>

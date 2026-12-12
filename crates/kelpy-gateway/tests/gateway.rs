@@ -1405,6 +1405,40 @@ async fn minion_mode_starts_with_the_settings_chosen_and_refuses_those_that_do_n
         (&true.into(), &"http://localhost:5539/mcp".into())
     );
     switch.disable(std::time::Duration::from_secs(1)).await;
+
+    // Plain HTTP to another computer: refused, the token would cross the network in the clear.
+    let (request, body) = start(settings(false, "http://minion.example:7439/mcp"));
+    assert_eq!(
+        call(&app, request, body).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    // A start that fails, with a certificate that is not there: off, and the settings before kept.
+    let mut missing = settings(false, "https://minion.example:7439/mcp");
+    missing["certificate"] = serde_json::json!(["no-such-cert.pem", "no-such-key.pem"]);
+    let (request, body) = start(missing);
+    assert!(!call(&app, request, body).await.status().is_success());
+    assert!(switch.view().is_none());
+    let kept = json_body(
+        call(
+            &app,
+            authorized(Request::get("/api/minion/settings"), &auth),
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (&kept["local"], &kept["address"], &kept["certificate"]),
+        (
+            &true.into(),
+            &"http://localhost:5539/mcp".into(),
+            &serde_json::Value::Null
+        )
+    );
+    assert_eq!(
+        switch.settings().address.as_deref(),
+        Some("http://localhost:5539/mcp")
+    );
 }
 
 #[tokio::test]

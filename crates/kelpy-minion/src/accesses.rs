@@ -111,17 +111,35 @@ impl Default for Pairing {
 }
 
 /// The accesses kept in `data_dir`. With none kept yet, the token of the versions before, or a new one, becomes the
-/// access [`DEFAULT_NAME`], so that the clients configured with it keep working.
+/// access [`DEFAULT_NAME`], so that the clients configured with it keep working; that token's file is then removed,
+/// so that a token renewed or removed since never comes back. Kept but unreadable, they are an error: the minion
+/// does not start, rather than with an access revoked since.
 pub fn load(data_dir: &Path) -> Result<Vec<Grant>, MinionError> {
-    if let Ok(kept) = std::fs::read_to_string(data_dir.join(ACCESSES_FILE))
-        && let Ok(grants) = serde_json::from_str::<Vec<Grant>>(&kept)
-    {
-        return Ok(grants
-            .into_iter()
-            .filter(|grant| is_token(&grant.token))
-            .collect());
+    let path = data_dir.join(ACCESSES_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(kept) => {
+            let grants = serde_json::from_str::<Vec<Grant>>(&kept).map_err(|error| {
+                MinionError::Access(format!(
+                    "Minion mode's accesses, in {}, cannot be read ({error}): fix the file, or remove it to start \
+                     again with one new access",
+                    path.display()
+                ))
+            })?;
+            return Ok(grants
+                .into_iter()
+                .filter(|grant| is_token(&grant.token))
+                .collect());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(MinionError::Access(format!(
+                "Minion mode's accesses, in {}, cannot be read: {error}",
+                path.display()
+            )));
+        }
     }
-    let token = std::fs::read_to_string(data_dir.join(OLD_TOKEN_FILE))
+    let old = data_dir.join(OLD_TOKEN_FILE);
+    let token = std::fs::read_to_string(&old)
         .ok()
         .map(|kept| kept.trim().to_owned())
         .filter(|kept| is_token(kept))
@@ -136,6 +154,10 @@ pub fn load(data_dir: &Path) -> Result<Vec<Grant>, MinionError> {
         temporary: false,
     }];
     save(data_dir, &grants)?;
+    match std::fs::remove_file(&old) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
     Ok(grants)
 }
 
@@ -226,6 +248,10 @@ mod tests {
             (DEFAULT_NAME, old.as_str())
         );
         assert!(grants[0].confirm, "its clients are asked about, as before");
+        assert!(
+            !dir.path().join(OLD_TOKEN_FILE).exists(),
+            "migrated once: the old token is gone"
+        );
         // Kept: the same at the next start, with those added.
         let mut more = grants.clone();
         more.push(grant("  Office PC – Claude Code\u{7} ").unwrap());
@@ -248,6 +274,34 @@ mod tests {
         save(dir.path(), &with_paired).unwrap();
         assert_eq!(load(dir.path()).unwrap(), again);
         assert_eq!(paired(" ").name, "Paired client");
+    }
+
+    #[test]
+    fn accesses_kept_but_unreadable_stop_the_start_and_never_bring_back_the_old_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = "ab".repeat(32);
+        std::fs::write(dir.path().join(OLD_TOKEN_FILE), &old).unwrap();
+        // Default renewed, then removed: only the new access is kept.
+        let mut grants = load(dir.path()).unwrap();
+        grants[0].token = new_token();
+        save(dir.path(), &grants).unwrap();
+        save(dir.path(), &[]).unwrap();
+        assert!(load(dir.path()).unwrap().is_empty(), "none, as left");
+        // An old token file back on disk, as left by a version before: never read again.
+        std::fs::write(dir.path().join(OLD_TOKEN_FILE), &old).unwrap();
+        assert!(load(dir.path()).unwrap().is_empty());
+        // The file broken: an error, never the old token.
+        std::fs::write(dir.path().join(ACCESSES_FILE), "{ not json").unwrap();
+        let error = load(dir.path()).unwrap_err().to_string();
+        assert!(
+            error.contains(ACCESSES_FILE) && error.contains("cannot be read"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(ACCESSES_FILE)).unwrap(),
+            "{ not json",
+            "left as it is, for the administrator"
+        );
     }
 
     #[test]

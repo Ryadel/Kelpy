@@ -87,13 +87,8 @@ impl Settings {
             .address
             .map(|address| address.trim().to_owned())
             .filter(|address| !address.is_empty());
-        if let Some(address) = &self.address
-            && !(address.starts_with("http://") || address.starts_with("https://"))
-        {
-            return Err(
-                "The address clients use starts with https:// (or http:// through an SSH tunnel)"
-                    .to_owned(),
-            );
+        if let Some(address) = &self.address {
+            check_address(address)?;
         }
         Ok(self)
     }
@@ -114,6 +109,50 @@ impl Settings {
         private_file::write(&data_dir.join(SETTINGS_FILE), text.as_bytes())?;
         Ok(())
     }
+}
+
+/// Whether `address` can be given to clients as the one they use: `https://` and a computer, or `http://` to this
+/// computer only (`localhost`, `127.0.0.1`, `[::1]`), as through an SSH tunnel; never a token sent in the clear
+/// over the network (RFC 6750, section 5.3).
+fn check_address(address: &str) -> Result<(), String> {
+    let wrong = || {
+        format!(
+            "The address clients use, {address}, is not one: https:// and the computer's name or address, such as \
+             https://server.example:7439/mcp (or http://localhost:<port>/mcp through an SSH tunnel)"
+        )
+    };
+    let (scheme, rest) = address.split_once("://").ok_or_else(wrong)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !(scheme == "https" || scheme == "http") || address.chars().any(char::is_whitespace) {
+        return Err(wrong());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(format!(
+            "The address clients use, {address}, holds a name or password: give it without"
+        ));
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed
+            .split_once(']')
+            .map(|(host, _)| host)
+            .ok_or_else(wrong)?,
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return Err(wrong());
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme == "http" && !loopback {
+        return Err(format!(
+            "The address clients use, {address}, is plain HTTP to another computer: its token would cross the network \
+             in the clear. Use https://, or http://localhost:<port>/mcp through an SSH tunnel"
+        ));
+    }
+    Ok(())
 }
 
 /// What a minion's start needs.
@@ -276,22 +315,31 @@ impl Switch {
         self.changed();
     }
 
-    /// Turns Minion mode on with `settings`, kept for the next start too, as chosen in an interface. On already, it
-    /// stays as it is.
+    /// Turns Minion mode on with `settings`, kept for the next start too, as chosen in an interface: kept only when
+    /// the minion starts with them, so that a start that fails, such as with a certificate's wrong path, leaves those
+    /// before as they were. On already, it stays as it is.
     pub async fn enable_with(
         self: &Arc<Self>,
         settings: Settings,
     ) -> Result<MinionView, MinionError> {
         let settings = settings.checked().map_err(MinionError::Access)?;
+        let mut current = self.current.lock().await;
+        if current.is_some()
+            && let Some(view) = self.view()
         {
-            let current = self.current.lock().await;
-            if current.is_none() {
-                settings.keep(&self.data_dir)?;
-                *lock(&self.settings) = settings.clone();
-            }
+            return Ok(view);
         }
-        self.enable(settings.idle_close.map(Duration::from_secs))
-            .await
+        let idle = settings.idle_close.map(Duration::from_secs);
+        let (minion, view) = self.start(&settings, idle).await?;
+        if let Err(error) = settings.keep(&self.data_dir) {
+            minion.stop(Duration::from_secs(5)).await;
+            return Err(error);
+        }
+        *lock(&self.settings) = settings;
+        self.serve(&mut current, minion, view);
+        drop(current);
+        self.changed();
+        Ok(self.view().expect("just turned on"))
     }
 
     /// Turns Minion mode on, closing after `idle` without calls if given. On already, it stays as it is.
@@ -305,7 +353,19 @@ impl Switch {
         {
             return Ok(view);
         }
-        let settings = self.settings();
+        let (minion, view) = self.start(&self.settings(), idle).await?;
+        self.serve(&mut current, minion, view);
+        drop(current);
+        self.changed();
+        Ok(self.view().expect("just turned on"))
+    }
+
+    /// A minion started with `settings`, and what the interfaces show of it; not serving through the switch yet.
+    async fn start(
+        &self,
+        settings: &Settings,
+        idle: Option<Duration>,
+    ) -> Result<(Arc<Minion>, MinionView), MinionError> {
         let allowed = settings.networks().map_err(MinionError::Access)?;
         let minion = Arc::new(
             crate::start(MinionOptions {
@@ -346,11 +406,19 @@ impl Switch {
             access: self.modes().access,
             approval: self.modes().approval,
         };
+        Ok((minion, view))
+    }
+
+    /// `minion` serving through the switch; when it closes by itself, after a while without calls, off, and the
+    /// interfaces told.
+    fn serve(
+        self: &Arc<Self>,
+        current: &mut Option<Arc<Minion>>,
+        minion: Arc<Minion>,
+        view: MinionView,
+    ) {
         *lock(&self.shown) = Some((Arc::clone(&minion), view));
         *current = Some(Arc::clone(&minion));
-        drop(current);
-        self.changed();
-        // Closed by itself after a while without calls: off, and the interfaces told.
         let switch = Arc::clone(self);
         let stopped = minion.stopped();
         tokio::spawn(async move {
@@ -367,7 +435,6 @@ impl Switch {
                 switch.changed();
             }
         });
-        Ok(self.view().expect("just turned on"))
     }
 
     /// The minion serving, or why there is none.
@@ -540,11 +607,37 @@ mod tests {
             ..Settings::default()
         };
         assert!(network.checked().is_err());
-        let address = Settings {
-            address: Some("minion.example:7439".to_owned()),
-            ..Settings::default()
+        let address = |address: &str| {
+            Settings {
+                address: Some(address.to_owned()),
+                ..Settings::default()
+            }
+            .checked()
         };
-        assert!(address.checked().is_err());
+        for wrong in [
+            "minion.example:7439",
+            "ftp://minion.example/mcp",
+            "https:///mcp",
+            "https://user:secret@minion.example/mcp",
+            "https://minion example/mcp",
+            "http://minion.example:7439/mcp",
+            "http://192.0.2.7:7439/mcp",
+            "http://localhost.example.com/mcp",
+            "http://[2001:db8::1]:7439/mcp",
+        ] {
+            assert!(address(wrong).is_err(), "{wrong}");
+        }
+        for right in [
+            "https://minion.example:7439/mcp",
+            "HTTPS://192.0.2.7/mcp",
+            "https://[2001:db8::1]:7439/mcp",
+            "http://localhost:5539/mcp",
+            "http://127.0.0.1:5539/mcp",
+            "http://127.1.2.3:5539/mcp",
+            "http://[::1]:5539/mcp",
+        ] {
+            assert!(address(right).is_ok(), "{right}");
+        }
         let half_certificate = Settings {
             certificate: Some((PathBuf::from("cert.pem"), PathBuf::new())),
             ..Settings::default()
