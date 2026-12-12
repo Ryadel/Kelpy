@@ -443,11 +443,12 @@ fn kind(kind: RecordedKind) -> RecordKind {
 
 /// Whether the command `command`, run in `directory`, names the subject of a record where it changes it (see
 /// [`kelpy_tools::written`]): the evidence that a change of it found after the command is the command's. A command
-/// that only reads a file, or asks for a service's state, names nothing it changes. A file by its path, by its path
-/// from `directory`, or by its name with its folder named too, anywhere in the command; a service or a package by its
-/// name. A file is matched as a whole argument, a name never within a longer name; on Windows without regard to case
-/// or to the kind of slash. A command that changes what it does not name, such as an upgrade of every package, leaves
-/// its changes to be settled as made outside Kelpy.
+/// that only reads a file, or asks for a service's state, names nothing it changes. A file by its path, or by its path
+/// from `directory` as the command's changes of folder (`cd sub`) leave it; written after a change of folder that
+/// cannot be read (`cd $DIR`), by its name with its folder named too, as a whole. A service or a package by its name.
+/// A file is matched as a whole argument, a name never within a longer name; on Windows without regard to case or to
+/// the kind of slash. A command that changes what it does not name, such as an upgrade of every package, leaves its
+/// changes to be settled as made outside Kelpy.
 fn names(command: &str, directory: &Path, kind: RecordKind, subject: &str) -> bool {
     let written = kelpy_tools::written(command);
     let command = fold(command);
@@ -482,15 +483,21 @@ fn names(command: &str, directory: &Path, kind: RecordKind, subject: &str) -> bo
                     }
                 }
             }
-            // By its name, its folder named too, as in `cd /etc/nginx && sed -i ... nginx.conf`.
+            // Written where the command went by a folder it does not say, by its name: only with its own folder
+            // named, as a whole, as in `cd "$SITE" && sed -i ... nginx.conf  # /etc/nginx`. A deeper folder
+            // (`/etc/nginx/sites`) is another.
             let folder = path
                 .parent()
                 .map(|folder| fold(&folder.to_string_lossy()))
                 .unwrap_or_default();
+            let elsewhere = written
+                .elsewhere
+                .iter()
+                .any(|file| fold(file).strip_prefix("./").unwrap_or(&fold(file)) == name);
             !folder.is_empty()
                 && folder != "/"
-                && writes(&name)
-                && word(&command, folder.trim_end_matches('/'))
+                && elsewhere
+                && whole_folder(&command, folder.trim_end_matches('/'))
         }
         RecordKind::Service => {
             let services = fold(&written.services.join("\n"));
@@ -533,6 +540,21 @@ fn word(text: &str, name: &str) -> bool {
     text.match_indices(name).any(|(at, _)| {
         !text[..at].chars().next_back().is_some_and(part)
             && !text[at + name.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// Whether `text` holds the folder `folder` as a whole: as [`word`], and not as the start of a deeper folder
+/// (`/etc/nginx` is not in `cd /etc/nginx/sites`); a slash closing it (`/etc/nginx/`) is the folder itself.
+fn whole_folder(text: &str, folder: &str) -> bool {
+    if folder.is_empty() {
+        return false;
+    }
+    let part = |c: char| c.is_alphanumeric() || "._-@+".contains(c);
+    text.match_indices(folder).any(|(at, _)| {
+        let mut after = text[at + folder.len()..].chars();
+        let next = after.next();
+        let deeper = next == Some('/') && after.next().is_some_and(|c| part(c) || c == '/');
+        !text[..at].chars().next_back().is_some_and(part) && !next.is_some_and(part) && !deeper
     })
 }
 
@@ -594,6 +616,48 @@ mod tests {
         assert!(!names("echo x > site.conf.bak", here, file_kind, &subject));
         assert!(!names("echo x > mysite.conf", here, file_kind, &subject));
         assert!(!names("sleep 5", here, file_kind, &subject));
+        // After a change of folder, a name is in the folder the command went to: the file of the same name where it
+        // started, changed meanwhile by someone else, is not the command's.
+        let sub = here.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let in_sub = sub.join("site.conf").to_string_lossy().into_owned();
+        for command in [
+            "cd sub && echo x > site.conf",
+            "Set-Location sub; Set-Content -Path site.conf -Value x",
+            "pushd sub && echo x > ./site.conf && popd",
+            // Another shell, or a subshell, that goes there and writes there.
+            "bash -c 'cd sub && echo x > site.conf'",
+            "cmd.exe /c \"cd sub && echo x > site.conf\"",
+            "(cd sub && echo x > site.conf)",
+            // Down again after coming back.
+            "cd sub; cd ..; cd sub; echo x > site.conf",
+        ] {
+            assert!(!names(command, here, file_kind, &subject), "{command}");
+            assert!(names(command, here, file_kind, &in_sub), "{command}");
+        }
+        // Where the command went back to, or never left: another shell's `cd` moves only that shell.
+        for command in [
+            "cd sub && cd .. && echo x > site.conf",
+            "cmd.exe /c cd sub; echo x > site.conf",
+            "(cd sub && make) ; echo x > site.conf",
+            "Push-Location sub; Pop-Location; Set-Content -Path site.conf -Value x",
+            "pwsh -Command \"Push-Location sub; Pop-Location; Set-Content -Path site.conf -Value x\"",
+        ] {
+            assert!(names(command, here, file_kind, &subject), "{command}");
+            assert!(!names(command, here, file_kind, &in_sub), "{command}");
+        }
+        // A deeper folder named is not the file's own; a folder that cannot be read names nothing.
+        let deeper = format!(
+            "cd {parent}{}sub && echo x > site.conf",
+            std::path::MAIN_SEPARATOR
+        );
+        assert!(!names(&deeper, there, file_kind, &subject));
+        assert!(!names(
+            "cd \"$SITE\" && echo x > site.conf",
+            here,
+            file_kind,
+            &subject
+        ));
         // Nor where it only reads it.
         assert!(!names("cat site.conf", here, file_kind, &subject));
         assert!(!names(

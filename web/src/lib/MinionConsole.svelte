@@ -100,9 +100,18 @@
     return () => clearTimeout(reading);
   });
 
+  /**
+   * Which reading of the connections, and of the calls, is the latest: a reading answered after a later one is
+   * dropped, so that an approval decided meanwhile never shows as waiting again.
+   */
+  let connectionsRead = 0;
+  let callsRead = 0;
+
   async function loadConnections() {
+    const reading = ++connectionsRead;
     try {
       const read = await fetchConnections();
+      if (reading !== connectionsRead) return;
       open = read.open.filter((connection) => connection.kind === 'minion');
       asking = read.waiting.filter((connection) => connection.kind === 'minion');
     } catch {
@@ -111,6 +120,7 @@
   }
 
   async function loadCalls() {
+    const reading = ++callsRead;
     const read = await Promise.all(
       clientSessions.map(async (session) => {
         try {
@@ -122,6 +132,7 @@
         }
       }),
     );
+    if (reading !== callsRead) return;
     calls = read.flat().sort((a, b) => b.action.created_at - a.action.created_at || b.action.id - a.action.id);
   }
 

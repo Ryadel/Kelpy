@@ -139,6 +139,8 @@ struct User {
     version: ProtocolVersion,
     decision: &'static str,
     asked: Arc<std::sync::Mutex<Vec<String>>>,
+    /// How long the user takes to answer.
+    thinking: Duration,
 }
 
 impl ClientHandler for User {
@@ -150,6 +152,7 @@ impl ClientHandler for User {
         if let ElicitRequestParams::FormElicitationParams { message, .. } = request {
             self.asked.lock().unwrap().push(message);
         }
+        tokio::time::sleep(self.thinking).await;
         Ok(ElicitResult::new(ElicitationAction::Accept)
             .with_content(serde_json::json!({ "decision": self.decision })))
     }
@@ -160,6 +163,24 @@ impl ClientHandler for User {
             Implementation::new("minion-test", "1.0"),
         )
         .with_protocol_version(self.version.clone())
+    }
+}
+
+/// `user`'s client on `transport`, started as clients of its protocol start: by discover from 2026-07-28, where
+/// questions go back as results; by initialize before it.
+async fn connect(
+    user: User,
+    transport: StreamableHttpClientTransport<reqwest::Client>,
+) -> rmcp::service::RunningService<RoleClient, User> {
+    if user.version >= ProtocolVersion::V_2026_07_28 {
+        let lifecycle = rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![user.version.clone()],
+        };
+        rmcp::service::ClientServiceExt::serve_with_lifecycle(user, transport, lifecycle)
+            .await
+            .unwrap()
+    } else {
+        user.serve(transport).await.unwrap()
     }
 }
 
@@ -543,12 +564,13 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
         version,
         decision,
         asked: Arc::default(),
+        thinking: Duration::ZERO,
     };
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
         StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
     );
-    let service = user.clone().serve(transport).await.unwrap();
+    let service = connect(user.clone(), transport).await;
     assert!(told(&service).contains("## Approvals"));
 
     let folder = tempfile::tempdir().unwrap();
@@ -787,6 +809,103 @@ async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_wi
     assert!(minion.stop(Duration::from_secs(5)).await);
 }
 
+/// The result of a call that may answer "Not finished yet": awaited with its tickets until it has one.
+async fn awaited<H: ClientHandler>(
+    service: &rmcp::service::RunningService<RoleClient, H>,
+    mut result: rmcp::model::CallToolResult,
+) -> rmcp::model::CallToolResult {
+    for _ in 0..20 {
+        let text = text_of(&result);
+        if !text.starts_with("Not finished yet.") {
+            return result;
+        }
+        let ticket = text.rsplit("ticket: ").next().unwrap().trim().to_owned();
+        let params = CallToolRequestParams::new("await_call").with_arguments(
+            serde_json::json!({ "ticket": ticket })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        result = service.call_tool(params).await.unwrap();
+    }
+    panic!("never finished: {result:?}");
+}
+
+#[tokio::test]
+async fn a_call_queued_past_the_hold_is_still_asked_about_when_it_waits() {
+    // Before 2026-07-28 the minion asks the client once the call waits; from it, await_call gives the question.
+    queued_past_the_hold(ProtocolVersion::V_2025_11_25).await;
+    queued_past_the_hold(ProtocolVersion::V_2026_07_28).await;
+}
+
+async fn queued_past_the_hold(version: ProtocolVersion) {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(
+        &dir,
+        &agent,
+        None,
+        Vec::new(),
+        false,
+        Modes::default(),
+        SHORT_HOLD,
+    )
+    .await;
+    let url = minion.url("localhost");
+    let allowing = allow_all(&agent);
+    // The user takes longer to answer than the hold: the second call stays queued behind the first past it.
+    let user = User {
+        version,
+        decision: "approve",
+        asked: Arc::default(),
+        thinking: SHORT_HOLD + Duration::from_secs(1),
+    };
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+    );
+    let service = Arc::new(connect(user.clone(), transport).await);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("seen.txt"), "x").unwrap();
+    let arguments = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let params = CallToolRequestParams::new("list_directory")
+        .with_arguments(arguments.as_object().unwrap().clone());
+
+    let first = tokio::spawn({
+        let (service, params) = (Arc::clone(&service), params.clone());
+        async move { service.call_tool(params).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while agent.waiting().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first call waits");
+    let second = service.call_tool(params).await.unwrap();
+    let text = text_of(&second);
+    assert!(
+        text.starts_with("Not finished yet. It runs on")
+            && text.contains("an earlier call of yours"),
+        "{text}"
+    );
+
+    // Each is asked about once it waits, the second after its request answered, and both are carried out.
+    let first = first.await.unwrap();
+    for result in [
+        awaited(&service, first).await,
+        awaited(&service, second).await,
+    ] {
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(text_of(&result).contains("seen.txt"), "{result:?}");
+    }
+    assert_eq!(user.asked.lock().unwrap().len(), 2);
+
+    allowing.abort();
+    let _ = Arc::try_unwrap(service).ok().unwrap().cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
 #[tokio::test]
 async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
     let dir = tempfile::tempdir().unwrap();
@@ -937,5 +1056,255 @@ async fn a_local_minion_serves_plain_http_on_this_computer_only() {
     }
     allowing.abort();
     let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+/// What a client reads of a call over plain HTTP, as a simple client does: its whole body.
+async fn posted(
+    http: &reqwest::Client,
+    minion: &Minion,
+    session: Option<&str>,
+    body: serde_json::Value,
+) -> (Option<String>, String) {
+    let mut request = http
+        .post(minion.url("localhost"))
+        .bearer_auth(minion.token())
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body);
+    if let Some(session) = session {
+        request = request
+            .header("Mcp-Session-Id", session)
+            .header("MCP-Protocol-Version", "2025-06-18");
+    }
+    let response = request.send().await.unwrap();
+    let session = response
+        .headers()
+        .get("Mcp-Session-Id")
+        .map(|value| value.to_str().unwrap().to_owned());
+    (session, response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_note_with_any_characters_is_remembered_and_answered_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(&dir, &agent, None, Vec::new(), true, Modes::default(), HOLD).await;
+    let (allowing, approving) = (allow_all(&agent), approve_all(&agent));
+    let http = reqwest::Client::new();
+    let (session, _) = posted(
+        &http,
+        &minion,
+        None,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "simple", "version": "1.0" } } }),
+    )
+    .await;
+    let session = session.expect("a session");
+    posted(
+        &http,
+        &minion,
+        Some(&session),
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    // The note of a report of a stream cut after 28 bytes, which did not come from here.
+    let note = "Cache nginx di next.myst.it (2026-12-11, sera): mappe $myst_next_skip_user ($uri|$cookie_myst_dev_u) \
+                in /etc/nginx/conf.d/myst-cache-skip.conf; vista ricreata senza user_password, user_form_salt; \
+                rollback: mysql <db> < /root/myst-users-view-before-<db>-20261211.sql.";
+    let call = |id: u64, arguments: serde_json::Value| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "remember", "arguments": arguments } })
+    };
+    // A wrong argument is refused, in full.
+    let (_, refused) = posted(
+        &http,
+        &minion,
+        Some(&session),
+        call(
+            2,
+            serde_json::json!({ "page": "myst", "fact": note, "reason": "Note" }),
+        ),
+    )
+    .await;
+    assert!(
+        refused.contains("`note` is required") && refused.ends_with("\n\n"),
+        "{refused}"
+    );
+    let (_, remembered) = posted(
+        &http,
+        &minion,
+        Some(&session),
+        call(
+            3,
+            serde_json::json!({ "page": "myst", "note": note, "reason": "Note" }),
+        ),
+    )
+    .await;
+    assert!(
+        remembered.contains("Remembered on memory/myst.md."),
+        "{remembered}"
+    );
+    let page = Home::init(dir.path()).unwrap().memory_dir().join("myst.md");
+    assert!(
+        std::fs::read_to_string(page)
+            .unwrap()
+            .contains("<db> < /root/")
+    );
+    allowing.abort();
+    approving.abort();
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_connection_cut_before_its_answer_is_noted_in_the_remote_log() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(
+        &dir,
+        &agent,
+        None,
+        Vec::new(),
+        true,
+        Modes::default(),
+        SHORT_HOLD,
+    )
+    .await;
+    let allowing = allow_all(&agent);
+    let http = reqwest::Client::new();
+    let (session, _) = posted(
+        &http,
+        &minion,
+        None,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "simple", "version": "1.0" } } }),
+    )
+    .await;
+    let session = session.expect("a session");
+    // A call that waits for approval, its connection cut once the answer has begun: by the client, or a tunnel.
+    let folder = tempfile::tempdir().unwrap();
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "list_directory", "arguments": { "path": folder.path(), "reason": "Files" } } })
+    .to_string();
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", minion.port))
+        .await
+        .unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMcp-Session-Id: {session}\r\n\
+         MCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{body}",
+        minion.token(),
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut begun = [0; 512];
+    let read = socket.read(&mut begun).await.unwrap();
+    assert!(String::from_utf8_lossy(&begun[..read]).starts_with("HTTP/1.1 200"));
+    drop(socket);
+
+    let log = Home::init(dir.path())
+        .unwrap()
+        .logs_dir()
+        .join("remote.log");
+    let noted = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(line) = logged
+                .lines()
+                .find(|line| line.contains("minion: the HTTP connection"))
+            {
+                return line.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the cut is noted");
+    assert!(
+        noted.contains("from 127.0.0.1:") && noted.contains("ended in error"),
+        "{noted}"
+    );
+    assert!(!noted.contains(&minion.token()));
+    allowing.abort();
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_ticket_given_again_after_its_question_was_lost_asks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(
+        &dir,
+        &agent,
+        None,
+        Vec::new(),
+        false,
+        Modes::default(),
+        SHORT_HOLD,
+    )
+    .await;
+    let url = minion.url("localhost");
+    let allowing = allow_all(&agent);
+    let user = User {
+        version: ProtocolVersion::V_2026_07_28,
+        decision: "approve",
+        asked: Arc::default(),
+        thinking: SHORT_HOLD + Duration::from_secs(1),
+    };
+    let transport = StreamableHttpClientTransport::with_client(
+        client(&minion),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+    );
+    let service = Arc::new(connect(user.clone(), transport).await);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("seen.txt"), "x").unwrap();
+    let arguments = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let params = CallToolRequestParams::new("list_directory")
+        .with_arguments(arguments.as_object().unwrap().clone());
+    // A first call waits for its answer; a second, queued behind it, gets a ticket.
+    let first = tokio::spawn({
+        let (service, params) = (Arc::clone(&service), params.clone());
+        async move { service.call_tool(params).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while agent.waiting().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first call waits");
+    let second = text_of(&service.call_tool(params).await.unwrap());
+    let ticket = second.rsplit("ticket: ").next().unwrap().trim().to_owned();
+    let await_call = || {
+        let service = Arc::clone(&service);
+        let params = CallToolRequestParams::new("await_call").with_arguments(
+            serde_json::json!({ "ticket": ticket })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        async move { service.call_tool(params).await.unwrap() }
+    };
+    // The ticket brings the second call's question back; the client gives it again, as when that answer was lost.
+    let questioned = tokio::spawn(await_call());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while user.asked.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second call is asked about");
+    let again = awaited(&*service, await_call().await).await;
+    assert!(text_of(&again).contains("seen.txt"), "{again:?}");
+    assert_eq!(user.asked.lock().unwrap().len(), 3);
+    for result in [first.await.unwrap(), questioned.await.unwrap()] {
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    allowing.abort();
+    let _ = Arc::try_unwrap(service).ok().unwrap().cancel().await;
     assert!(minion.stop(Duration::from_secs(5)).await);
 }

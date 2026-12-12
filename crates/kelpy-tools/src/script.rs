@@ -269,6 +269,8 @@ struct Simple {
     /// Its arguments as written, in their case: paths keep theirs.
     written: Vec<String>,
     text: String,
+    /// Run by another program, such as `cmd /c`, `bash -c` or `sudo`, rather than by the line's shell itself.
+    through: bool,
 }
 
 /// Each simple command in `text`. Commands are split at `; | & ( ) { }`, new lines and backquotes, quoted or not,
@@ -312,6 +314,7 @@ fn words(text: &str) -> Vec<String> {
 /// `bash -c`, `cmd /c` or `powershell -Command`, is seen in its place. The words keep their case until then: `sudo -H`
 /// is not `sudo -h`.
 fn simple(mut words: Vec<String>, text: &str) -> Option<Simple> {
+    let mut through = false;
     loop {
         let (first, rest) = words.split_first()?;
         // A variable set for the command.
@@ -328,14 +331,17 @@ fn simple(mut words: Vec<String>, text: &str) -> Option<Simple> {
         if let Some(command) = command_line(name, rest) {
             // The command line it runs, often quoted as one word, is read again into words.
             words = self::words(&command.join(" "));
+            through = true;
         } else if let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == name) {
             words = wrapper.command(rest).to_vec();
+            through = true;
         } else {
             return Some(Simple {
                 name: name.to_owned(),
                 args: rest.iter().map(|arg| arg.to_lowercase()).collect(),
                 written: rest.to_vec(),
                 text: text.to_lowercase(),
+                through,
             });
         }
     }
@@ -824,7 +830,14 @@ impl Simple {
 /// not here, nor what it changes without naming it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Written {
+    /// The files, by their path as written, or from the folder the line starts in once a `cd` of it was read: after
+    /// `cd sub`, `tracked.txt` is `sub/tracked.txt`. A subshell, or another shell given a command line, moves only
+    /// itself: after `bash -c 'cd sub && echo x > f'`, `f` is `sub/f`; after `cmd /c cd sub`, the line is where it
+    /// was. `popd` goes back to the folder of its `pushd`.
     pub files: Vec<String>,
+    /// The files written by a relative path after a change of folder that cannot be read (`cd $DIR`, `cd -`, a
+    /// `popd` without its `pushd`): their folder is not known.
+    pub elsewhere: Vec<String>,
     pub services: Vec<String>,
     pub packages: Vec<String>,
 }
@@ -832,11 +845,51 @@ pub struct Written {
 /// What the command line `text` changes: see [`Written`].
 pub fn written(text: &str) -> Written {
     let mut written = Written::default();
-    for command in commands(text) {
+    // Where each shell of the line is, the line's own first: a subshell, or a command line given to another shell, is
+    // one more, started where the shell that runs it is; its changes of folder end with it.
+    let mut shells: Vec<Shell> = vec![Shell::default()];
+    // Where the shell started by the last command went before running what follows in its quotes, as in
+    // `bash -c 'cd sub && echo x > f'`: the level of that shell, and the shell, with what its `pushd` kept.
+    let mut started: Option<(usize, Shell)> = None;
+    for (command, level) in commands_where(text) {
+        shells.truncate(level + 1);
+        while shells.len() < level + 1 {
+            let shell = match started.take() {
+                Some((at, shell)) if at == shells.len() => shell,
+                _ => Shell {
+                    folder: shells
+                        .last()
+                        .map_or(Folder::Start, |shell| shell.folder.clone()),
+                    pushed: Vec::new(),
+                },
+            };
+            shells.push(shell);
+        }
+        started = None;
+        let Some(command) = command else { continue };
+        let shell = shells.last_mut().expect("the line's shell");
         let words = &command.written;
         let name = command.name.as_str();
-        written.files.extend(redirections(words));
-        written.files.extend(files(name, words));
+        if let Some(change) = changes_folder(name, words) {
+            if command.through {
+                // Another shell moves, not this one: what it runs next in its quotes runs there.
+                let mut child = Shell {
+                    folder: shell.folder.clone(),
+                    pushed: Vec::new(),
+                };
+                child.moves(change);
+                started = Some((level + 1, child));
+            } else {
+                shell.moves(change);
+            }
+            continue;
+        }
+        for file in redirections(words).into_iter().chain(files(name, words)) {
+            match shell.folder.place(&file) {
+                Some(path) => written.files.push(path),
+                None => written.elsewhere.push(file),
+            }
+        }
         written.services.extend(services(name, words));
         let packages = packages(name, words);
         // Installing or removing a package starts or stops its service.
@@ -844,6 +897,173 @@ pub fn written(text: &str) -> Written {
         written.packages.extend(packages);
     }
     written
+}
+
+/// A shell of a command line: where it is, and the folders `pushd` left, the last on top.
+#[derive(Default)]
+struct Shell {
+    folder: Folder,
+    pushed: Vec<Folder>,
+}
+
+impl Shell {
+    fn moves(&mut self, change: Move) {
+        let folder = std::mem::replace(&mut self.folder, Folder::Unknown);
+        self.folder = match change {
+            Move::To(target) => folder.then(target),
+            Move::Push(target) => {
+                self.pushed.push(folder.clone());
+                folder.then(target)
+            }
+            Move::Pop => self.pushed.pop().unwrap_or(Folder::Unknown),
+        };
+    }
+}
+
+/// Each part of `text` between the separators of [`commands`], with its simple command if it has one, and the level
+/// of the shell it runs in: 0 for the line's own; one more inside quotes (a command line given to another shell) and
+/// for each parenthesis open around it (a subshell, `$( )`).
+fn commands_where(text: &str) -> Vec<(Option<Simple>, usize)> {
+    const SEPARATORS: &[char] = &[';', '|', '&', '(', ')', '{', '}', '\n', '\r', '`'];
+    let mut found = Vec::new();
+    let (mut quote, mut depth) = (None::<char>, 0usize);
+    let (mut start, mut level) = (0, 0);
+    for (at, char) in text.char_indices() {
+        match (quote, char) {
+            (None, '"' | '\'') => quote = Some(char),
+            (Some(open), _) if open == char => quote = None,
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if SEPARATORS.contains(&char) {
+            let part = &text[start..at];
+            found.push((simple(words(part), part), level));
+            start = at + char.len_utf8();
+            level = depth + usize::from(quote.is_some());
+        }
+    }
+    let part = &text[start..];
+    found.push((simple(words(part), part), level));
+    found
+}
+
+/// A change of folder: to a folder, `None` when where cannot be read; to one, keeping where it was (`pushd`); back to
+/// the folder kept last (`popd`).
+enum Move {
+    To(Option<String>),
+    Push(Option<String>),
+    Pop,
+}
+
+/// Where the commands of a line run, as they change folder.
+#[derive(Clone, Default)]
+enum Folder {
+    /// The folder the line starts in.
+    #[default]
+    Start,
+    /// A folder, absolute or from the one the line starts in, with `/` between its parts.
+    At(String),
+    /// A folder that cannot be read from the line.
+    Unknown,
+}
+
+impl Folder {
+    /// The folder after a change to `target`, if it can be read.
+    fn then(self, target: Option<String>) -> Self {
+        let Some(target) = target else {
+            return Self::Unknown;
+        };
+        if absolute(&target) {
+            return Self::At(normal(&target));
+        }
+        match self {
+            Self::Start => Self::At(normal(&target)),
+            // Back where the line started, as after `cd sub; cd ..`: not the root.
+            Self::At(folder) if folder.is_empty() => Self::At(normal(&target)),
+            Self::At(folder) => Self::At(normal(&format!("{folder}/{target}"))),
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    /// Where `file` is: by an absolute path as written, from here otherwise; unknown here, none.
+    fn place(&self, file: &str) -> Option<String> {
+        if absolute(file) {
+            return Some(file.to_owned());
+        }
+        match self {
+            Self::Start => Some(file.to_owned()),
+            Self::At(folder) if folder.is_empty() => Some(normal(file)),
+            Self::At(folder) => Some(normal(&format!("{folder}/{file}"))),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The change of folder of a command, if it is one that changes folder; where cannot be read with no folder, `-`, a
+/// variable or `~`, and for a `popd` that names a stack (`popd +1`, `Pop-Location -StackName`).
+fn changes_folder(name: &str, words: &[String]) -> Option<Move> {
+    let push = match name {
+        "cd" | "chdir" | "set-location" | "sl" => false,
+        "pushd" | "push-location" => true,
+        "popd" | "pop-location" if words.is_empty() => return Some(Move::Pop),
+        "popd" | "pop-location" => return Some(Move::To(None)),
+        _ => return None,
+    };
+    let mut words = words.iter();
+    let mut target = None;
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case("-path") || word.eq_ignore_ascii_case("-literalpath") {
+            target = words.next();
+            break;
+        }
+        // cmd's `cd /d D:\site`.
+        if word.eq_ignore_ascii_case("/d") || (word.starts_with('-') && word != "-") {
+            continue;
+        }
+        target = Some(word);
+        break;
+    }
+    let target = target
+        .filter(|target| {
+            *target != "-" && !target.starts_with('~') && !target.contains(['$', '%', '*', '?'])
+        })
+        .cloned();
+    Some(if push {
+        Move::Push(target)
+    } else {
+        Move::To(target)
+    })
+}
+
+/// Whether `path` starts from the root, a drive or the home folder rather than from the folder a command runs in.
+fn absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\', '~', '$', '%'])
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// `path` with `.` and `folder/..` taken out and `/` between its parts (`\` too on Windows); an absolute path keeps
+/// its root. `sub/..` is the empty path: the folder it starts from.
+fn normal(path: &str) -> String {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let root = if path.starts_with(separators) {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(separators) {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            ".." if !root.is_empty() => {}
+            part => parts.push(part),
+        }
+    }
+    format!("{root}{}", parts.join("/"))
 }
 
 /// The files the program `name` writes, moves or removes with the arguments `words`: only the arguments that say
@@ -1561,6 +1781,116 @@ fn packages(name: &str, words: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_of_folder_places_the_files_written_after_it() {
+        let written = |text: &str| {
+            let written = super::written(text);
+            (written.files, written.elsewhere)
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(
+            written("echo a > a.txt && cd sub && echo b > b.txt"),
+            (vec!["a.txt".to_owned(), "sub/b.txt".to_owned()], vec![])
+        );
+        assert_eq!(
+            written("cd /etc/nginx && sed -i s/a/b/ nginx.conf").0,
+            ["/etc/nginx/nginx.conf"]
+        );
+        assert_eq!(
+            written("cd sub; cd ../other; echo > ./c.txt").0,
+            ["other/c.txt"]
+        );
+        assert_eq!(written("cd sub && cd .. && echo > c.txt").0, ["c.txt"]);
+        assert_eq!(written("cd sub && echo > /etc/motd").0, ["/etc/motd"]);
+        assert_eq!(
+            written("Set-Location -Path conf; Set-Content -Path site.conf -Value x").0,
+            ["conf/site.conf"]
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                written("cd /d D:\\site && echo > web.config").0,
+                ["D:/site/web.config"]
+            );
+        }
+        // Only the line's shell changes folder: another shell's `cd`, or a subshell's, ends with it.
+        for elsewhere in [
+            "cmd.exe /c cd sub",
+            "cmd /c \"cd sub\"",
+            "bash -c 'cd sub'",
+            "(cd sub && make)",
+            "x=$(cd sub; pwd)",
+            "sudo cd sub",
+        ] {
+            assert_eq!(
+                written(&format!("{elsewhere}; echo > c.txt")),
+                (vec!["c.txt".to_owned()], vec![]),
+                "{elsewhere}"
+            );
+        }
+        // Another shell, or a subshell, writes where it went, and the line goes on where it was.
+        for (text, files) in [
+            (
+                "bash -c 'cd sub && echo x > f.txt'; echo > g.txt",
+                ["sub/f.txt", "g.txt"],
+            ),
+            (
+                "cmd /c \"cd sub && echo x > f.txt\" && echo > g.txt",
+                ["sub/f.txt", "g.txt"],
+            ),
+            (
+                "(cd sub && echo x > f.txt); echo > g.txt",
+                ["sub/f.txt", "g.txt"],
+            ),
+            (
+                "cd a && (cd b; echo > f.txt) && echo > g.txt",
+                ["a/b/f.txt", "a/g.txt"],
+            ),
+            (
+                "pwsh -Command \"Set-Location sub; Set-Content -Path f.txt -Value x\"; echo > g.txt",
+                ["sub/f.txt", "g.txt"],
+            ),
+            (
+                "pwsh -Command \"Push-Location sub; Pop-Location; Set-Content -Path f.txt -Value x\"; echo > g.txt",
+                ["f.txt", "g.txt"],
+            ),
+            (
+                "bash -c 'pushd sub && pushd deeper && popd && echo x > f.txt'; echo > g.txt",
+                ["sub/f.txt", "g.txt"],
+            ),
+        ] {
+            assert_eq!(
+                written(text),
+                (files.map(str::to_owned).to_vec(), vec![]),
+                "{text}"
+            );
+        }
+        // Back where the line started, then down again from there.
+        assert_eq!(
+            written("cd sub; cd ..; cd sub; echo > c.txt").0,
+            ["sub/c.txt"]
+        );
+        assert_eq!(written("cd sub && cd .. && echo > c.txt").0, ["c.txt"]);
+        // Back where `pushd` left.
+        assert_eq!(written("pushd a && popd && echo > c.txt").0, ["c.txt"]);
+        assert_eq!(
+            written("Push-Location sub; Push-Location deeper; Pop-Location; Set-Content -Path c.txt -Value x").0,
+            ["sub/c.txt"]
+        );
+        // Where a folder cannot be read, the files after it are not placed.
+        for unknown in [
+            "cd \"$SITE\"",
+            "cd",
+            "cd -",
+            "cd ~/site",
+            "popd",
+            "pushd a && popd +1",
+        ] {
+            let (files, elsewhere) = written(&format!("{unknown} && echo > c.txt"));
+            assert_eq!(files, none, "{unknown}");
+            assert_eq!(elsewhere, ["c.txt"], "{unknown}");
+        }
+    }
 
     #[test]
     fn a_command_line_writes_only_what_it_names_where_it_writes() {

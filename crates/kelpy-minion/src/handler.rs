@@ -64,8 +64,19 @@ pub struct Pending {
     result: Outcome,
     /// Stops the call, should the client give it up while it answers the question.
     stop: CancellationToken,
-    /// It waited for approval.
-    waited: bool,
+    standing: Standing,
+    /// Its question went back by this ticket (`await_call`): the ticket given again, the answer was lost.
+    questioned: bool,
+}
+
+/// Where a call stands as to its approval, shared by its requests and the task that follows it once its request
+/// answered: its action once it waits, and whether the client was asked about it.
+type Standing = Arc<Mutex<Stand>>;
+
+#[derive(Default)]
+struct Stand {
+    action: Option<Action>,
+    asked: bool,
 }
 
 /// A call's result: `None` until it ends. Each request that waits for it reads it, and none takes it from another.
@@ -174,8 +185,7 @@ impl ServerHandler for Handler {
         if request.name == AWAIT_CALL {
             return Ok(self
                 .await_call(&client, request.arguments.as_ref(), &context)
-                .await
-                .into());
+                .await);
         }
         let arguments = request
             .arguments
@@ -197,7 +207,7 @@ impl ServerHandler for Handler {
         let asks = context.client_capabilities().as_ref().is_some_and(elicits);
         let progress = Progress::new(&context);
         let mut waited = Some(waited);
-        let mut waiting = false;
+        let standing = Standing::default();
         let held = tokio::time::sleep(self.hold);
         tokio::pin!(held);
         let mut tick = tokio::time::interval(PROGRESS_EVERY);
@@ -212,20 +222,27 @@ impl ServerHandler for Handler {
                 action = async { waited.as_mut().expect("guarded").await }, if waited.is_some() => {
                     waited = None;
                     let Ok(action) = action else { continue };
-                    waiting = true;
+                    lock(&standing).action = Some(action.clone());
                     if !asks {
                         // Approved or not on the minion only.
                         continue;
                     }
                     if returns_questions {
                         // The call goes on while the client answers, and stops if it gives the answer up.
-                        return Ok(self.question(&client, &action, result, giving_up.disarm()));
+                        return Ok(self.question(&client, &action, result, giving_up.disarm(), standing));
                     }
-                    self.ask(&context, &client, action, result.clone());
+                    lock(&standing).asked = true;
+                    self.ask(context.peer.clone(), &client, action, result.clone());
                 }
-                // Not finished in time: the call goes on, and the client awaits it with the ticket.
+                // Not finished in time: the call goes on, and the client awaits it with the ticket. Still queued
+                // behind an earlier call, its approval is followed from now on: before 2026-07-28 the client is asked
+                // when it waits, from it `await_call` asks.
                 () = &mut held => {
-                    return Ok(self.hold(&client, result, giving_up.disarm(), waiting).into());
+                    if let Some(waited) = waited.take() {
+                        let ask_now = asks && !returns_questions;
+                        self.follow(&context, &client, waited, &standing, result.clone(), ask_now);
+                    }
+                    return Ok(self.hold(&client, result, giving_up.disarm(), standing).into());
                 }
                 _ = tick.tick() => progress.tell().await,
             }
@@ -344,7 +361,9 @@ impl Handler {
         action: &Action,
         result: Outcome,
         stop: CancellationToken,
+        standing: Standing,
     ) -> CallToolResponse {
+        lock(&standing).asked = true;
         let pending = next_pending();
         let ticket = Ticket {
             pending,
@@ -367,7 +386,8 @@ impl Handler {
                 since: Instant::now(),
                 result,
                 stop,
-                waited: true,
+                standing,
+                questioned: false,
             },
         );
         let mut questions = InputRequests::new();
@@ -422,7 +442,9 @@ impl Handler {
                     return ended;
                 }
                 () = context.ct.cancelled() => return given_up(),
-                () = &mut held => return self.hold(client, result, giving_up.disarm(), true),
+                () = &mut held => {
+                    return self.hold(client, result, giving_up.disarm(), pending.standing);
+                }
                 _ = tick.tick() => progress.tell().await,
             }
         }
@@ -432,12 +454,11 @@ impl Handler {
     /// request, should the hold run out first, and ends with the call (decided on the minion, or stopped).
     fn ask(
         &self,
-        context: &RequestContext<RoleServer>,
+        peer: rmcp::Peer<RoleServer>,
         client: &Client,
         action: Action,
         mut result: Outcome,
     ) {
-        let peer = context.peer.clone();
         let params = question(client, &action);
         let handler = self.clone();
         tokio::spawn(async move {
@@ -456,6 +477,42 @@ impl Handler {
         });
     }
 
+    /// Follows a call whose request answered before its action waited (it was queued behind an earlier call of the
+    /// client, or still being prepared): once it waits, `standing` knows it, and with `ask_now` the client's user is
+    /// asked, as they would have been while the request lasted.
+    fn follow(
+        &self,
+        context: &RequestContext<RoleServer>,
+        client: &Arc<Client>,
+        waited: oneshot::Receiver<Action>,
+        standing: &Standing,
+        mut result: Outcome,
+        ask_now: bool,
+    ) {
+        let (handler, peer, client, standing) = (
+            self.clone(),
+            context.peer.clone(),
+            Arc::clone(client),
+            Arc::clone(standing),
+        );
+        tokio::spawn(async move {
+            tokio::select! {
+                action = waited => {
+                    let Ok(action) = action else { return };
+                    {
+                        let mut standing = lock(&standing);
+                        standing.action = Some(action.clone());
+                        standing.asked = ask_now;
+                    }
+                    if ask_now {
+                        handler.ask(peer, &client, action, result);
+                    }
+                }
+                _ = outcome(&mut result) => {}
+            }
+        });
+    }
+
     /// Answers that the call is not finished yet, keeping its `result` for `await_call`: from now on it goes on
     /// whatever the client does, but for its disconnection (`stop` is no longer tied to a request).
     fn hold(
@@ -463,7 +520,7 @@ impl Handler {
         client: &Client,
         result: Outcome,
         stop: CancellationToken,
-        waited: bool,
+        standing: Standing,
     ) -> CallToolResult {
         let held = next_pending();
         let Some(ticket) = self.ticket(client, held) else {
@@ -472,6 +529,7 @@ impl Handler {
                  where its result shows",
             )]);
         };
+        let stands = self.stands(&standing);
         remember(
             client,
             held,
@@ -479,10 +537,33 @@ impl Handler {
                 since: Instant::now(),
                 result,
                 stop,
-                waited,
+                standing,
+                questioned: false,
             },
         );
-        not_finished(&ticket, waited, self.hold)
+        not_finished(&ticket, &stands, self.hold)
+    }
+
+    /// Where a call not finished stands, for the client: waiting for approval, approved and running, or not yet
+    /// started (queued behind an earlier call of the client) or running something that asks nothing.
+    fn stands(&self, standing: &Standing) -> String {
+        let standing = lock(standing);
+        match &standing.action {
+            Some(action) if self.agent.waiting().contains(&action.session_id) => format!(
+                "It waits for approval on {}, in Kelpy there{}.",
+                host(),
+                if standing.asked {
+                    ", or from your user, who was asked"
+                } else {
+                    ""
+                }
+            ),
+            Some(_) => format!("It was decided on {} and still runs.", host()),
+            None => format!(
+                "It runs on {}, or waits for an earlier call of yours to end.",
+                host()
+            ),
+        }
     }
 
     /// A ticket for the call `held` of `client`, sealed: good for [`ANSWER_WAIT`], and a new one at each wait.
@@ -494,20 +575,23 @@ impl Handler {
     }
 
     /// `await_call`: the result of the client's call whose ticket it gives, awaited for the hold; not finished by
-    /// then, a new ticket. Giving this request up stops nothing.
+    /// then, a new ticket. A client on 2026-07-28 that can ask its user, and was not asked yet about the call's
+    /// action now waiting, gets the question instead, as the call itself would have given it. Giving this request up
+    /// stops nothing.
     async fn await_call(
         &self,
         client: &Client,
         arguments: Option<&serde_json::Map<String, serde_json::Value>>,
         context: &RequestContext<RoleServer>,
-    ) -> CallToolResult {
+    ) -> CallToolResponse {
         let Some(ticket) = arguments
             .and_then(|arguments| arguments.get("ticket"))
             .and_then(serde_json::Value::as_str)
         else {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{AWAIT_CALL} takes the ticket a call answered with when it was not finished yet"
-            ))]);
+            ))])
+            .into();
         };
         let Ok(Held { held }) = self
             .seal
@@ -516,18 +600,27 @@ impl Handler {
             return CallToolResult::error(vec![ContentBlock::text(
                 "this ticket is not for a call of this client, or it is too old: the call's result shows on the \
                  minion, in this client's conversation",
-            )]);
+            )])
+            .into();
         };
         let found = lock(&client.pending).get_mut(&held).map(|pending| {
             pending.since = Instant::now();
-            (pending.result.clone(), pending.waited)
+            (pending.result.clone(), Arc::clone(&pending.standing))
         });
-        let Some((mut result, waited)) = found else {
+        let Some((mut result, standing)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(
                 "this call's result was given already, or kept too long: it shows on the minion, in this client's \
                  conversation",
-            )]);
+            )])
+            .into();
         };
+        let returns_questions = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+            && context.client_capabilities().as_ref().is_some_and(elicits);
+        if returns_questions && let Some(asked) = self.ask_back(client, held, &standing) {
+            return asked;
+        }
         let progress = Progress::new(context);
         let held_for = tokio::time::sleep(self.hold);
         tokio::pin!(held_for);
@@ -537,20 +630,55 @@ impl Handler {
             tokio::select! {
                 ended = outcome(&mut result) => {
                     lock(&client.pending).remove(&held);
-                    return ended;
+                    return ended.into();
                 }
                 () = context.ct.cancelled() => break,
                 () = &mut held_for => break,
                 _ = tick.tick() => progress.tell().await,
             }
         }
+        if returns_questions && let Some(asked) = self.ask_back(client, held, &standing) {
+            return asked;
+        }
         match self.ticket(client, held) {
-            Some(ticket) => not_finished(&ticket, waited, self.hold),
+            Some(ticket) => not_finished(&ticket, &self.stands(&standing), self.hold).into(),
             None => CallToolResult::error(vec![ContentBlock::text(
                 "the call is not finished, and no new ticket could be made: it goes on on the minion, where its \
                  result shows",
-            )]),
+            )])
+            .into(),
         }
+    }
+
+    /// The question about the held call `held`, should its action wait without the client having been asked, or
+    /// should its question have gone back by this ticket already: the client gives it again when that answer was lost.
+    /// The call then awaits the answer as [`Handler::question`] has it, and by its ticket still.
+    fn ask_back(
+        &self,
+        client: &Client,
+        held: u64,
+        standing: &Standing,
+    ) -> Option<CallToolResponse> {
+        let (result, stop, standing) = {
+            let mut pending = lock(&client.pending);
+            let pending = pending.get_mut(&held)?;
+            let stand = lock(standing);
+            let waits = stand
+                .action
+                .as_ref()
+                .is_some_and(|action| self.agent.waiting().contains(&action.session_id));
+            if !waits || (stand.asked && !pending.questioned) {
+                return None;
+            }
+            pending.questioned = true;
+            (
+                pending.result.clone(),
+                pending.stop.clone(),
+                Arc::clone(&pending.standing),
+            )
+        };
+        let action = lock(&standing).action.clone()?;
+        Some(self.question(client, &action, result, stop, standing))
     }
 
     async fn decide(&self, action: &Action, decided: Decision) {
@@ -610,18 +738,9 @@ async fn outcome(result: &mut Outcome) -> CallToolResult {
 }
 
 /// What a call not finished within the hold answers: where it is, and the ticket to await it with.
-fn not_finished(ticket: &str, waited: bool, hold: Duration) -> CallToolResult {
-    let state = if waited {
-        format!(
-            "It waits for approval on {} (in Kelpy there, or from your user if they were asked), or was approved \
-             and runs.",
-            host()
-        )
-    } else {
-        format!("It still runs on {}.", host())
-    };
+fn not_finished(ticket: &str, stands: &str, hold: Duration) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(format!(
-        "Not finished yet. {state} Do not make the call again: call {AWAIT_CALL} with this ticket to wait for its \
+        "Not finished yet. {stands} Do not make the call again: call {AWAIT_CALL} with this ticket to wait for its \
          result (up to {} s each time; call it again for as long as it answers \"Not finished yet\").\n\nticket: \
          {ticket}",
         hold.as_secs().max(1)
