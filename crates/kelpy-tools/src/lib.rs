@@ -581,14 +581,20 @@ impl Tools {
             "remember",
             "Adds a lasting fact about this server to a page of Kelpy's memory, dated, and lists the page in \
              MEMORY.md: what is installed where and why, decisions, things to know next time. One fact a call, in \
-             the administrator's language; never a secret. Not for what Kelpy changed: it records that itself."
+             the administrator's language; never a secret, which Kelpy does not look for. Not for what Kelpy \
+             changed: it records that itself. The note is kept on one line, its spaces and line breaks made single \
+             spaces, at most 2 KiB; any characters."
                 .into(),
             &[
                 (
                     "page",
-                    "The topic's page: lower-case letters, digits and -, such as nginx or backups.",
+                    "The topic's page: lower-case letters, digits and -, at most 40, such as nginx or backups; not \
+                     server.",
                 ),
-                ("note", "The fact, in one or two sentences."),
+                (
+                    "note",
+                    "The fact, in one or two sentences, at most 2 KiB.",
+                ),
             ],
             &[],
         ));

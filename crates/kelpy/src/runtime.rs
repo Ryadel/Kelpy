@@ -588,6 +588,7 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
         });
     }
     let home = &home;
+    crate::panics::note_in(home.logs_dir().join("kelpy.log"));
     let agent = Arc::new(told(
         &mut ready,
         Agent::new(home, store, config.provider.clone(), Endpoints::default())

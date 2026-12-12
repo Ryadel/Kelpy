@@ -285,6 +285,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         .as_ref()
         .map(|certificate| Arc::clone(&certificate.tls));
     let (serving, stopping) = (tasks.clone(), stop.clone());
+    let connections = Arc::clone(&options.connections);
     tasks.spawn(async move {
         loop {
             let (stream, peer) = tokio::select! {
@@ -295,6 +296,7 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
                 },
             };
             let (tls, router, stopping) = (tls.clone(), router.clone(), stopping.clone());
+            let peer = (peer, Arc::clone(&connections));
             serving.spawn(async move {
                 let Some(tls) = tls else {
                     serve(stream, router, peer, stopping).await;
@@ -363,9 +365,15 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
     })
 }
 
-/// Serves HTTP on the connection `io` from `peer`, until it ends or the minion stops.
-async fn serve<IO>(io: IO, router: axum::Router, peer: SocketAddr, stopping: CancellationToken)
-where
+/// Serves HTTP on the connection `io` from `peer`, until it ends or the minion stops. A connection that ends in error,
+/// such as one cut by the client or a tunnel before its answer was sent, is noted in `logs/remote.log`: the client
+/// sees only that its answer stopped.
+async fn serve<IO>(
+    io: IO,
+    router: axum::Router,
+    (peer, connections): (SocketAddr, Arc<Connections>),
+    stopping: CancellationToken,
+) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = tower::ServiceExt::map_request(
@@ -378,7 +386,11 @@ where
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let connection = builder.serve_connection(TokioIo::new(io), TowerToHyperService::new(service));
     tokio::select! {
-        _ = connection => {}
+        served = connection => if let Err(error) = served {
+            connections.note(&format!(
+                "minion: the HTTP connection from {peer} ended in error, an answer perhaps unfinished: {error}"
+            ));
+        },
         () = stopping.cancelled() => {}
     }
 }

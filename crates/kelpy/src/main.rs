@@ -4,6 +4,7 @@ mod cleanup;
 mod duration;
 mod elevate;
 mod handover;
+mod panics;
 mod platform;
 mod prompt;
 mod runtime;

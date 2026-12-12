@@ -21,6 +21,8 @@ pub const APPROVAL_WAIT: Duration = Duration::from_secs(120);
 /// The most characters of a user name, and of a key with its comment, shown: the client chooses both.
 const MAX_USER: usize = 64;
 const MAX_KEY: usize = 200;
+/// The longest note on a connection logged.
+const MAX_NOTE: usize = 300;
 
 /// What a connection is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -204,14 +206,23 @@ impl Connections {
     /// One line in `logs/remote.log`; best effort, as a full disk must not let a connection in unlogged nor keep
     /// one out: the decision shows in the interfaces either way.
     fn log(&self, view: &ConnectionView, what: &str) {
-        let line = format!(
+        self.write(&format!(
             "{} connection {} from {} as {} with {}: {what}\n",
             utc(unix_now()),
             view.id,
             view.address,
             view.user,
             view.key
-        );
+        ));
+    }
+
+    /// Notes in `logs/remote.log` what happened to a connection outside its decision and its end, such as a minion's
+    /// HTTP connection cut before its answer was sent: `what`, as it can be logged.
+    pub fn note(&self, what: &str) {
+        self.write(&format!("{} {}\n", utc(unix_now()), shown(what, MAX_NOTE)));
+    }
+
+    fn write(&self, line: &str) {
         if let Some(folder) = self.log.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
