@@ -1,5 +1,6 @@
 <script lang="ts">
   import CopyIcon from '@lucide/svelte/icons/copy';
+  import BotIcon from '@lucide/svelte/icons/bot';
   import CheckIcon from '@lucide/svelte/icons/check';
   import DownloadIcon from '@lucide/svelte/icons/download';
   import { Button } from '$lib/components/ui/button';
@@ -34,6 +35,44 @@
     `claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer ${minion.token}"`,
   );
   const codex = $derived(`[mcp_servers.${name}]\nurl = "${url}"\nbearer_token_env_var = "KELPY_MINION_TOKEN"`);
+
+  /** The wiki's guide for agents, as plain text they read well. */
+  const AGENTS_GUIDE = 'https://raw.githubusercontent.com/wiki/Ryadel/Kelpy/Minion-mode-for-agents.md';
+
+  /**
+   * What an AI agent needs to connect and to work with this minion, to paste into its conversation: written as the
+   * administrator speaking to it, with the full guide's address. Never the token: it would stay in the conversation.
+   */
+  const instructions = $derived.by(() => {
+    let server = 'the server';
+    try {
+      if (!minion.local) server = new URL(url).hostname;
+    } catch {
+      // The server, unnamed.
+    }
+    const certificate = minion.local
+      ? `none: plain HTTP on the server only, reached through an SSH tunnel (ssh -L ${minion.port}:127.0.0.1:${minion.port} <user>@<server>), then http://localhost:${minion.port}/mcp`
+      : minion.ca_pem
+        ? `the minion's own CA, kelpy-minion-ca.pem, which I give you: trust it with NODE_EXTRA_CA_CERTS for Claude Code, CODEX_CA_CERTIFICATE for Codex (SHA-256 ${minion.fingerprint})`
+        : 'from a public or organisation CA: nothing to trust';
+    return [
+      `You can work on ${server} through Kelpy in Minion mode: Kelpy serves its tools for that computer over MCP and carries out each of your calls there, under the access and approvals I set. Read the full guide for agents first: ${AGENTS_GUIDE}`,
+      '',
+      'Connecting (MCP, streamable HTTP):',
+      `- Address: ${url}`,
+      '- Token: sent as "Authorization: Bearer <token>", from the environment variable KELPY_MINION_TOKEN. I give it to you apart: never write it in files, commits or messages.',
+      `- Certificate: ${certificate}`,
+      `- Claude Code: claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer $KELPY_MINION_TOKEN" (in PowerShell, $env:KELPY_MINION_TOKEN)`,
+      `- Codex, in ~/.codex/config.toml: [mcp_servers.${name}] with url = "${url}" and bearer_token_env_var = "KELPY_MINION_TOKEN"`,
+      '- The first time, I allow your client in Kelpy\'s console: if the minion answers that it waits to be allowed, tell me, then connect again.',
+      '',
+      'Working:',
+      '- Read the server\'s instructions as you connect: the computer, the account commands run as, how calls are approved, Kelpy\'s memory.',
+      '- Give every call a short reason in my language. One call at a time.',
+      '- A call may wait for my approval. One not finished within about 20 seconds answers "Not finished yet" with a ticket: call await_call with it until it gives the result. Never make the call again.',
+      '- A denied call: do not ask for it again unless I tell you to.',
+    ].join('\n');
+  });
 
   async function renew() {
     busy = true;
@@ -138,5 +177,18 @@
         {@render copyButton('Codex configuration', codex)}
       </div>
     {/if}
+  </div>
+  <div class="grid min-w-0 gap-1">
+    <div>
+      <Button variant="outline" size="sm" onclick={() => copy('instructions', instructions)}>
+        {#if copied === 'instructions'}<CheckIcon /> Copied{:else}<BotIcon /> Copy instructions for your agent{/if}
+      </Button>
+    </div>
+    <p class="minion-hint">
+      To paste into an AI agent's conversation: how to connect and to work with this minion, and the
+      <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents" target="_blank" rel="noreferrer"
+        >guide for agents</a
+      >. Without the token: give it to the agent's configuration apart.
+    </p>
   </div>
 </div>
