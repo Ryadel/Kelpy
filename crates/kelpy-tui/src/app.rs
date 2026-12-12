@@ -12,8 +12,8 @@ use crate::Banner;
 use crate::history::{self, Recall};
 use crate::model::{
     Action, ActionState, AlwaysApproved, ChatEvent, Connection, ContextUse, Conversation, Message,
-    Minion, ProviderInfo, ProviderState, QueuedMessage, Role, RuntimeEvent, Session, Status,
-    provider_state,
+    Minion, MinionAccess, MinionPairing, ProviderInfo, ProviderState, QueuedMessage, Role,
+    RuntimeEvent, Session, Status, provider_state,
 };
 use crate::setup::{self, Call, Lack, Reply, Setup};
 use crate::ui::WIDE;
@@ -31,10 +31,29 @@ pub enum Effect {
     LoadMinion,
     /// Turns Minion mode on or off, for every interface.
     SetMinion(bool),
-    /// Replaces Minion mode's token: the clients connected are dropped.
-    RenewMinionToken,
+    /// Gives the minion's access `id` a new token: its clients are dropped.
+    RenewMinionAccess(String),
+    /// Removes the minion's access `id`: its clients are dropped.
+    RemoveMinionAccess(String),
+    /// Whether each new client of the minion's access `id` is asked about.
+    SetMinionAccessConfirm {
+        id: String,
+        confirm: bool,
+    },
+    /// Whether each new client of the minion is asked about, whatever its access.
+    SetMinionConfirm(bool),
+    /// Makes a new pairing code, in place of the one before: a client exchanges it once for a temporary access.
+    NewMinionPairing,
+    /// Voids the pairing code waiting.
+    CancelMinionPairing,
+    /// Gives the minion's client of the open connection `connection` Full trust, or takes it back: while it has it,
+    /// its calls run without asking, the floor included.
+    SetMinionTrust {
+        connection: u64,
+        trusted: bool,
+    },
     /// Drops the minion's client `id`: its call under way stops, and it cannot connect again until Minion mode
-    /// starts again or the token is renewed.
+    /// starts again or its access's token is renewed.
     DisconnectClient(u64),
     /// Changes what Minion mode's new clients start with.
     SetMinionModes {
@@ -167,11 +186,12 @@ pub enum Focus {
     Message,
 }
 
-/// Where the console's keys go: the clients, or what new clients start with.
+/// Where the console's keys go: the clients, what new clients start with, or the accesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleFocus {
     Clients,
     NewClients,
+    Accesses,
 }
 
 /// The most calls the console keeps in its activity, besides those waiting for approval, kept whatever their age.
@@ -283,6 +303,10 @@ pub struct App {
     pub console_focus: ConsoleFocus,
     /// The client highlighted in the console.
     pub client_cursor: usize,
+    /// The access highlighted in the console.
+    pub access_cursor: usize,
+    /// A new token for an access, or its removal, asked once: the same key again does it, any other forgets it.
+    pub armed: Option<Effect>,
     /// In a narrow console, how to connect shows in place of the activity.
     pub connection_details: bool,
 }
@@ -360,6 +384,8 @@ impl App {
             activity_reads: 0,
             console_focus: ConsoleFocus::Clients,
             client_cursor: 0,
+            access_cursor: 0,
+            armed: None,
             connection_details: false,
         }
     }
@@ -747,9 +773,6 @@ impl App {
             KeyCode::Enter => vec![Effect::SetMinion(self.minion.is_none())],
             KeyCode::Char('a') if !control => self.set_starting(other_access, |approval| approval),
             KeyCode::Char('p') if !control => self.set_starting(|access| access, other_approval),
-            KeyCode::Char('n') if self.minion.is_some() && !control => {
-                vec![Effect::RenewMinionToken]
-            }
             KeyCode::Esc | KeyCode::F(7) => {
                 self.minion_window = false;
                 Vec::new()
@@ -758,20 +781,45 @@ impl App {
         }
     }
 
-    /// The keys of Minion mode's console: Tab between the clients and what new clients start with, Up and Down
-    /// choose a client, `a` and `p` change the System access and Approval mode of the one chosen (its conversation)
-    /// or of new clients, `d` disconnects the one chosen, `n` a new token, `t` turns Minion mode off, `c` how to connect in a narrow console, F7
-    /// Kelpy's own conversations; Ctrl+Y and Ctrl+N decide a client asking, then a call waiting.
+    /// The keys of Minion mode's console: Tab goes from the clients to what new clients start with, then to the
+    /// accesses (Shift+Tab back); Up and Down choose a client, or an access; `a` and `p` change the System access and
+    /// Approval mode of the client chosen (its conversation) or of new clients; `d` disconnects the client chosen;
+    /// `u` gives the client chosen Full trust, pressed twice as its calls then run without asking, and takes it back
+    /// in one press; `n` gives the access chosen a new token, `x` removes it, each pressed twice as its clients are
+    /// dropped; `f` turns its asking about each new client on or off, and, from what new clients start with, the
+    /// minion's; from the accesses, `o` makes a new pairing code and `O` voids the one waiting; `t` turns Minion mode
+    /// off, `c` how to connect in a narrow console, F7 Kelpy's own conversations; Ctrl+Y and Ctrl+N decide a client
+    /// asking, then a call waiting.
     fn console_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let accesses = self.console_focus == ConsoleFocus::Accesses;
+        let armed = self.armed.take();
         match key.code {
             KeyCode::Char('y') if control => self.decide(true),
             KeyCode::Char('n') if control => self.decide(false),
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab => {
                 self.console_focus = match self.console_focus {
                     ConsoleFocus::Clients => ConsoleFocus::NewClients,
-                    ConsoleFocus::NewClients => ConsoleFocus::Clients,
+                    ConsoleFocus::NewClients => ConsoleFocus::Accesses,
+                    ConsoleFocus::Accesses => ConsoleFocus::Clients,
                 };
+                Vec::new()
+            }
+            KeyCode::BackTab => {
+                self.console_focus = match self.console_focus {
+                    ConsoleFocus::Clients => ConsoleFocus::Accesses,
+                    ConsoleFocus::NewClients => ConsoleFocus::Clients,
+                    ConsoleFocus::Accesses => ConsoleFocus::NewClients,
+                };
+                Vec::new()
+            }
+            KeyCode::Up if accesses => {
+                self.access_cursor = self.access_cursor.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Down if accesses => {
+                self.access_cursor =
+                    (self.access_cursor + 1).min(self.access_count().saturating_sub(1));
                 Vec::new()
             }
             KeyCode::Up => {
@@ -785,7 +833,37 @@ impl App {
             }
             KeyCode::Char('a') if !control => self.console_modes(other_access, |approval| approval),
             KeyCode::Char('p') if !control => self.console_modes(|access| access, other_approval),
-            KeyCode::Char('n') if !control => vec![Effect::RenewMinionToken],
+            KeyCode::Char('n') if !control && accesses => {
+                let renew = self
+                    .chosen_access()
+                    .map(|access| Effect::RenewMinionAccess(access.id.clone()));
+                self.twice(renew, armed)
+            }
+            KeyCode::Char('x') if !control && accesses => {
+                let remove = self
+                    .chosen_access()
+                    .map(|access| Effect::RemoveMinionAccess(access.id.clone()));
+                self.twice(remove, armed)
+            }
+            KeyCode::Char('f') if !control && accesses => self
+                .chosen_access()
+                .map(|access| Effect::SetMinionAccessConfirm {
+                    id: access.id.clone(),
+                    confirm: !access.confirm,
+                })
+                .into_iter()
+                .collect(),
+            KeyCode::Char('o') if !control && accesses => vec![Effect::NewMinionPairing],
+            KeyCode::Char('O') if !control && accesses && self.pairing().is_some() => {
+                vec![Effect::CancelMinionPairing]
+            }
+            KeyCode::Char('f') if !control && self.console_focus == ConsoleFocus::NewClients => {
+                self.minion
+                    .as_ref()
+                    .map(|minion| Effect::SetMinionConfirm(!minion.confirm))
+                    .into_iter()
+                    .collect()
+            }
             KeyCode::Char('t') if !control => vec![Effect::SetMinion(false)],
             KeyCode::Char('d') if !control && self.console_focus == ConsoleFocus::Clients => self
                 .clients
@@ -793,6 +871,21 @@ impl App {
                 .map(|client| Effect::DisconnectClient(client.id))
                 .into_iter()
                 .collect(),
+            KeyCode::Char('u') if !control && self.console_focus == ConsoleFocus::Clients => {
+                let Some(client) = self.chosen_client() else {
+                    return Vec::new();
+                };
+                let trust = Effect::SetMinionTrust {
+                    connection: client.id,
+                    trusted: !client.trusted,
+                };
+                // Taken back at once; given only at the second press, as every call then runs without asking.
+                if client.trusted {
+                    vec![trust]
+                } else {
+                    self.twice(Some(trust), armed)
+                }
+            }
             KeyCode::Char('c') if !control => {
                 self.connection_details = !self.connection_details;
                 Vec::new()
@@ -811,8 +904,10 @@ impl App {
         access: impl FnOnce(Access) -> Access,
         approval: impl FnOnce(Approval) -> Approval,
     ) -> Vec<Effect> {
-        if self.console_focus == ConsoleFocus::NewClients {
-            return self.set_starting(access, approval);
+        match self.console_focus {
+            ConsoleFocus::NewClients => return self.set_starting(access, approval),
+            ConsoleFocus::Accesses => return Vec::new(),
+            ConsoleFocus::Clients => {}
         }
         let Some(session) = self
             .clients
@@ -829,6 +924,44 @@ impl App {
                 "approval": approval(session.approval),
             }),
         }]
+    }
+
+    /// `effect` the second time in a row, as `armed` the first time left it; the first time, only remembered.
+    fn twice(&mut self, effect: Option<Effect>, armed: Option<Effect>) -> Vec<Effect> {
+        let Some(effect) = effect else {
+            return Vec::new();
+        };
+        if armed.as_ref() == Some(&effect) {
+            return vec![effect];
+        }
+        self.armed = Some(effect);
+        Vec::new()
+    }
+
+    /// The minion's accesses, as last read.
+    fn access_count(&self) -> usize {
+        self.minion
+            .as_ref()
+            .map_or(0, |minion| minion.accesses.len())
+    }
+
+    /// The access highlighted in the console, if Minion mode is on with one.
+    pub fn chosen_access(&self) -> Option<&MinionAccess> {
+        self.minion.as_ref()?.accesses.get(self.access_cursor)
+    }
+
+    /// The pairing code waiting, while it can still be exchanged.
+    pub fn pairing(&self) -> Option<&MinionPairing> {
+        self.minion
+            .as_ref()?
+            .pairing
+            .as_ref()
+            .filter(|pairing| pairing.expires_at > kelpy_common::unix_now())
+    }
+
+    /// The client highlighted in the console, if one is connected.
+    pub fn chosen_client(&self) -> Option<&Connection> {
+        self.clients.get(self.client_cursor)
     }
 
     /// Changes what new clients start with.
@@ -1130,6 +1263,9 @@ impl App {
                 let was_on = self.minion.is_some();
                 self.minion = minion;
                 self.minion_read = true;
+                self.access_cursor = self
+                    .access_cursor
+                    .min(self.access_count().saturating_sub(1));
                 if self.minion.is_none() {
                     self.console_hidden = false;
                     self.activity.clear();
@@ -1766,7 +1902,16 @@ pub(crate) mod tests {
         app.apply(Update::Minion(Some(Minion {
             port: 7439,
             local: false,
-            token: "t".into(),
+            accesses: vec![MinionAccess {
+                id: "a1".into(),
+                name: "Default".into(),
+                token: "t".into(),
+                created_at: 0,
+                confirm: true,
+                temporary: false,
+            }],
+            confirm: false,
+            address: String::new(),
             fingerprint: "AB".into(),
             ca_pem: Some("pem".into()),
             urls: vec!["https://server:7439/mcp".into()],
@@ -1775,10 +1920,10 @@ pub(crate) mod tests {
             allowed: Vec::new(),
             access: Default::default(),
             approval: Default::default(),
+            pairing: None,
         })));
         // On, its console takes the screen.
         assert!(!app.minion_window && app.console());
-        assert_eq!(app.key(key(KeyCode::Char('n'))), [Effect::RenewMinionToken]);
         assert_eq!(app.key(key(KeyCode::Char('t'))), [Effect::SetMinion(false)]);
         // A client asking meanwhile is decided from the window too; typing goes nowhere.
         app.apply(Update::Connections(vec![Connection {
@@ -1788,6 +1933,7 @@ pub(crate) mod tests {
             user: "claude-code/2.1".into(),
             key: String::new(),
             session_id: None,
+            trusted: false,
         }]));
         assert_eq!(
             app.key(control('y')),
@@ -1848,6 +1994,7 @@ pub(crate) mod tests {
             user: "codex/0.98.0".into(),
             key: String::new(),
             session_id: None,
+            trusted: false,
         }];
         assert_eq!(
             app.key(control('n')),
@@ -1862,15 +2009,17 @@ pub(crate) mod tests {
             Vec::<Effect>::new(),
             "not from new clients"
         );
-        app.key(key(KeyCode::Tab));
+        app.key(key(KeyCode::BackTab));
+        assert_eq!(app.console_focus, ConsoleFocus::Clients);
         assert_eq!(
             app.key(key(KeyCode::Char('d'))),
             [Effect::DisconnectClient(1)]
         );
-        // Typing goes nowhere; `n` renews the token, `t` turns Minion mode off.
-        assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+        // Typing goes nowhere; the accesses' keys only work on them; `t` turns Minion mode off.
+        for typed in ['x', 'n', 'f'] {
+            assert!(app.key(key(KeyCode::Char(typed))).is_empty(), "{typed}");
+        }
         assert!(app.input.is_empty());
-        assert_eq!(app.key(key(KeyCode::Char('n'))), [Effect::RenewMinionToken]);
         assert_eq!(app.key(key(KeyCode::Char('t'))), [Effect::SetMinion(false)]);
         // F7: Kelpy's own conversations, and back.
         app.key(key(KeyCode::F(7)));
@@ -2012,6 +2161,161 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_minion_console_renews_removes_and_confirms_the_access_chosen() {
+        let mut app = crate::ui::tests::serving();
+        // Tab: the clients, what new clients start with, the accesses, and back; Shift+Tab the other way.
+        assert_eq!(app.console_focus, ConsoleFocus::Clients);
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.console_focus, ConsoleFocus::NewClients);
+        // From what new clients start with, `f` asks about every new client, or not.
+        assert_eq!(
+            app.key(key(KeyCode::Char('f'))),
+            [Effect::SetMinionConfirm(true)]
+        );
+        app.minion.as_mut().unwrap().confirm = true;
+        assert_eq!(
+            app.key(key(KeyCode::Char('f'))),
+            [Effect::SetMinionConfirm(false)]
+        );
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.console_focus, ConsoleFocus::Accesses);
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.console_focus, ConsoleFocus::Clients);
+        app.key(key(KeyCode::BackTab));
+        assert_eq!(app.console_focus, ConsoleFocus::Accesses);
+
+        // The first access is chosen; `n`, `x` and `f` act on it, `n` and `x` pressed twice in a row.
+        assert!(app.key(key(KeyCode::Char('n'))).is_empty());
+        assert_eq!(app.armed, Some(Effect::RenewMinionAccess("a1".into())));
+        assert_eq!(
+            app.key(key(KeyCode::Char('n'))),
+            [Effect::RenewMinionAccess("a1".into())]
+        );
+        assert_eq!(app.armed, None);
+        // Another key in between forgets the first press.
+        assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Up));
+        assert!(app.key(key(KeyCode::Char('n'))).is_empty());
+        app.key(key(KeyCode::Char('z')));
+        assert_eq!(app.armed, None);
+        assert_eq!(
+            app.key(key(KeyCode::Char('f'))),
+            [Effect::SetMinionAccessConfirm {
+                id: "a1".into(),
+                confirm: false,
+            }]
+        );
+        // Down chooses the next one, not a client; it stops at the last.
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.access_cursor, 1);
+        assert_eq!(app.client_cursor, 0);
+        assert_eq!(
+            app.key(key(KeyCode::Char('f'))),
+            [Effect::SetMinionAccessConfirm {
+                id: "b2".into(),
+                confirm: true,
+            }]
+        );
+        assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+        assert_eq!(
+            app.key(key(KeyCode::Char('x'))),
+            [Effect::RemoveMinionAccess("b2".into())]
+        );
+        // `a`, `p` and `d` are not the accesses' keys.
+        for typed in ['a', 'p', 'd'] {
+            assert!(app.key(key(KeyCode::Char(typed))).is_empty(), "{typed}");
+        }
+        // Read back with one access fewer: the one chosen stays within them.
+        let mut minion = app.minion.clone().unwrap();
+        minion.accesses.truncate(1);
+        app.apply(Update::Minion(Some(minion)));
+        assert_eq!(app.access_cursor, 0);
+        // With none left, nothing to act on.
+        let mut minion = app.minion.clone().unwrap();
+        minion.accesses.clear();
+        app.apply(Update::Minion(Some(minion)));
+        for typed in ['n', 'x', 'f'] {
+            assert!(app.key(key(KeyCode::Char(typed))).is_empty(), "{typed}");
+        }
+
+        // Minion mode's window has no `n` any more.
+        app.minion_window = true;
+        assert!(app.key(key(KeyCode::Char('n'))).is_empty());
+    }
+
+    #[test]
+    fn the_minion_console_makes_and_voids_pairing_codes_from_the_accesses() {
+        let mut app = crate::ui::tests::serving();
+        // Not from the clients.
+        assert!(app.key(key(KeyCode::Char('o'))).is_empty());
+        app.key(key(KeyCode::BackTab));
+        assert_eq!(app.console_focus, ConsoleFocus::Accesses);
+        // `o` makes one in a single press, each time in place of the one before.
+        assert_eq!(app.key(key(KeyCode::Char('o'))), [Effect::NewMinionPairing]);
+        assert_eq!(app.armed, None);
+        let shift = |char| KeyEvent::new(KeyCode::Char(char), KeyModifiers::SHIFT);
+        // `O` voids the one shown, only if one is.
+        assert!(app.key(shift('O')).is_empty());
+        let mut minion = app.minion.clone().unwrap();
+        minion.pairing = Some(MinionPairing {
+            code: "ABCD-EFGH".into(),
+            expires_at: kelpy_common::unix_now() + 600,
+        });
+        app.apply(Update::Minion(Some(minion)));
+        assert_eq!(app.key(shift('O')), [Effect::CancelMinionPairing]);
+        assert_eq!(app.key(key(KeyCode::Char('o'))), [Effect::NewMinionPairing]);
+        // Past its time it is not shown, and there is nothing to void.
+        app.minion
+            .as_mut()
+            .unwrap()
+            .pairing
+            .as_mut()
+            .unwrap()
+            .expires_at = kelpy_common::unix_now() - 1;
+        assert_eq!(app.pairing(), None);
+        assert!(app.key(shift('O')).is_empty());
+    }
+
+    #[test]
+    fn full_trust_for_a_minion_client_takes_two_presses_and_one_to_take_back() {
+        let mut app = crate::ui::tests::serving();
+        assert_eq!(app.console_focus, ConsoleFocus::Clients);
+        let trust = |trusted| Effect::SetMinionTrust {
+            connection: 1,
+            trusted,
+        };
+        // Given at the second press in a row.
+        assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+        assert_eq!(app.armed, Some(trust(true)));
+        assert_eq!(app.key(key(KeyCode::Char('u'))), [trust(true)]);
+        assert_eq!(app.armed, None);
+        // Any other key in between forgets the first press.
+        for other in [KeyCode::Char('z'), KeyCode::Down, KeyCode::Tab] {
+            assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+            app.key(key(other));
+            assert_eq!(app.armed, None, "{other:?}");
+            if other == KeyCode::Tab {
+                app.key(key(KeyCode::BackTab));
+            }
+            assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+            app.armed = None;
+        }
+        // Taken back in one press.
+        app.clients[0].trusted = true;
+        assert_eq!(app.key(key(KeyCode::Char('u'))), [trust(false)]);
+        assert_eq!(app.armed, None);
+        // Not from the accesses, nor without a client.
+        app.key(key(KeyCode::BackTab));
+        assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+        app.key(key(KeyCode::Tab));
+        app.clients.clear();
+        assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+        assert_eq!(app.armed, None);
+    }
+
+    #[test]
     fn a_minion_without_ai_opens_no_setup_by_itself_and_points_to_an_approval_waiting_elsewhere() {
         let mut app = App::new(Banner::default(), true);
         let none = crate::setup::tests::info(json!(null), None);
@@ -2019,7 +2323,16 @@ pub(crate) mod tests {
         app.apply(Update::Minion(Some(Minion {
             port: 7439,
             local: false,
-            token: "t".into(),
+            accesses: vec![MinionAccess {
+                id: "a1".into(),
+                name: "Default".into(),
+                token: "t".into(),
+                created_at: 0,
+                confirm: true,
+                temporary: false,
+            }],
+            confirm: false,
+            address: String::new(),
             fingerprint: "AB".into(),
             ca_pem: None,
             urls: Vec::new(),
@@ -2028,6 +2341,7 @@ pub(crate) mod tests {
             allowed: Vec::new(),
             access: Default::default(),
             approval: Default::default(),
+            pairing: None,
         })));
         assert!(app.setup.is_none());
         assert!(app.provider.problem.is_some());
@@ -2480,6 +2794,7 @@ pub(crate) mod tests {
             user: "root".into(),
             key: "ssh-ed25519 SHA256:abc".into(),
             session_id: None,
+            trusted: false,
         }]));
         assert_eq!(
             app.key(control('n')),

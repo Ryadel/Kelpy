@@ -1,28 +1,125 @@
 //! Turning Minion mode on and off while Kelpy runs: from `--minion` at the start, or from the interfaces. At most one
 //! minion at a time; the interfaces are told each change, including a minion that closed by itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kelpy_common::{lock, unix_now};
 use kelpy_core::agent::{Access, Agent, Approval, Modes};
 use kelpy_core::events::Event;
-use serde::Serialize;
+use kelpy_core::private_file;
+use serde::{Deserialize, Serialize};
 
+use crate::accesses::{Grant, Pairing};
 use crate::{Busy, Minion, MinionError, MinionOptions, Network};
 
-/// What a minion's start needs that does not change between starts.
-pub struct SwitchOptions {
+/// Where the settings chosen in an interface are kept, for the next start.
+const SETTINGS_FILE: &str = "minion-settings.json";
+
+/// Turned on from an interface, Minion mode closes after this long without calls, unless chosen otherwise.
+pub const IDLE_CLOSE: u64 = 60 * 60;
+
+/// How a minion starts: from the command line, or as last chosen in an interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
     /// The port; 0 lets the system choose.
     pub port: u16,
-    /// Where clients connect from without asking.
-    pub allowed: Vec<Network>,
-    pub data_dir: PathBuf,
-    pub certificate: Option<(PathBuf, PathBuf)>,
-    pub names: Vec<String>,
     /// On this computer only, over plain HTTP (see [`MinionOptions::local`]).
     pub local: bool,
+    /// The owner's certificate chain and key (PEM files), in place of the minion's own CA.
+    pub certificate: Option<(PathBuf, PathBuf)>,
+    /// Names or addresses clients reach this computer by that it cannot see itself, such as a public address.
+    pub names: Vec<String>,
+    /// Addresses or networks whose clients are let in without asking, even when their access, or the minion,
+    /// confirms each new client.
+    pub allowed: Vec<String>,
+    /// Turned on from an interface, closes after this many seconds without calls; never if none.
+    pub idle_close: Option<u64>,
+    /// Asks about each new client, whatever its access.
+    pub confirm: bool,
+    /// The address clients use, as given to them, such as `http://localhost:5539/mcp` through an SSH tunnel; the
+    /// first one known if none.
+    pub address: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port: crate::DEFAULT_PORT,
+            local: false,
+            certificate: None,
+            names: Vec::new(),
+            allowed: Vec::new(),
+            idle_close: Some(IDLE_CLOSE),
+            confirm: false,
+            address: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings as given, checked and tidied: names and networks trimmed, the networks readable, nothing that
+    /// does not go with a local minion.
+    pub fn checked(mut self) -> Result<Self, String> {
+        let tidy = |list: &mut Vec<String>| {
+            for item in list.iter_mut() {
+                *item = item.trim().to_owned();
+            }
+            list.retain(|item| !item.is_empty());
+        };
+        tidy(&mut self.names);
+        tidy(&mut self.allowed);
+        self.networks()?;
+        if let Some((cert, key)) = &self.certificate
+            && (cert.as_os_str().is_empty() || key.as_os_str().is_empty())
+        {
+            return Err("Your certificate needs both its file and its key's".to_owned());
+        }
+        if self.local && (self.certificate.is_some() || !self.names.is_empty()) {
+            return Err(
+                "On this computer only, the minion has no certificate: no certificate of yours, no other address"
+                    .to_owned(),
+            );
+        }
+        self.address = self
+            .address
+            .map(|address| address.trim().to_owned())
+            .filter(|address| !address.is_empty());
+        if let Some(address) = &self.address
+            && !(address.starts_with("http://") || address.starts_with("https://"))
+        {
+            return Err(
+                "The address clients use starts with https:// (or http:// through an SSH tunnel)"
+                    .to_owned(),
+            );
+        }
+        Ok(self)
+    }
+
+    pub fn networks(&self) -> Result<Vec<Network>, String> {
+        self.allowed.iter().map(|network| network.parse()).collect()
+    }
+
+    /// The settings last chosen in an interface, kept in `data_dir`.
+    pub fn kept(data_dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(data_dir.join(SETTINGS_FILE)).ok()?;
+        serde_json::from_str::<Self>(&text).ok()?.checked().ok()
+    }
+
+    fn keep(&self, data_dir: &Path) -> Result<(), MinionError> {
+        std::fs::create_dir_all(data_dir)?;
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        private_file::write(&data_dir.join(SETTINGS_FILE), text.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// What a minion's start needs.
+pub struct SwitchOptions {
+    pub settings: Settings,
+    pub data_dir: PathBuf,
     /// What a new client's conversation starts with (see [`MinionOptions::modes`]).
     pub modes: Modes,
     pub agent: Arc<Agent>,
@@ -35,47 +132,122 @@ pub struct MinionView {
     pub port: u16,
     /// On this computer only, over plain HTTP, for clients through an SSH tunnel: no certificate.
     pub local: bool,
-    /// What clients send as `Authorization: Bearer <token>`.
-    pub token: String,
+    /// The accesses: a client that sends one's token as `Authorization: Bearer <token>` is let in, or asked about
+    /// when its access, or the minion, confirms each new client.
+    pub accesses: Vec<AccessView>,
+    /// Each new client is asked about, whatever its access.
+    pub confirm: bool,
+    /// The pairing code waiting to be exchanged for a temporary access, if any.
+    pub pairing: Option<PairingView>,
     /// The fingerprint of the minion's CA, or of the owner's certificate; empty when local.
     pub fingerprint: String,
     /// The minion's CA, as PEM, for clients to trust; none with the owner's certificate.
     pub ca_pem: Option<String>,
     /// The addresses to connect to, one for each name or address known.
     pub urls: Vec<String>,
+    /// The address given to clients: the one chosen, or the first known.
+    pub address: String,
     /// Unix time, in seconds.
     pub since: i64,
     /// Closes after this many seconds without calls, if it does.
     pub idle_close: Option<u64>,
-    /// Where clients connect from without asking, as addresses or networks.
+    /// Where clients are let in from without asking, even when confirmed, as addresses or networks.
     pub allowed: Vec<String>,
     /// What a new client's conversation starts with.
     pub access: Access,
     pub approval: Approval,
 }
 
+/// An access, as the interfaces show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccessView {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    /// Unix time, in seconds.
+    pub created_at: i64,
+    /// Each new client that comes with its token is asked about.
+    pub confirm: bool,
+    /// Given for a pairing code: gone when Minion mode stops.
+    pub temporary: bool,
+}
+
+/// A pairing code, as the interfaces show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingView {
+    /// As typed, such as `ABCD-EFGH`.
+    pub code: String,
+    /// Unix time, in seconds, after which it is no longer exchanged.
+    pub expires_at: i64,
+}
+
+impl From<Pairing> for PairingView {
+    fn from(pairing: Pairing) -> Self {
+        Self {
+            code: pairing.code,
+            expires_at: pairing.expires_at,
+        }
+    }
+}
+
+impl From<Grant> for AccessView {
+    fn from(grant: Grant) -> Self {
+        Self {
+            id: grant.id,
+            name: grant.name,
+            token: grant.token,
+            created_at: grant.created_at,
+            confirm: grant.confirm,
+            temporary: grant.temporary,
+        }
+    }
+}
+
 pub struct Switch {
-    options: SwitchOptions,
-    /// The minion serving, if any, with what the interfaces show of it. A tokio mutex: starting one awaits.
+    data_dir: PathBuf,
+    agent: Arc<Agent>,
+    busy: Busy,
+    /// The minion serving, if any. A tokio mutex: starting one awaits.
     current: tokio::sync::Mutex<Option<Arc<Minion>>>,
-    shown: Mutex<Option<MinionView>>,
-    /// What new clients start with: from the options, then as the administrator changes it.
+    /// The same, read without waiting, with what the interfaces show of it that does not change.
+    shown: Mutex<Option<(Arc<Minion>, MinionView)>>,
+    /// How the next start goes, and what new clients start with: from the options, then as the administrator
+    /// changes them.
+    settings: Mutex<Settings>,
     modes: Mutex<Modes>,
 }
 
 impl Switch {
     pub fn new(options: SwitchOptions) -> Arc<Self> {
         Arc::new(Self {
-            modes: Mutex::new(options.modes),
-            options,
+            data_dir: options.data_dir,
+            agent: options.agent,
+            busy: options.busy,
             current: tokio::sync::Mutex::new(None),
             shown: Mutex::new(None),
+            settings: Mutex::new(options.settings),
+            modes: Mutex::new(options.modes),
         })
     }
 
     /// Minion mode now, if on.
     pub fn view(&self) -> Option<MinionView> {
-        lock(&self.shown).clone()
+        let shown = lock(&self.shown);
+        let (minion, view) = shown.as_ref()?;
+        let mut view = view.clone();
+        view.accesses = minion
+            .accesses()
+            .into_iter()
+            .map(AccessView::from)
+            .collect();
+        view.confirm = minion.confirm();
+        view.pairing = minion.pairing().map(PairingView::from);
+        Some(view)
+    }
+
+    /// How the next start goes.
+    pub fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
     }
 
     /// What new clients' conversations start with, on or off.
@@ -96,12 +268,30 @@ impl Switch {
         if let Some(minion) = current.as_ref() {
             minion.set_modes(modes);
         }
-        if let Some(view) = lock(&self.shown).as_mut() {
+        if let Some((_, view)) = lock(&self.shown).as_mut() {
             view.access = access;
             view.approval = approval;
         }
         drop(current);
         self.changed();
+    }
+
+    /// Turns Minion mode on with `settings`, kept for the next start too, as chosen in an interface. On already, it
+    /// stays as it is.
+    pub async fn enable_with(
+        self: &Arc<Self>,
+        settings: Settings,
+    ) -> Result<MinionView, MinionError> {
+        let settings = settings.checked().map_err(MinionError::Access)?;
+        {
+            let current = self.current.lock().await;
+            if current.is_none() {
+                settings.keep(&self.data_dir)?;
+                *lock(&self.settings) = settings.clone();
+            }
+        }
+        self.enable(settings.idle_close.map(Duration::from_secs))
+            .await
     }
 
     /// Turns Minion mode on, closing after `idle` without calls if given. On already, it stays as it is.
@@ -115,38 +305,48 @@ impl Switch {
         {
             return Ok(view);
         }
-        let options = &self.options;
+        let settings = self.settings();
+        let allowed = settings.networks().map_err(MinionError::Access)?;
         let minion = Arc::new(
             crate::start(MinionOptions {
-                port: options.port,
-                allowed: options.allowed.clone(),
-                data_dir: options.data_dir.clone(),
-                certificate: options.certificate.clone(),
-                names: options.names.clone(),
-                local: options.local,
+                port: settings.port,
+                allowed: allowed.clone(),
+                data_dir: self.data_dir.clone(),
+                certificate: settings.certificate.clone(),
+                names: settings.names.clone(),
+                local: settings.local,
                 modes: self.modes(),
-                agent: Arc::clone(&options.agent),
-                connections: Arc::clone(options.agent.connections()),
+                agent: Arc::clone(&self.agent),
+                connections: Arc::clone(self.agent.connections()),
                 idle,
-                busy: Arc::clone(&options.busy),
+                busy: Arc::clone(&self.busy),
                 hold: crate::HOLD,
+                confirm: settings.confirm,
             })
             .await?,
         );
+        let urls: Vec<String> = minion.names.iter().map(|name| minion.url(name)).collect();
         let view = MinionView {
             port: minion.port,
             local: minion.local,
-            token: minion.token(),
+            accesses: Vec::new(),
+            confirm: settings.confirm,
+            pairing: None,
             fingerprint: minion.fingerprint.clone(),
             ca_pem: minion.ca_pem.clone(),
-            urls: minion.names.iter().map(|name| minion.url(name)).collect(),
+            address: settings
+                .address
+                .clone()
+                .or_else(|| urls.first().cloned())
+                .unwrap_or_default(),
+            urls,
             since: unix_now(),
             idle_close: idle.map(|idle| idle.as_secs()),
-            allowed: options.allowed.iter().map(ToString::to_string).collect(),
+            allowed: allowed.iter().map(ToString::to_string).collect(),
             access: self.modes().access,
             approval: self.modes().approval,
         };
-        *lock(&self.shown) = Some(view.clone());
+        *lock(&self.shown) = Some((Arc::clone(&minion), view));
         *current = Some(Arc::clone(&minion));
         drop(current);
         self.changed();
@@ -167,30 +367,95 @@ impl Switch {
                 switch.changed();
             }
         });
-        Ok(view)
+        Ok(self.view().expect("just turned on"))
     }
 
-    /// Replaces the token with a new one, kept for the next starts: the clients connected are dropped. Off, the next
-    /// start uses the new one.
-    pub async fn renew_token(&self) -> Result<Option<MinionView>, MinionError> {
+    /// The minion serving, or why there is none.
+    async fn serving(&self) -> Result<Arc<Minion>, MinionError> {
+        self.current
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| MinionError::Access("Minion mode is off".to_owned()))
+    }
+
+    /// A new access named `name`, kept for the next starts too.
+    pub async fn add_access(&self, name: &str) -> Result<AccessView, MinionError> {
+        let grant = self.serving().await?.add_access(name)?;
+        self.changed();
+        Ok(grant.into())
+    }
+
+    /// Removes the access `id`: its clients are dropped. Tells whether it was there.
+    pub async fn remove_access(&self, id: &str) -> Result<bool, MinionError> {
+        let removed = self.serving().await?.remove_access(id)?;
+        if removed {
+            self.changed();
+        }
+        Ok(removed)
+    }
+
+    /// Gives the access `id` a new token: its clients are dropped, and need the new one.
+    pub async fn renew_access(&self, id: &str) -> Result<Option<AccessView>, MinionError> {
+        let renewed = self.serving().await?.renew_access(id)?;
+        if renewed.is_some() {
+            self.changed();
+        }
+        Ok(renewed.map(AccessView::from))
+    }
+
+    /// Asks about each new client of the access `id`, or not, from now on. Tells whether the access is there.
+    pub async fn set_access_confirm(&self, id: &str, confirm: bool) -> Result<bool, MinionError> {
+        let found = self.serving().await?.set_access_confirm(id, confirm)?;
+        if found {
+            self.changed();
+        }
+        Ok(found)
+    }
+
+    /// A new pairing code, in place of the one before, to exchange once for a temporary access.
+    pub async fn new_pairing(&self) -> Result<PairingView, MinionError> {
+        let pairing = self.serving().await?.new_pairing();
+        self.changed();
+        Ok(pairing.into())
+    }
+
+    /// Voids the pairing code waiting. Tells whether there was one.
+    pub async fn cancel_pairing(&self) -> Result<bool, MinionError> {
+        let cancelled = self.serving().await?.cancel_pairing();
+        if cancelled {
+            self.changed();
+        }
+        Ok(cancelled)
+    }
+
+    /// Gives the client of the connection `connection` Full trust, or takes it back, from `by` (see
+    /// [`Minion::set_trusted`]). Tells whether it is connected.
+    pub async fn set_trusted(&self, connection: u64, trusted: bool, by: &str) -> bool {
         let current = self.current.lock().await;
-        let Some(minion) = current.as_ref() else {
-            crate::new_token(&self.options.data_dir)?;
-            return Ok(None);
-        };
-        let token = minion.renew_token()?;
-        let view = lock(&self.shown).as_mut().map(|view| {
-            view.token = token;
-            view.clone()
-        });
+        current
+            .as_ref()
+            .is_some_and(|minion| minion.set_trusted(connection, trusted, by).is_some())
+    }
+
+    /// Asks about each new client, whatever its access, or not: now if on, and at the next start.
+    pub async fn set_confirm(&self, confirm: bool) -> Result<(), MinionError> {
+        let current = self.current.lock().await;
+        let mut settings = self.settings();
+        settings.confirm = confirm;
+        settings.keep(&self.data_dir)?;
+        *lock(&self.settings) = settings;
+        if let Some(minion) = current.as_ref() {
+            minion.set_confirm(confirm);
+        }
         drop(current);
         self.changed();
-        Ok(view)
+        Ok(())
     }
 
     /// Disconnects the client of the connection `connection`, as the interfaces list it: it is refused until
-    /// Minion mode starts again or the token is renewed, and its calls stop, as when the client gives them up: the
-    /// one under way and those queued behind it. Tells whether it was connected.
+    /// Minion mode starts again or its access's token is renewed, and its calls stop, as when the client gives them
+    /// up: the one under way and those queued behind it. Tells whether it was connected.
     pub async fn disconnect(&self, connection: u64) -> bool {
         let current = self.current.lock().await;
         current
@@ -209,6 +474,81 @@ impl Switch {
     }
 
     fn changed(&self) {
-        self.options.agent.events().publish(Event::MinionChanged);
+        self.agent.events().publish(Event::MinionChanged);
+    }
+}
+
+/// The settings from the command line, or else as last chosen in an interface: `given` when it differs from the
+/// defaults, which is what the command line gives without minion options.
+pub fn settings_for(given: Settings, data_dir: &Path) -> Settings {
+    let defaults = Settings {
+        idle_close: given.idle_close,
+        ..Settings::default()
+    };
+    if given != defaults {
+        return given;
+    }
+    Settings::kept(data_dir).unwrap_or(given)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_chosen_last_count_unless_the_command_line_gives_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = Settings {
+            port: 7440,
+            local: true,
+            allowed: vec![" 127.0.0.1 ".to_owned(), String::new()],
+            idle_close: None,
+            address: Some(" http://localhost:5539/mcp ".to_owned()),
+            ..Settings::default()
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(chosen.allowed, ["127.0.0.1"]);
+        assert_eq!(chosen.address.as_deref(), Some("http://localhost:5539/mcp"));
+        chosen.keep(dir.path()).unwrap();
+        // Without minion options on the command line: as chosen last.
+        assert_eq!(settings_for(Settings::default(), dir.path()), chosen);
+        // With some: as given.
+        let given = Settings {
+            port: 7441,
+            ..Settings::default()
+        };
+        assert_eq!(settings_for(given.clone(), dir.path()), given);
+        // Nothing chosen yet: the defaults.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            settings_for(Settings::default(), empty.path()),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn settings_that_do_not_go_together_are_refused() {
+        let local_with_name = Settings {
+            local: true,
+            names: vec!["minion.example".to_owned()],
+            ..Settings::default()
+        };
+        assert!(local_with_name.checked().is_err());
+        let network = Settings {
+            allowed: vec!["not a network".to_owned()],
+            ..Settings::default()
+        };
+        assert!(network.checked().is_err());
+        let address = Settings {
+            address: Some("minion.example:7439".to_owned()),
+            ..Settings::default()
+        };
+        assert!(address.checked().is_err());
+        let half_certificate = Settings {
+            certificate: Some((PathBuf::from("cert.pem"), PathBuf::new())),
+            ..Settings::default()
+        };
+        assert!(half_certificate.checked().is_err());
     }
 }

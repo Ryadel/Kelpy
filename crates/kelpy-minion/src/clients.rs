@@ -1,11 +1,14 @@
-//! The clients of a minion. Each one, told apart by its address and the program it says it is (the name and version
-//! it gives over MCP, or else its `User-Agent`), is asked about once
-//! on the minion's interfaces, like an SSH connection, unless its address was allowed when Kelpy started; allowed, it
-//! stays allowed until the minion stops or the administrator disconnects it, refused or disconnected, it stays
-//! refused until the minion starts again or its token is renewed. Its calls show in a conversation of its own, made at its first call, one call at a time.
+//! The clients of a minion. Each one is told apart by its address, the program it says it is (the name and version
+//! it gives over MCP, or else its `User-Agent`) and the access whose token it sent. Let in by its access, it is
+//! asked about once on the minion's interfaces only when that access, or the minion, confirms each new client, and
+//! then not from an address allowed when Kelpy started.
+//! Allowed, it stays allowed until the minion stops or the administrator disconnects it; refused or disconnected, it
+//! stays refused until the minion starts again or its access's token is renewed. Its calls show in a conversation of
+//! its own, made at its first call, one call at a time.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +43,8 @@ pub struct Client {
     /// Listed as connected while held: given up when the administrator disconnects it, even while one of its
     /// requests still holds the client.
     open: Mutex<Option<Open>>,
+    /// Full trust, in memory only: read as each of its calls is decided, gone with the client.
+    pub trusted: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -57,9 +62,21 @@ impl Client {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    address: IpAddr,
-    agent: String,
+pub struct Key {
+    pub address: IpAddr,
+    pub agent: String,
+    /// The id of the access it came in by.
+    pub via: String,
+}
+
+/// How a client came in, as the interfaces show it.
+pub struct Via {
+    /// The id of the access.
+    pub id: String,
+    /// "the access Office PC".
+    pub shown: String,
+    /// Let in without asking: neither its access nor the minion confirms each new client.
+    pub trusted: bool,
 }
 
 enum Entry {
@@ -88,14 +105,20 @@ pub struct Clients {
     stop: CancellationToken,
 }
 
-/// The clients known with the token as it is: a decision is kept only for the token it was asked with.
+/// The clients known with the accesses' tokens as they are: a decision is kept only for the token it was asked with.
 #[derive(Default)]
 struct Entries {
     known: HashMap<Key, Entry>,
-    /// Which token they are for: one more at each renewal.
-    generation: u64,
-    /// Ends the questions still waiting when the token is renewed.
-    renewed: CancellationToken,
+    /// Which token of each access the clients are for: one more at each renewal or removal.
+    generations: HashMap<String, u64>,
+    /// Ends the questions of an access still waiting when its token is renewed or it is removed.
+    renewed: HashMap<String, CancellationToken>,
+}
+
+impl Entries {
+    fn generation(&self, via: &str) -> u64 {
+        self.generations.get(via).copied().unwrap_or(0)
+    }
 }
 
 impl Clients {
@@ -114,35 +137,49 @@ impl Clients {
         }
     }
 
-    /// Which token the clients are known for: read together with the token (see [`Clients::admit`]).
-    pub fn generation(&self) -> u64 {
-        lock(&self.entries).generation
+    /// Which token of the access `via` the clients are known for: read together with the token (see
+    /// [`Clients::admit`]).
+    pub fn generation(&self, via: &str) -> u64 {
+        lock(&self.entries).generation(via)
     }
 
-    /// The client at `address` that says it is `agent` (as [`named`] or [`shown`] give it), once allowed: asked
-    /// about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision, unless its address is
-    /// allowed. `generation` is [`Clients::generation`] as it was when the request's token was found right: with the
-    /// token renewed since, the request is refused.
+    /// The client at `address` that says it is `agent` (as [`named`] or [`shown`] give it), come in `via` an access,
+    /// once allowed: let in at once when `via` is trusted or its address allowed, otherwise asked
+    /// about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision. `generation` is
+    /// [`Clients::generation`] as it was when the request's token was found right: with an access renewed or
+    /// removed since, the request is refused.
     pub async fn admit(
         self: &Arc<Self>,
         address: IpAddr,
         agent: String,
+        via: &Via,
         generation: u64,
     ) -> Result<Arc<Client>, Refused> {
-        let key = Key { address, agent };
+        let key = Key {
+            address,
+            agent,
+            via: via.id.clone(),
+        };
         let mut decided = {
             let mut entries = lock(&self.entries);
-            if entries.generation != generation {
+            if entries.generation(&via.id) != generation {
                 return Err(Refused::Renewed);
             }
-            let renewed = entries.renewed.clone();
+            let renewed = entries.renewed.entry(via.id.clone()).or_default().clone();
             let entries = &mut entries.known;
             match entries.get(&key) {
                 Some(Entry::Allowed(client)) => return Ok(Arc::clone(client)),
                 Some(Entry::Refused) => return Err(Refused::Denied),
                 Some(Entry::Waiting(decided)) => decided.clone(),
-                None if self.allowed.iter().any(|network| network.contains(address)) => {
-                    let open = self.connections.allow(request(&key), "--minion-allow");
+                None if via.trusted
+                    || self.allowed.iter().any(|network| network.contains(address)) =>
+                {
+                    let how = if via.trusted {
+                        via.shown.clone()
+                    } else {
+                        "--minion-allow".to_owned()
+                    };
+                    let open = self.connections.allow(request(&key, &via.shown), &how);
                     let client = client(&key, open);
                     entries.insert(key, Entry::Allowed(Arc::clone(&client)));
                     return Ok(client);
@@ -150,14 +187,14 @@ impl Clients {
                 None => {
                     let (tell, decided) = watch::channel(());
                     entries.insert(key.clone(), Entry::Waiting(decided.clone()));
-                    self.ask(key.clone(), tell, generation, renewed);
+                    self.ask(key.clone(), via.shown.clone(), tell, generation, renewed);
                     decided
                 }
             }
         };
         let _ = tokio::time::timeout(ADMIT_WAIT, decided.changed()).await;
         let entries = lock(&self.entries);
-        if entries.generation != generation {
+        if entries.generation(&via.id) != generation {
             return Err(Refused::Renewed);
         }
         match entries.known.get(&key) {
@@ -172,6 +209,7 @@ impl Clients {
     fn ask(
         self: &Arc<Self>,
         key: Key,
+        shown: String,
         tell: watch::Sender<()>,
         generation: u64,
         renewed: CancellationToken,
@@ -181,7 +219,7 @@ impl Clients {
             let decided = tokio::select! {
                 () = clients.stop.cancelled() => None,
                 () = renewed.cancelled() => return,
-                decided = clients.connections.ask(request(&key)) => decided,
+                decided = clients.connections.ask(request(&key, &shown)) => decided,
             };
             let entry = match decided {
                 Some(open) => Entry::Allowed(client(&key, open)),
@@ -189,7 +227,7 @@ impl Clients {
             };
             let mut entries = lock(&clients.entries);
             // Decided just as the token was renewed: the client is asked about again with the new one.
-            if entries.generation == generation {
+            if entries.generation(&key.via) == generation {
                 entries.known.insert(key, entry);
                 drop(entries);
                 let _ = tell.send(());
@@ -210,33 +248,75 @@ impl Clients {
         })?;
         entries.known.insert(key, Entry::Refused);
         drop(entries);
+        client.trusted.store(false, Ordering::SeqCst);
         client.revoked.cancel();
         lock(&client.open).take();
         Some(client.label.clone())
     }
 
-    /// Forgets every client, for a token renewed: they are no longer listed as connected, their calls stop, the
-    /// questions still waiting end, and a request that came with the old token is refused.
-    pub fn clear(&self) {
+    /// Gives the allowed client whose connection is `connection` Full trust, or takes it back, from `by`, such as
+    /// `in the Web UI`: its calls decided from now on, those queued included, follow it. Returns its label, if it is
+    /// connected.
+    pub fn set_trusted(&self, connection: u64, trusted: bool, by: &str) -> Option<String> {
+        let entries = lock(&self.entries);
+        let client = entries.known.values().find_map(|entry| match entry {
+            Entry::Allowed(client) if client.connection == connection => Some(Arc::clone(client)),
+            _ => None,
+        })?;
+        drop(entries);
+        let open = lock(&client.open);
+        // Disconnected meanwhile: nothing to trust.
+        let open = open.as_ref()?;
+        client.trusted.store(trusted, Ordering::SeqCst);
+        open.set_trusted(trusted, by);
+        Some(client.label.clone())
+    }
+
+    /// Forgets the clients come in by the access `via`, for its token renewed or the access removed: they are no
+    /// longer listed as connected, their calls stop, their questions still waiting end, and a request that came with
+    /// the old token is refused.
+    pub fn clear(&self, via: &str) {
         let mut entries = lock(&self.entries);
-        entries.generation += 1;
-        for entry in entries.known.values() {
+        *entries.generations.entry(via.to_owned()).or_default() += 1;
+        entries.known.retain(|key, entry| {
+            if key.via != via {
+                return true;
+            }
             if let Entry::Allowed(client) = entry {
+                client.trusted.store(false, Ordering::SeqCst);
+                client.revoked.cancel();
+                lock(&client.open).take();
+            }
+            false
+        });
+        if let Some(renewed) = entries.renewed.remove(via) {
+            renewed.cancel();
+        }
+    }
+
+    /// Forgets every client, for the minion stopping.
+    pub fn clear_all(&self) {
+        let mut entries = lock(&self.entries);
+        for (key, entry) in entries.known.drain().collect::<Vec<_>>() {
+            if let Entry::Allowed(client) = entry {
+                client.trusted.store(false, Ordering::SeqCst);
                 client.revoked.cancel();
             }
+            *entries.generations.entry(key.via).or_default() += 1;
         }
-        entries.known.clear();
-        std::mem::take(&mut entries.renewed).cancel();
+        for (_, renewed) in entries.renewed.drain() {
+            renewed.cancel();
+        }
     }
 }
 
-/// What a client asks, as the minion's interfaces show it.
-fn request(key: &Key) -> Request {
+/// What a client asks, as the minion's interfaces show it: come in by `shown`, an access.
+fn request(key: &Key, shown: &str) -> Request {
     Request {
         kind: ConnectionKind::Minion,
         address: key.address.to_string(),
         user: key.agent.clone(),
-        key: "MCP client with the minion's token".to_owned(),
+        key: format!("MCP client with {shown}"),
         fingerprint: String::new(),
     }
 }
@@ -250,6 +330,7 @@ fn client(key: &Key, open: Open) -> Arc<Client> {
         revoked: CancellationToken::new(),
         connection: open.id(),
         open: Mutex::new(Some(open)),
+        trusted: Arc::default(),
     })
 }
 

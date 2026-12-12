@@ -303,6 +303,7 @@ impl Handler {
                         session_id,
                         &client.label,
                         (&name, arguments.clone()),
+                        Arc::clone(&client.trusted),
                         waiting,
                     );
                     tokio::pin!(call);

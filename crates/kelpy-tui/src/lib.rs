@@ -560,9 +560,41 @@ impl Runner {
                 }
                 Ok(Update::Activity { read, actions })
             }),
-            Effect::RenewMinionToken => {
-                self.spawn(async move { Ok(Update::Minion(api.renew_minion_token().await?)) })
-            }
+            // Each change to the accesses, or to asking, is read back with the rest of Minion mode.
+            Effect::RenewMinionAccess(id) => self.spawn(async move {
+                api.renew_minion_access(&id).await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::RemoveMinionAccess(id) => self.spawn(async move {
+                api.remove_minion_access(&id).await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::SetMinionAccessConfirm { id, confirm } => self.spawn(async move {
+                api.set_minion_access_confirm(&id, confirm).await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::SetMinionConfirm(confirm) => self.spawn(async move {
+                api.set_minion_confirm(confirm).await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::NewMinionPairing => self.spawn(async move {
+                api.new_minion_pairing().await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            Effect::CancelMinionPairing => self.spawn(async move {
+                api.cancel_minion_pairing().await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
+            // Full trust is read back with the clients.
+            Effect::SetMinionTrust {
+                connection,
+                trusted,
+            } => self.spawn(async move {
+                api.set_minion_client_trust(connection, trusted).await?;
+                let connections = api.connections().await?;
+                let _ = updates.send(Update::Clients(connections.open)).await;
+                Ok(Update::Connections(connections.waiting))
+            }),
             Effect::SetMinion(on) => {
                 self.spawn(async move { Ok(Update::Minion(api.set_minion(on).await?)) })
             }

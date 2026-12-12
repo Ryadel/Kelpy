@@ -3,6 +3,39 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.3 (unreleased)
+
+Minion mode gives each computer or person an access of its own, lets in a client with an access's token without
+asking unless you choose to confirm each one, sets up an AI agent's computer once for every start, pairs a client
+for now with a one-time code, and can give one client Full trust.
+
+- **Named accesses**: each with its own token, added, renewed and removed in the console. Renewing or removing one
+  drops only the clients that came in by it. They are kept in `data/minion-accesses.json`; the token of the versions
+  before becomes the access *Default*, so the clients already set up keep connecting.
+- **Confirming each new client, by choice**: a client with an access's token is let in. *Confirm each new client*
+  on an access, or for every access in the console or with `--minion-confirm-clients`, asks about each new client
+  as before. *Default* keeps confirming, as the versions before did. `--minion-allow` lets clients in without being
+  confirmed, never without a token.
+- **Advanced start options in the Web UI**: the port, the connection (the minion's CA, your certificate, or this
+  computer only for an SSH tunnel), other names of this computer, the address clients use, confirmation, the
+  addresses let in without confirming and when Minion mode closes. Kept for the next start; the command line's
+  options count instead.
+- **The address clients use**: shown first in the console and used in the lines for clients, such as the local
+  port of an SSH tunnel.
+- **The minion's CA at `/ca.pem`**: served by the minion to anyone, without a token, to compare with the
+  fingerprint shown in the console.
+- **Instructions for your agent, set up once**: the agent first checks whether Kelpy's tools are in its session
+  already; otherwise it trusts the CA, registers the server for the user with the token read from
+  `KELPY_MINION_TOKEN`, which you set and the agent never sees, and asks for a new conversation.
+- **Pairing code**: *New pairing code* in the console shows a code valid 10 minutes, once. A client sends it to the
+  minion at `/pair` and gets a temporary access of its own, listed with the others and gone when Minion mode stops.
+  Five wrong codes void it; every exchange and wrong code is logged, never the code.
+- **Full trust**: a switch on a connected client's row, confirmed with a warning (`u` twice in the terminal UI).
+  That client's calls run without asking, the actions that always ask included, and even in Read-only; never with
+  access None. Its conversation's modes do not change and decide again at once when it is turned off, for the
+  calls already queued too. It ends when the client disconnects or Minion mode stops. Each call it let through is
+  marked *Ran under Full trust*; turning it on or off is logged.
+
 ## 0.7.2 (2026-12-12)
 
 Kelpy follows where each shell of a command goes, so its own writes are no longer taken for changes made by someone

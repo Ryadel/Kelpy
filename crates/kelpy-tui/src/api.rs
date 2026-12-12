@@ -4,7 +4,9 @@ use futures_util::Stream;
 use kelpy_client::{Client, ClientError, Method};
 use serde_json::json;
 
-use crate::model::{Connections, Conversation, Minion, ProviderInfo, Session, StartingModes};
+use crate::model::{
+    Connections, Conversation, Minion, MinionPairing, ProviderInfo, Session, StartingModes,
+};
 
 /// A conversation as listed, with whether an action of it waits for approval.
 #[derive(serde::Deserialize)]
@@ -135,10 +137,48 @@ impl Api {
             .await
     }
 
-    /// A new token for Minion mode, kept for the next starts too: the clients connected are dropped.
-    pub(crate) async fn renew_minion_token(&self) -> Result<Option<Minion>, ClientError> {
+    /// A new token for the minion's access `id`, kept for the next starts too: its clients are dropped.
+    pub(crate) async fn renew_minion_access(&self, id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/minion/accesses/{id}/token");
+        self.0.act(Method::POST, &path, None::<&()>).await
+    }
+
+    /// Removes the minion's access `id`: its clients are dropped.
+    pub(crate) async fn remove_minion_access(&self, id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/minion/accesses/{id}");
+        self.0.act(Method::DELETE, &path, None::<&()>).await
+    }
+
+    /// Whether each new client of the minion's access `id` is asked about.
+    pub(crate) async fn set_minion_access_confirm(
+        &self,
+        id: &str,
+        confirm: bool,
+    ) -> Result<(), ClientError> {
+        let path = format!("/api/minion/accesses/{id}/confirm");
+        let body = json!({ "confirm": confirm });
+        self.0.act(Method::PUT, &path, Some(&body)).await
+    }
+
+    /// A new pairing code, in place of the one before: a client exchanges it once for a temporary access.
+    pub(crate) async fn new_minion_pairing(&self) -> Result<MinionPairing, ClientError> {
         self.0
-            .send(Method::POST, "/api/minion/token", &json!({}))
+            .send(Method::POST, "/api/minion/pairing", &json!({}))
+            .await
+    }
+
+    /// Voids the pairing code waiting.
+    pub(crate) async fn cancel_minion_pairing(&self) -> Result<(), ClientError> {
+        self.0
+            .act(Method::DELETE, "/api/minion/pairing", None::<&()>)
+            .await
+    }
+
+    /// Whether each new client of the minion is asked about, whatever its access.
+    pub(crate) async fn set_minion_confirm(&self, confirm: bool) -> Result<(), ClientError> {
+        let body = json!({ "confirm": confirm });
+        self.0
+            .act(Method::PUT, "/api/minion/confirm", Some(&body))
             .await
     }
 
@@ -163,10 +203,22 @@ impl Api {
     }
 
     /// Drops the minion's client `id`, as listed among the open connections: it cannot connect again until Minion
-    /// mode starts again or the token is renewed.
+    /// mode starts again or its access's token is renewed.
     pub(crate) async fn disconnect_client(&self, id: u64) -> Result<(), ClientError> {
         let path = format!("/api/minion/clients/{id}/disconnect");
         self.0.act(Method::POST, &path, None::<&()>).await
+    }
+
+    /// Gives the minion's client `id`, as listed among the open connections, Full trust or takes it back: while it
+    /// has it, its calls run without asking, the floor included.
+    pub(crate) async fn set_minion_client_trust(
+        &self,
+        id: u64,
+        trusted: bool,
+    ) -> Result<(), ClientError> {
+        let path = format!("/api/minion/clients/{id}/trust");
+        let body = json!({ "trusted": trusted, "interface": "terminal" });
+        self.0.act(Method::PUT, &path, Some(&body)).await
     }
 
     pub(crate) async fn cancel(&self, session: i64) -> Result<(), ClientError> {

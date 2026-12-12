@@ -103,7 +103,7 @@ export interface Action {
    * What "Always approve" had to do with it: `approved` with it, the later commands of its kind of risk then run
    * without asking; `ran` without asking because the conversation always approves its kind of risk.
    */
-  always?: 'approved' | 'ran';
+  always?: 'approved' | 'ran' | 'trusted';
 }
 
 /** A change to the system, as its card shows it before it runs. */
@@ -1194,6 +1194,8 @@ export interface RemoteConnection {
   allowed_by: string | null;
   /** A minion's client: its conversation, once made at its first call. */
   session_id?: number;
+  /** A minion's client with Full trust: its calls run without asking. */
+  trusted?: boolean;
 }
 
 export const fetchConnections = () =>
@@ -1203,11 +1205,37 @@ export const fetchConnections = () =>
 export const decideConnection = (id: number, allow: boolean) =>
   post(`/api/connections/${id}/${allow ? 'allow' : 'deny'}`, { interface: 'web' });
 
+/** An access to Minion mode: a name and its own token. A client that sends the token is let in, or asked about when
+ * the access, or the minion, confirms each new client. */
+export interface MinionAccess {
+  id: string;
+  name: string;
+  token: string;
+  /** Unix time, in seconds. */
+  created_at: number;
+  /** Each new client that comes with its token is asked about. */
+  confirm: boolean;
+  /** Given for a pairing code: gone when Minion mode stops. */
+  temporary?: boolean;
+}
+
+/** A pairing code waiting to be exchanged once, by a client, for a temporary access. */
+export interface MinionPairing {
+  /** As typed, such as `ABCD-EFGH`. */
+  code: string;
+  /** Unix time, in seconds, after which it is no longer exchanged. */
+  expires_at: number;
+}
+
 /** Minion mode, when on: this Kelpy's tools served over MCP to another Kelpy or an MCP client. */
 export interface MinionView {
   port: number;
-  /** What each client sends as `Authorization: Bearer <token>`. */
-  token: string;
+  /** The accesses, each with the token its clients send as `Authorization: Bearer <token>`. */
+  accesses: MinionAccess[];
+  /** Each new client is asked about, whatever its access. */
+  confirm: boolean;
+  /** The pairing code waiting, if any. */
+  pairing?: MinionPairing | null;
   /** The SHA-256 fingerprint of the minion's CA, or of the owner's certificate. */
   fingerprint: string;
   /** The minion's CA, as PEM, for clients to trust; none with the owner's certificate. */
@@ -1216,25 +1244,73 @@ export interface MinionView {
   local?: boolean;
   /** The addresses to connect to, one for each name or address known. */
   urls: string[];
+  /** The address given to clients: the one chosen when turning it on, or the first known. */
+  address: string;
   /** Unix time, in seconds. */
   since: number;
   /** Closes after this many seconds without calls, if it does. */
   idle_close: number | null;
-  /** Where clients connect from without asking (`--minion-allow`), as addresses or networks. */
+  /** Where clients are let in from without asking even when confirmed (`--minion-allow`). */
   allowed: string[];
   /** What a new client's conversation starts with (`--minion-access`, `--minion-approval`). */
   access?: Access;
   approval?: Approval;
 }
 
+/** How Minion mode starts: as last chosen, or as given on the command line. */
+export interface MinionSettings {
+  /** 0 lets the system choose. */
+  port: number;
+  /** On this computer only, over plain HTTP, for clients through an SSH tunnel. */
+  local: boolean;
+  /** Your certificate's file and its key's, on this computer, in place of the minion's own CA. */
+  certificate: [string, string] | null;
+  /** Addresses or names clients reach this computer by that it cannot see itself. */
+  names: string[];
+  /** Addresses or networks let in without asking even when confirmed. */
+  allowed: string[];
+  /** Closes after this many seconds without calls; never if null. */
+  idle_close: number | null;
+  /** Asks about each new client, whatever its access. */
+  confirm: boolean;
+  /** The address clients use, such as http://localhost:5539/mcp through an SSH tunnel; the first known if null. */
+  address: string | null;
+}
+
 export const fetchMinion = () => json<MinionView | null>('/api/minion');
 
-/** A new token for Minion mode, kept for the next starts too: the clients connected are dropped. */
-export const renewMinionToken = () => json<MinionView | null>('/api/minion/token', { method: 'POST' });
+/** How Minion mode starts next. */
+export const fetchMinionSettings = () => json<MinionSettings>('/api/minion/settings');
 
-/** Turns Minion mode on (closing after an hour without calls) or off. */
-export const setMinion = (on: boolean) =>
-  json<MinionView | null>('/api/minion', { method: 'POST', body: JSON.stringify({ on }) });
+/** Turns Minion mode on, with the settings given (kept for the next start) or as last chosen, or off. */
+export const setMinion = (on: boolean, settings?: MinionSettings) =>
+  json<MinionView | null>('/api/minion', { method: 'POST', body: JSON.stringify({ on, settings }) });
+
+/** A new access named `name`, with a token of its own, kept for the next starts. */
+export const addMinionAccess = (name: string) =>
+  json<MinionAccess>('/api/minion/accesses', { method: 'POST', body: JSON.stringify({ name }) });
+
+/** Removes an access: its clients are dropped, and its token lets nobody in. */
+export async function removeMinionAccess(id: string): Promise<void> {
+  await request(`/api/minion/accesses/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** A new token for an access: its clients are dropped, and need the new one. */
+export const renewMinionAccess = (id: string) =>
+  json<MinionAccess>(`/api/minion/accesses/${encodeURIComponent(id)}/token`, { method: 'POST' });
+
+/** Asks about each new client of an access, or not. */
+export async function setMinionAccessConfirm(id: string, confirm: boolean): Promise<void> {
+  await request(`/api/minion/accesses/${encodeURIComponent(id)}/confirm`, {
+    method: 'PUT',
+    body: JSON.stringify({ confirm }),
+  });
+}
+
+/** Asks about each new client whatever its access, or not, now and at the next start. */
+export async function setMinionConfirm(confirm: boolean): Promise<void> {
+  await request('/api/minion/confirm', { method: 'PUT', body: JSON.stringify({ confirm }) });
+}
 
 /** What a minion's new clients start with: System access Read-only or Full, Approval mode Ask or Auto. */
 export interface MinionModes {
@@ -1249,9 +1325,28 @@ export const fetchMinionModes = () => json<MinionModes>('/api/minion/modes');
 export const saveMinionModes = (modes: MinionModes) =>
   json<MinionModes>('/api/minion/modes', { method: 'PUT', body: JSON.stringify(modes) });
 
+/** A new pairing code, in place of the one before. */
+export const newMinionPairing = () => json<MinionPairing>('/api/minion/pairing', { method: 'POST' });
+
+/** Voids the pairing code waiting. */
+export async function cancelMinionPairing(): Promise<void> {
+  await request('/api/minion/pairing', { method: 'DELETE' });
+}
+
+/**
+ * Gives a client of Minion mode Full trust, by its connection's number, or takes it back: while on, its calls run
+ * without asking, the floor included.
+ */
+export async function setMinionClientTrust(id: number, trusted: boolean): Promise<void> {
+  await request(`/api/minion/clients/${id}/trust`, {
+    method: 'PUT',
+    body: JSON.stringify({ trusted, interface: 'web' }),
+  });
+}
+
 /**
  * Disconnects a client of Minion mode, by its connection's number: refused from then on, until Minion mode starts
- * again or the token is renewed; its call under way stops.
+ * again or its access's token is renewed; its call under way stops.
  */
 export async function disconnectMinionClient(id: number): Promise<void> {
   await request(`/api/minion/clients/${id}/disconnect`, { method: 'POST' });

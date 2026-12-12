@@ -54,6 +54,9 @@ pub struct ConnectionView {
     /// A minion's client: its conversation, once made at its first call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<i64>,
+    /// A minion's client with Full trust: its calls run without asking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,6 +181,7 @@ impl Connections {
             since: unix_now(),
             allowed_by: None,
             session_id: None,
+            trusted: false,
         }
     }
 
@@ -265,6 +269,29 @@ impl Open {
             .get_mut(&self.id)
             .is_some_and(|view| view.session_id.replace(session_id) != Some(session_id));
         if changed {
+            self.connections.events.publish(Event::ConnectionsChanged);
+        }
+    }
+
+    /// Shows the connection with Full trust, or without, as `by` set it, such as `in the Web UI`: logged.
+    pub fn set_trusted(&self, trusted: bool, by: &str) {
+        let view = {
+            let mut state = lock(&self.connections.state);
+            match state.open.get_mut(&self.id) {
+                Some(view) if view.trusted != trusted => {
+                    view.trusted = trusted;
+                    Some(view.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(view) = view {
+            let what = if trusted {
+                format!("Full trust on {by}: its calls run without asking")
+            } else {
+                format!("Full trust off {by}")
+            };
+            self.connections.log(&view, &what);
             self.connections.events.publish(Event::ConnectionsChanged);
         }
     }

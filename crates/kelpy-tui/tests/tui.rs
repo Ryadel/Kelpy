@@ -74,12 +74,11 @@ async fn runtime_with(
             Arc::clone(&agent),
         )),
         kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
-            port: 0,
-            allowed: Vec::new(),
+            settings: kelpy_minion::Settings {
+                port: 0,
+                ..kelpy_minion::Settings::default()
+            },
             data_dir: home.data_dir(),
-            certificate: None,
-            names: Vec::new(),
-            local: false,
             modes: Default::default(),
             agent: Arc::clone(&agent),
             busy: Arc::new(|| Box::new(())),
@@ -340,7 +339,7 @@ async fn f7_turns_minion_mode_on_and_shows_how_to_connect() {
         "each client's own model decides what to do.",
         "Address",
         "https://localhost:",
-        "Token",
+        "Default (asks about each new client)",
         "New clients start with",
         "No client yet",
         "t turn off",
@@ -391,7 +390,13 @@ async fn the_minion_console_shows_each_clients_call_live_with_its_reason() {
         let (waiting, _) = tokio::sync::oneshot::channel();
         let arguments = serde_json::json!({ "reason": "See what runs here" }).to_string();
         client
-            .minion_call(session.id, label, ("system_info", arguments), waiting)
+            .minion_call(
+                session.id,
+                label,
+                ("system_info", arguments),
+                Arc::default(),
+                waiting,
+            )
             .await
             .unwrap();
         let _ = done.send(());
@@ -407,6 +412,38 @@ async fn the_minion_console_shows_each_clients_call_live_with_its_reason() {
         "↳ See what runs here",
         "✓",
     ] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_minion_console_makes_a_pairing_code_for_one_client() {
+    let (api, _agent) = runtime(&[]).await;
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, 30)).unwrap();
+    let options = Options {
+        banner: Banner::default(),
+        stops_runtime: true,
+        screen: Screen::Full,
+        background: Background::Dark,
+        open: None,
+    };
+    // On, then the accesses, then `o`: the code shows with the key that voids it, which the keys' row has no room
+    // for at this width.
+    let pause = Duration::from_millis(300);
+    let keys = paced(
+        vec![
+            (Duration::from_millis(500), vec![key(KeyCode::F(7))]),
+            (pause, vec![key(KeyCode::Enter)]),
+            (Duration::from_millis(800), vec![key(KeyCode::BackTab)]),
+            (pause, vec![key(KeyCode::Char('o'))]),
+        ],
+        Duration::from_secs(1),
+    );
+    kelpy_tui::run(&mut terminal, keys, api, options)
+        .await
+        .unwrap();
+    let shown = screen(&terminal);
+    for expected in ["Pairing code ", "  O void", "o pairing code"] {
         assert!(shown.contains(expected), "{expected}\n{shown}");
     }
 }

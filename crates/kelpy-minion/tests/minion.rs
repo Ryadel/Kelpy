@@ -72,9 +72,22 @@ async fn minion_with(
         idle,
         busy: Arc::new(|| Box::new(())),
         hold,
+        confirm: false,
     })
     .await
     .unwrap()
+}
+
+/// The token of the access *Default*, made at the first start: its clients are asked about, as before accesses had
+/// names.
+fn token(minion: &Minion) -> String {
+    minion.accesses()[0].token.clone()
+}
+
+/// Gives the access *Default* a new token, and returns it.
+fn renew(minion: &Minion) -> String {
+    let id = minion.accesses()[0].id.clone();
+    minion.renew_access(&id).unwrap().unwrap().token
 }
 
 /// An HTTPS client that trusts the minion's CA and nothing else.
@@ -225,7 +238,7 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     let allowing = allow_all(&agent);
     let transport = StreamableHttpClientTransport::with_client(
         http,
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = ClientConfig::new(
         ClientCapabilities::default(),
@@ -293,7 +306,7 @@ async fn a_client_with_the_token_and_allowed_lists_and_calls_the_tools() {
     // A browser page is refused by its Origin, token or not.
     let from_a_page = client(&minion)
         .post(&url)
-        .bearer_auth(minion.token())
+        .bearer_auth(token(&minion))
         .header("Origin", "https://example.com")
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
@@ -329,7 +342,7 @@ async fn a_client_from_an_allowed_address_connects_without_asking_but_with_the_t
     // Nobody allows it: it is let in by its address, listed and logged as such.
     let transport = StreamableHttpClientTransport::with_client(
         http,
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = tokio::time::timeout(Duration::from_secs(10), ().serve(transport))
         .await
@@ -359,7 +372,7 @@ async fn a_disconnected_client_stays_out_until_the_token_is_renewed() {
                 .auth_header(token),
         )
     };
-    let service = ().serve(connect(minion.token())).await.unwrap();
+    let service = ().serve(connect(token(&minion))).await.unwrap();
     assert!(!service.list_all_tools().await.unwrap().is_empty());
     let open = agent.connections().view().open;
     assert_eq!(open.len(), 1);
@@ -370,10 +383,10 @@ async fn a_disconnected_client_stays_out_until_the_token_is_renewed() {
     assert!(agent.connections().view().open.is_empty());
     assert!(service.list_all_tools().await.is_err());
     let _ = service.cancel().await;
-    assert!(().serve(connect(minion.token())).await.is_err());
+    assert!(().serve(connect(token(&minion))).await.is_err());
 
     // A new token lets it in again.
-    let token = minion.renew_token().unwrap();
+    let token = renew(&minion);
     let again = ().serve(connect(token)).await.unwrap();
     assert!(!again.list_all_tools().await.unwrap().is_empty());
     let _ = again.cancel().await;
@@ -389,7 +402,7 @@ async fn a_disconnected_client_s_calls_stop_the_one_waiting_and_those_queued() {
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
         StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
-            .auth_header(minion.token()),
+            .auth_header(token(&minion)),
     );
     let service = ().serve(transport).await.unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -479,7 +492,7 @@ async fn new_clients_start_with_the_modes_chosen_for_them() {
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
         StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
-            .auth_header(minion.token()),
+            .auth_header(token(&minion)),
     );
     let service = ().serve(transport).await.unwrap();
     // Told what its conversation starts with.
@@ -533,7 +546,7 @@ async fn a_refused_client_stays_refused_and_a_quiet_minion_closes() {
     };
     let send = || {
         http.post(&url)
-            .bearer_auth(minion.token())
+            .bearer_auth(token(&minion))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -568,7 +581,7 @@ async fn asked_of_the_client(version: ProtocolVersion, decision: &'static str) {
     };
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = connect(user.clone(), transport).await;
     assert!(told(&service).contains("## Approvals"));
@@ -641,7 +654,7 @@ async fn a_call_the_client_gives_up_stops_on_the_minion() {
     let allowing = allow_all(&agent);
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = ().serve(transport).await.unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -726,7 +739,7 @@ async fn a_call_approved_after_the_hold_is_carried_out_and_its_result_awaited_wi
     // A client that cannot ask its user, as Claude Code in VS Code: its calls are approved on the minion alone.
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = ().serve(transport).await.unwrap();
     assert!(told(&service).contains("await_call"));
@@ -862,7 +875,7 @@ async fn queued_past_the_hold(version: ProtocolVersion) {
     };
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = Arc::new(connect(user.clone(), transport).await);
     let folder = tempfile::tempdir().unwrap();
@@ -911,19 +924,19 @@ async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
     let first = minion(&dir, &agent, None).await;
-    let token = first.token();
-    assert_eq!(token.len(), 64);
+    let first_token = token(&first);
+    assert_eq!(first_token.len(), 64);
     assert!(first.stop(Duration::from_secs(5)).await);
     let second = minion(&dir, &agent, None).await;
-    assert_eq!(second.token(), token);
+    assert_eq!(token(&second), first_token);
 
     // Renewed: the old one no longer lets anyone in, and the next start keeps the new one.
-    let renewed = second.renew_token().unwrap();
-    assert_ne!(renewed, token);
+    let renewed = renew(&second);
+    assert_ne!(renewed, first_token);
     let (url, http) = (second.url("127.0.0.1"), client(&second));
     let with_old = http
         .post(&url)
-        .bearer_auth(&token)
+        .bearer_auth(&first_token)
         .header("Content-Type", "application/json")
         .body("{}")
         .send()
@@ -932,7 +945,7 @@ async fn the_token_stays_from_one_start_to_the_next_until_renewed() {
     assert_eq!(with_old.status(), 403);
     assert!(second.stop(Duration::from_secs(5)).await);
     let third = minion(&dir, &agent, None).await;
-    assert_eq!(third.token(), renewed);
+    assert_eq!(token(&third), renewed);
     assert!(third.stop(Duration::from_secs(5)).await);
 }
 
@@ -970,9 +983,9 @@ async fn a_token_renewed_ends_the_questions_asked_with_the_old_one() {
     };
 
     // Asked about with the old token, then the token renewed: the question ends, and no decision lets it in.
-    let asking = tokio::spawn(send(minion.token()));
+    let asking = tokio::spawn(send(token(&minion)));
     let asked = waiting().await;
-    minion.renew_token().unwrap();
+    renew(&minion);
     let refused = asking.await.unwrap();
     assert_eq!(refused.status(), 403);
     assert!(refused.text().await.unwrap().contains("renewed"));
@@ -981,7 +994,7 @@ async fn a_token_renewed_ends_the_questions_asked_with_the_old_one() {
     assert!(agent.connections().decide(asked, true, "test").is_err());
 
     // With the new token it is asked about again.
-    let again = tokio::spawn(send(minion.token()));
+    let again = tokio::spawn(send(token(&minion)));
     assert_ne!(waiting().await, asked);
     again.abort();
     assert!(minion.stop(Duration::from_secs(5)).await);
@@ -1036,7 +1049,7 @@ async fn a_local_minion_serves_plain_http_on_this_computer_only() {
     let allowing = allow_all(&agent);
     let transport = StreamableHttpClientTransport::with_client(
         http,
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = ().serve(transport).await.unwrap();
     assert!(!service.list_all_tools().await.unwrap().is_empty());
@@ -1068,7 +1081,7 @@ async fn posted(
 ) -> (Option<String>, String) {
     let mut request = http
         .post(minion.url("localhost"))
-        .bearer_auth(minion.token())
+        .bearer_auth(token(minion))
         .header("Accept", "application/json, text/event-stream")
         .json(&body);
     if let Some(session) = session {
@@ -1196,7 +1209,7 @@ async fn a_connection_cut_before_its_answer_is_noted_in_the_remote_log() {
         "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\nMcp-Session-Id: {session}\r\n\
          MCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{body}",
-        minion.token(),
+        token(&minion),
         body.len()
     );
     socket.write_all(request.as_bytes()).await.unwrap();
@@ -1227,7 +1240,7 @@ async fn a_connection_cut_before_its_answer_is_noted_in_the_remote_log() {
         noted.contains("from 127.0.0.1:") && noted.contains("ended in error"),
         "{noted}"
     );
-    assert!(!noted.contains(&minion.token()));
+    assert!(!noted.contains(&token(&minion)));
     allowing.abort();
     assert!(minion.stop(Duration::from_secs(5)).await);
 }
@@ -1256,7 +1269,7 @@ async fn a_ticket_given_again_after_its_question_was_lost_asks_again() {
     };
     let transport = StreamableHttpClientTransport::with_client(
         client(&minion),
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(minion.token()),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token(&minion)),
     );
     let service = Arc::new(connect(user.clone(), transport).await);
     let folder = tempfile::tempdir().unwrap();
@@ -1306,5 +1319,422 @@ async fn a_ticket_given_again_after_its_question_was_lost_asks_again() {
 
     allowing.abort();
     let _ = Arc::try_unwrap(service).ok().unwrap().cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+/// An MCP client of `minion` at 127.0.0.1, sending `token`.
+fn with_token(minion: &Minion, token: String) -> StreamableHttpClientTransport<reqwest::Client> {
+    StreamableHttpClientTransport::with_client(
+        client(minion),
+        StreamableHttpClientTransportConfig::with_uri(minion.url("127.0.0.1").as_str())
+            .auth_header(token),
+    )
+}
+
+#[tokio::test]
+async fn an_access_lets_its_clients_in_and_its_removal_drops_them_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let serving = minion(&dir, &agent, None).await;
+    let office = serving.add_access(" Office PC ").unwrap();
+    let laptop = serving.add_access("Laptop").unwrap();
+    assert_eq!(office.name, "Office PC");
+    assert!(!office.confirm && serving.add_access("  ").is_err());
+
+    // Nobody allows them: the token is enough. The same program from the same address with two accesses, as two
+    // clients behind one SSH tunnel: two clients.
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        ().serve(with_token(&serving, office.token.clone())),
+    )
+    .await
+    .expect("not asked")
+    .unwrap();
+    let second = ().serve(with_token(&serving, laptop.token.clone())).await.unwrap();
+    assert!(!first.list_all_tools().await.unwrap().is_empty());
+    assert!(!second.list_all_tools().await.unwrap().is_empty());
+    let open = agent.connections().view().open;
+    assert_eq!(open.len(), 2);
+    assert!(
+        open.iter()
+            .any(|open| open.allowed_by.as_deref() == Some("the access Office PC")),
+        "{open:?}"
+    );
+
+    // Removed: its client is dropped and its token refused; the other stays.
+    assert!(serving.remove_access(&office.id).unwrap());
+    assert!(!serving.remove_access(&office.id).unwrap());
+    assert!(first.list_all_tools().await.is_err());
+    assert!(!second.list_all_tools().await.unwrap().is_empty());
+    assert_eq!(agent.connections().view().open.len(), 1);
+    assert!(
+        ().serve(with_token(&serving, office.token.clone()))
+            .await
+            .is_err()
+    );
+    let _ = first.cancel().await;
+    let _ = second.cancel().await;
+    assert!(serving.stop(Duration::from_secs(5)).await);
+
+    // Kept for the next start: the access Default, as before, and the one left.
+    let again = crate::minion(&dir, &agent, None).await;
+    let names: Vec<String> = again
+        .accesses()
+        .into_iter()
+        .map(|access| access.name)
+        .collect();
+    assert_eq!(names, ["Default", "Laptop"]);
+    assert!(again.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn an_access_or_the_minion_that_confirms_asks_about_each_new_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    let office = minion.add_access("Office PC").unwrap();
+    let asked = |token: String| {
+        let transport = with_token(&minion, token);
+        let agent = Arc::clone(&agent);
+        async move {
+            let connecting = tokio::spawn(async move { ().serve(transport).await });
+            let waiting = loop {
+                if let Some(waiting) = agent.connections().view().waiting.first().cloned() {
+                    break waiting;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            agent
+                .connections()
+                .decide(waiting.id, true, "in the test")
+                .unwrap();
+            let service = connecting.await.unwrap().unwrap();
+            (waiting.key, service)
+        }
+    };
+
+    // The access Default asks, as the shared token did.
+    let (key, default) = tokio::time::timeout(Duration::from_secs(10), asked(token(&minion)))
+        .await
+        .expect("asked");
+    assert_eq!(key, "MCP client with the access Default");
+    let _ = default.cancel().await;
+
+    // So does an access asked to, and every access while the minion confirms.
+    assert!(minion.set_access_confirm(&office.id, true).unwrap());
+    let (key, service) = tokio::time::timeout(Duration::from_secs(10), asked(office.token.clone()))
+        .await
+        .expect("asked");
+    assert_eq!(key, "MCP client with the access Office PC");
+    let _ = service.cancel().await;
+    assert!(minion.set_access_confirm(&office.id, false).unwrap());
+    let laptop = minion.add_access("Laptop").unwrap();
+    minion.set_confirm(true);
+    let (key, service) = tokio::time::timeout(Duration::from_secs(10), asked(laptop.token.clone()))
+        .await
+        .expect("asked");
+    assert_eq!(key, "MCP client with the access Laptop");
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn the_minion_serves_its_ca_to_anyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    let address = minion
+        .url("127.0.0.1")
+        .replace(kelpy_minion::MCP_PATH, kelpy_minion::CA_PATH);
+    let served = client(&minion).get(&address).send().await.unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.text().await.unwrap(), minion.ca_pem.clone().unwrap());
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+/// Sends `code` to the minion's pairing address, naming the client `name`: the answer's status and JSON.
+async fn pair(minion: &Minion, code: &str, name: &str) -> (u16, serde_json::Value) {
+    let address = minion
+        .url("127.0.0.1")
+        .replace(kelpy_minion::MCP_PATH, kelpy_minion::PAIR_PATH);
+    let answer = client(minion)
+        .post(&address)
+        .json(&serde_json::json!({ "code": code, "name": name }))
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status().as_u16();
+    let text = answer.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+#[tokio::test]
+async fn a_pairing_code_is_exchanged_once_for_a_temporary_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion(&dir, &agent, None).await;
+    // None waiting: refused, whatever is sent.
+    assert_eq!(pair(&minion, "ABCD-EFGH", "x").await.0, 403);
+
+    // Wrong codes: each refused; past the tries, the code is voided, and the right one too.
+    let pairing = minion.new_pairing();
+    for _ in 1..kelpy_minion::accesses::PAIRING_TRIES {
+        assert_eq!(pair(&minion, "ZZZZ-ZZZZ", "x").await.0, 403);
+        assert!(minion.pairing().is_some());
+    }
+    assert_eq!(pair(&minion, "ZZZZ-ZZZZ", "x").await.0, 403);
+    assert!(minion.pairing().is_none());
+    assert_eq!(pair(&minion, &pairing.code, "x").await.0, 403);
+
+    // A new code, typed as a person may: exchanged once, for a temporary access named after the client.
+    let pairing = minion.new_pairing();
+    let typed = pairing.code.replace('-', " ").to_lowercase();
+    let (status, paired) = pair(&minion, &typed, "Codex on the laptop").await;
+    assert_eq!(status, 200, "{paired}");
+    assert_eq!(paired["access"], "Codex on the laptop");
+    let paired_token = paired["token"].as_str().unwrap().to_owned();
+    assert!(minion.pairing().is_none());
+    assert_eq!(pair(&minion, &pairing.code, "again").await.0, 403);
+    let access = minion
+        .accesses()
+        .into_iter()
+        .find(|access| access.token == paired_token)
+        .unwrap();
+    assert!(access.temporary && !access.confirm);
+
+    // Its client gets in without being asked about, as with any access that does not confirm.
+    let service = tokio::time::timeout(
+        Duration::from_secs(10),
+        ().serve(with_token(&minion, paired_token)),
+    )
+    .await
+    .expect("not asked")
+    .unwrap();
+    assert!(!service.list_all_tools().await.unwrap().is_empty());
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(
+        logged.contains("a wrong pairing code from 127.0.0.1"),
+        "{logged}"
+    );
+    assert!(logged.contains("the code is voided"), "{logged}");
+    assert!(logged.contains("exchanged from 127.0.0.1:"), "{logged}");
+    assert!(!logged.contains(&pairing.code), "{logged}");
+    let _ = service.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+
+    // Gone when the minion stops.
+    let again = crate::minion(&dir, &agent, None).await;
+    assert!(again.accesses().iter().all(|access| !access.temporary));
+    assert_eq!(again.accesses().len(), 1);
+    assert!(again.stop(Duration::from_secs(5)).await);
+}
+
+/// Approves the first action waiting on the minion.
+async fn approve_one(agent: &Arc<Agent>) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for session in agent.waiting() {
+                for message in agent.messages(session).await.unwrap() {
+                    for action in message.actions {
+                        if action.state == ActionState::Waiting
+                            && agent
+                                .decide(session, action.id, true, None, false)
+                                .await
+                                .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an action waits");
+}
+
+/// Waits until `check` holds.
+async fn until(what: &str, check: impl AsyncFn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn full_trust_lets_one_client_s_calls_through_and_its_end_brings_back_the_modes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    // Read-only and Ask, as new clients start unless chosen otherwise.
+    let minion = minion(&dir, &agent, None).await;
+    let office = minion.add_access("Office PC").unwrap();
+    let laptop = minion.add_access("Laptop").unwrap();
+    // The same program from the same address, as two clients behind one SSH tunnel: told apart by their access.
+    let trusted = ().serve(with_token(&minion, office.token.clone())).await.unwrap();
+    let other = ().serve(with_token(&minion, laptop.token.clone())).await.unwrap();
+    let open = agent.connections().view().open;
+    let connection = |access: &str| {
+        open.iter()
+            .find(|open| open.allowed_by.as_deref() == Some(access))
+            .unwrap()
+            .id
+    };
+    let (office_connection, laptop_connection) = (
+        connection("the access Office PC"),
+        connection("the access Laptop"),
+    );
+    assert!(
+        minion
+            .set_trusted(office_connection, true, "in the test")
+            .is_some()
+    );
+    assert!(minion.set_trusted(999, true, "in the test").is_none());
+    let shown = agent.connections().view().open;
+    assert!(
+        shown
+            .iter()
+            .all(|open| open.trusted == (open.id == office_connection)),
+        "{shown:?}"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let write = |name: &str| {
+        let arguments = serde_json::json!({
+            "reason": "Test",
+            "path": folder.path().join(name),
+            "content": "x",
+        });
+        CallToolRequestParams::new("write_file")
+            .with_arguments(arguments.as_object().unwrap().clone())
+    };
+    // Trusted: the change runs without asking, despite Read-only, and is recorded so.
+    let result = trusted.peer().call_tool(write("a.txt")).await.unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(folder.path().join("a.txt").exists());
+    // The other client, from the same address with the same program: its conversation's modes.
+    let result = other.peer().call_tool(write("b.txt")).await.unwrap();
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    assert!(!folder.path().join("b.txt").exists());
+    let office_session = agent
+        .connections()
+        .view()
+        .open
+        .into_iter()
+        .find(|open| open.id == office_connection)
+        .and_then(|open| open.session_id)
+        .unwrap();
+    let actions = |session: i64| {
+        let agent = Arc::clone(&agent);
+        async move {
+            agent
+                .messages(session)
+                .await
+                .unwrap()
+                .into_iter()
+                .flat_map(|message| message.actions)
+                .collect::<Vec<_>>()
+        }
+    };
+    let first = actions(office_session).await;
+    assert_eq!(first[0].always, Some(kelpy_core::agent::Always::Trusted));
+    let modes = agent
+        .sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.id == office_session)
+        .unwrap();
+    assert_eq!(
+        (modes.access, modes.approval),
+        (Access::ReadOnly, Approval::Ask),
+        "the modes never change"
+    );
+
+    // A call queued while it is off, decided once it is on: let through.
+    assert!(
+        minion
+            .set_trusted(office_connection, false, "in the test")
+            .is_some()
+    );
+    let listing = serde_json::json!({ "reason": "Files", "path": folder.path() });
+    let list = CallToolRequestParams::new("list_directory")
+        .with_arguments(listing.as_object().unwrap().clone());
+    let waiting = tokio::spawn({
+        let peer = trusted.peer().clone();
+        let list = list.clone();
+        async move { peer.call_tool(list).await }
+    });
+    until("the listing waits", async || !agent.waiting().is_empty()).await;
+    let queued = tokio::spawn({
+        let peer = trusted.peer().clone();
+        let write = write("c.txt");
+        async move { peer.call_tool(write).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    minion.set_trusted(office_connection, true, "in the test");
+    approve_one(&agent).await;
+    until("the queued change runs", async || {
+        folder.path().join("c.txt").exists()
+    })
+    .await;
+    let _ = waiting.await;
+    let _ = queued.await;
+
+    // A call queued while it is on, decided once it is off: the conversation's modes, at once.
+    minion.set_trusted(office_connection, false, "in the test");
+    let waiting = tokio::spawn({
+        let peer = trusted.peer().clone();
+        let list = list.clone();
+        async move { peer.call_tool(list).await }
+    });
+    until("the listing waits", async || !agent.waiting().is_empty()).await;
+    minion.set_trusted(office_connection, true, "in the test");
+    let queued = tokio::spawn({
+        let peer = trusted.peer().clone();
+        let write = write("d.txt");
+        async move { peer.call_tool(write).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    minion.set_trusted(office_connection, false, "in the test");
+    approve_one(&agent).await;
+    until("the queued change is denied", async || {
+        actions(office_session)
+            .await
+            .iter()
+            .any(|action| action.state == ActionState::Denied)
+    })
+    .await;
+    assert!(!folder.path().join("d.txt").exists());
+    let _ = waiting.await;
+    let _ = queued.await;
+
+    // On and off, logged; disconnected, gone with the client.
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(logged.contains("Full trust on in the test"), "{logged}");
+    assert!(logged.contains("Full trust off in the test"), "{logged}");
+    minion.set_trusted(office_connection, true, "in the test");
+    assert!(minion.disconnect(office_connection).is_some());
+    assert!(
+        minion
+            .set_trusted(office_connection, true, "in the test")
+            .is_none()
+    );
+    assert!(
+        agent
+            .connections()
+            .view()
+            .open
+            .iter()
+            .all(|open| open.id == laptop_connection && !open.trusted)
+    );
+    let _ = trusted.cancel().await;
+    let _ = other.cancel().await;
     assert!(minion.stop(Duration::from_secs(5)).await);
 }

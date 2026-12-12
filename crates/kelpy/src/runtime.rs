@@ -194,6 +194,8 @@ pub struct MinionLaunch {
     /// What a new client's conversation starts with (`--minion-access`, `--minion-approval`): Read-only and Ask
     /// unless chosen otherwise.
     pub modes: MinionModes,
+    /// Asks about each new client come in by an access (`--minion-confirm-clients`).
+    pub confirm: bool,
 }
 
 /// The System access and Approval mode a minion's new clients start with, kept across a restart as
@@ -226,6 +228,7 @@ impl Default for MinionLaunch {
             names: Vec::new(),
             local: false,
             modes: MinionModes::default(),
+            confirm: false,
         }
     }
 }
@@ -673,13 +676,27 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
     let activity = Arc::new(Activity::new());
     // Minion mode: off until `--minion` or an interface turns it on.
     let minion_launch = launch.minion.clone();
+    // As given on the command line, or else as last chosen in an interface.
+    let settings = kelpy_minion::settings_for(
+        kelpy_minion::Settings {
+            port: minion_launch.port,
+            local: minion_launch.local,
+            certificate: minion_launch.certificate.clone(),
+            names: minion_launch.names.clone(),
+            allowed: minion_launch
+                .allowed
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            idle_close: Some(kelpy_minion::IDLE_CLOSE),
+            confirm: minion_launch.confirm,
+            address: None,
+        },
+        &home.data_dir(),
+    );
     let minion = kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
-        port: minion_launch.port,
-        allowed: minion_launch.allowed.clone(),
+        settings,
         data_dir: home.data_dir(),
-        certificate: minion_launch.certificate.clone(),
-        names: minion_launch.names.clone(),
-        local: minion_launch.local,
         modes: minion_launch.modes.into(),
         agent: Arc::clone(&agent),
         busy: {
@@ -1848,19 +1865,35 @@ fn handed_over_minion(
 }
 
 fn minion_lines(minion: &kelpy_minion::MinionView) -> Vec<String> {
-    let mut lines = vec![format!(
-        "MCP at {}; each client waits for your approval here or in the Web UI",
-        minion.urls.first().map_or("?", String::as_str)
-    )];
-    lines.push(format!("Token: {}", minion.token));
+    let mut lines = vec![if minion.confirm {
+        format!(
+            "MCP at {}; each new client waits for your approval here or in the Web UI",
+            minion.address
+        )
+    } else {
+        format!("MCP at {}", minion.address)
+    }];
+    for access in &minion.accesses {
+        lines.push(format!(
+            "Token of the access {}: {}{}",
+            access.name,
+            access.token,
+            if access.confirm && !minion.confirm {
+                " (each new client waits for your approval)"
+            } else {
+                ""
+            }
+        ));
+    }
     lines.push(format!(
         "New clients start with System access {} and Approval mode {}",
         access_name(minion.access),
         approval_name(minion.approval)
     ));
-    if !minion.allowed.is_empty() {
+    let confirming = minion.confirm || minion.accesses.iter().any(|access| access.confirm);
+    if confirming && !minion.allowed.is_empty() {
         lines.push(format!(
-            "Connecting without asking, with the token: clients from {}",
+            "Connecting without asking, with a token: clients from {}",
             minion.allowed.join(", ")
         ));
     }
@@ -1967,10 +2000,13 @@ mod tests {
         let serving = kelpy_minion::MinionView {
             port: 7439,
             local: false,
-            token: "token".to_owned(),
+            accesses: Vec::new(),
+            confirm: false,
+            pairing: None,
             fingerprint: String::new(),
             ca_pem: None,
             urls: Vec::new(),
+            address: String::new(),
             since: 0,
             idle_close: Some(3600),
             allowed: Vec::new(),

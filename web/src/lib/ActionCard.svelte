@@ -177,7 +177,9 @@
     <p class="text-primary mt-2 flex gap-1.5 text-xs">
       <ShieldCheckIcon class="mt-px size-3.5 shrink-0" />{action.always === 'approved'
         ? 'Always approved: commands like this run without asking in this conversation.'
-        : 'Ran without asking: always approved in this conversation.'}
+        : action.always === 'trusted'
+          ? "Ran under Full trust: its Minion client's calls run without asking."
+          : 'Ran without asking: always approved in this conversation.'}
     </p>
   {/if}
   {#if action.change && waiting}

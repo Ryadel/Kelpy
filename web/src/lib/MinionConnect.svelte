@@ -4,11 +4,27 @@
   import CheckIcon from '@lucide/svelte/icons/check';
   import DownloadIcon from '@lucide/svelte/icons/download';
   import { Button } from '$lib/components/ui/button';
-  import { describe, renewMinionToken, type MinionView } from './api';
+  import { Input } from '$lib/components/ui/input';
+  import { Switch } from '$lib/components/ui/switch';
+  import {
+    addMinionAccess,
+    cancelMinionPairing,
+    describe,
+    fetchMinion,
+    newMinionPairing,
+    removeMinionAccess,
+    renewMinionAccess,
+    setMinionAccessConfirm,
+    type MinionAccess,
+    type MinionView,
+  } from './api';
   import { copyText } from './clipboard';
   import { download } from './download';
 
-  /** How a client connects to this minion: its addresses, the token, the certificate, and the lines for clients. */
+  /**
+   * How a client connects to this minion: the address clients use, the accesses with their tokens, the certificate,
+   * the lines for clients, and the instructions for an AI agent.
+   */
   interface Props {
     minion: MinionView;
     onChanged: (minion: MinionView | null) => void;
@@ -18,12 +34,17 @@
   let { minion, onChanged, onError }: Props = $props();
 
   let busy = $state(false);
-  let shownToken = $state(false);
+  /** The accesses whose token is shown, by id. */
+  let shown = $state<Record<string, boolean>>({});
   let copied = $state<string | null>(null);
   let client = $state<'claude' | 'codex'>('claude');
+  let newName = $state('');
+  /** The access the client lines are for, by id: the first if none chosen. */
+  let chosen = $state<string | null>(null);
 
-  const url = $derived(minion.urls[0] ?? '');
-  /** A name for the server in the clients' configuration, from the first address. */
+  const url = $derived(minion.address || minion.urls[0] || '');
+  const others = $derived(minion.urls.filter((address) => address !== url));
+  /** A name for the server in the clients' configuration, from the address. */
   const name = $derived.by(() => {
     try {
       return `kelpy-${new URL(url).hostname.replace(/[^A-Za-z0-9-]/g, '-')}`;
@@ -31,17 +52,35 @@
       return 'kelpy-minion';
     }
   });
+  const access = $derived(minion.accesses.find((access) => access.id === chosen) ?? minion.accesses[0]);
   const claudeCode = $derived(
-    `claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer ${minion.token}"`,
+    `claude mcp add --scope user --transport http ${name} ${url} --header "Authorization: Bearer ${access?.token ?? '<token>'}"`,
   );
   const codex = $derived(`[mcp_servers.${name}]\nurl = "${url}"\nbearer_token_env_var = "KELPY_MINION_TOKEN"`);
+  /** Where a pairing code is exchanged: the address clients use, at /pair. */
+  const pairUrl = $derived.by(() => {
+    try {
+      const address = new URL(url);
+      address.pathname = '/pair';
+      return address.toString();
+    } catch {
+      return '';
+    }
+  });
+  let now = $state(Date.now() / 1000);
+  $effect(() => {
+    const clock = setInterval(() => (now = Date.now() / 1000), 5_000);
+    return () => clearInterval(clock);
+  });
+  const pairing = $derived(minion.pairing && minion.pairing.expires_at > now ? minion.pairing : null);
 
   /** The wiki's guide for agents, as plain text they read well. */
   const AGENTS_GUIDE = 'https://raw.githubusercontent.com/wiki/Ryadel/Kelpy/Minion-mode-for-agents.md';
 
   /**
-   * What an AI agent needs to connect and to work with this minion, to paste into its conversation: written as the
-   * administrator speaking to it, with the full guide's address. Never the token: it would stay in the conversation.
+   * What an AI agent needs to set up its computer for this minion, and to work with it, to paste into its
+   * conversation: written as the administrator speaking to it, with the CA (public) and the address clients use.
+   * Never a token: the administrator sets it in a variable the agent does not read.
    */
   const instructions = $derived.by(() => {
     let server = 'the server';
@@ -51,39 +90,76 @@
       // The server, unnamed.
     }
     const certificate = minion.local
-      ? `none: plain HTTP on the server only, reached through an SSH tunnel (ssh -L ${minion.port}:127.0.0.1:${minion.port} <user>@<server>), then http://localhost:${minion.port}/mcp`
+      ? [
+          `1. Certificate: none. The minion serves plain HTTP on the server only; I reach it through an SSH tunnel that I open myself (ssh -L <local port>:127.0.0.1:${minion.port} <user>@<server>), and the address below goes through it.`,
+        ]
       : minion.ca_pem
-        ? `the minion's own CA, kelpy-minion-ca.pem, which I give you: trust it with NODE_EXTRA_CA_CERTS for Claude Code, CODEX_CA_CERTIFICATE for Codex (SHA-256 ${minion.fingerprint})`
-        : 'from a public or organisation CA: nothing to trust';
+        ? [
+            `1. Certificate: the minion's own CA, public, not a secret (SHA-256 ${minion.fingerprint}). Save it in my home folder as kelpy-minion-ca.pem, after the certificates already in that file if there is one. Make my client trust it at every start: on Windows, add it to my user's trusted roots (certutil -user -addstore Root "%USERPROFILE%\\kelpy-minion-ca.pem": Windows asks me to confirm), which Claude Code reads; otherwise set NODE_EXTRA_CA_CERTS (Claude Code) or CODEX_CA_CERTIFICATE (Codex) to the file, as variables of my user, not of this shell only.`,
+            minion.ca_pem.trim(),
+          ]
+        : ['1. Certificate: from a public or organisation CA, nothing to trust.'];
     return [
-      `You can work on ${server} through Kelpy in Minion mode: Kelpy serves its tools for that computer over MCP and carries out each of your calls there, under the access and approvals I set. Read the full guide for agents first: ${AGENTS_GUIDE}`,
+      `You can work on ${server} through Kelpy in Minion mode: Kelpy serves its tools for that computer over MCP (streamable HTTP) and carries out each of your calls there, under the access and approvals I set. The full guide for agents: ${AGENTS_GUIDE}`,
       '',
-      'Connecting (MCP, streamable HTTP):',
-      `- Address: ${url}`,
-      '- Token: sent as "Authorization: Bearer <token>", from the environment variable KELPY_MINION_TOKEN. I give it to you apart: never write it in files, commits or messages.',
-      `- Certificate: ${certificate}`,
-      `- Claude Code: claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer $KELPY_MINION_TOKEN" (in PowerShell, $env:KELPY_MINION_TOKEN)`,
-      `- Codex, in ~/.codex/config.toml: [mcp_servers.${name}] with url = "${url}" and bearer_token_env_var = "KELPY_MINION_TOKEN"`,
-      '- The first time, I allow your client in Kelpy\'s console: if the minion answers that it waits to be allowed, tell me, then connect again.',
+      `First, if Kelpy's tools for this server (the MCP server ${name}) are already in your session, skip the setup below and work.`,
+      '',
+      'Otherwise set up this computer, so that your client connects when it starts. Do not try to connect in this conversation: a client reads its MCP servers when it starts. Ask me which way: permanently, with an access of mine (steps 1 to 5), or for now only, with a pairing code (steps 1, P, 5).',
+      ...certificate,
+      `2. Address: ${url}`,
+      "3. Token: I set it myself as the variable KELPY_MINION_TOKEN of my user, from an access in Kelpy's console. You never see it: never ask for it, read it, print it or write it anywhere. Ask me to set it, and wait.",
+      `4. Register the server, its token read from that variable when the client connects. Claude Code: claude mcp add --scope user --transport http ${name} ${url} --header 'Authorization: Bearer \${KELPY_MINION_TOKEN}' (in single quotes, so that the shell leaves the variable to Claude Code). Codex, in ~/.codex/config.toml: [mcp_servers.${name}] with url = "${url}" and bearer_token_env_var = "KELPY_MINION_TOKEN".`,
+      `P. For now only: ask me for a pairing code, which I make in Kelpy's console (valid 10 minutes, once). Send it with a POST of the JSON {"code": "<code>", "name": "<your client> on <this computer>"} to ${pairUrl} (with curl, trusting the certificate of step 1: --cacert, and on Windows --ssl-no-revoke). The answer's token works until Minion mode stops or I remove its access: register the server as in step 4 with that token written in the header, at --scope local, and nowhere else.`,
+      '5. Tell me to start a new conversation, or to restart the client (in VS Code, all its windows) if a variable of my user changed. Then check with /mcp that the server is connected.',
+      "If the minion answers that the client waits to be allowed, tell me: I allow it in Kelpy's console, then you connect again. A certificate error: tell me, with the address you used.",
       '',
       'Working:',
-      '- Read the server\'s instructions as you connect: the computer, the account commands run as, how calls are approved, Kelpy\'s memory.',
+      "- Read the server's instructions as you connect: the computer, the account commands run as, how calls are approved, Kelpy's memory.",
       '- Give every call a short reason in my language. One call at a time.',
       '- A call may wait for my approval. One not finished within about 20 seconds answers "Not finished yet" with a ticket: call await_call with it until it gives the result. Never make the call again.',
       '- A denied call: do not ask for it again unless I tell you to.',
     ].join('\n');
   });
 
-  async function renew() {
+  /** Runs `work`, then shows Minion mode as it is now. */
+  async function act(work: () => Promise<unknown>) {
     busy = true;
     onError(null);
     try {
-      onChanged(await renewMinionToken());
+      await work();
+      onChanged(await fetchMinion());
     } catch (reason: unknown) {
       onError(describe(reason));
     } finally {
       busy = false;
     }
+  }
+
+  const add = () =>
+    act(async () => {
+      const added = await addMinionAccess(newName);
+      newName = '';
+      chosen = added.id;
+      shown = { ...shown, [added.id]: true };
+    });
+
+  function remove(access: MinionAccess) {
+    if (!confirm(`Remove the access ${access.name}? Its clients are dropped, and its token lets nobody in.`)) return;
+    void act(() => removeMinionAccess(access.id));
+  }
+
+  function renew(access: MinionAccess) {
+    if (!confirm(`A new token for ${access.name}? Its clients are dropped, and need the new one.`)) return;
+    void act(() => renewMinionAccess(access.id));
+  }
+
+  const setConfirm = (access: MinionAccess, on: boolean) => act(() => setMinionAccessConfirm(access.id, on));
+
+  const pair = () => act(() => newMinionPairing());
+  const voidPairing = () => act(() => cancelMinionPairing());
+
+  function until(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
   async function copy(what: string, text: string) {
@@ -104,32 +180,98 @@
 
 <div class="grid min-w-0 gap-3 text-sm">
   <div class="grid min-w-0 gap-1">
-    <span class="minion-label">Address</span>
-    {#each minion.urls as address (address)}
-      <div class="flex min-w-0 items-center gap-1">
-        <code class="minion-code min-w-0 flex-1 truncate" title={address}>{address}</code>
-        {@render copyButton(address, address)}
+    <span class="minion-label">Address clients use</span>
+    <div class="flex min-w-0 items-center gap-1">
+      <code class="minion-code min-w-0 flex-1 truncate" title={url}>{url}</code>
+      {@render copyButton('address', url)}
+    </div>
+    {#if others.length > 0}
+      <details class="minion-hint">
+        <summary class="cursor-pointer">Other addresses of this computer</summary>
+        {#each others as address (address)}
+          <div class="flex min-w-0 items-center gap-1">
+            <code class="minion-code min-w-0 flex-1 truncate" title={address}>{address}</code>
+            {@render copyButton(address, address)}
+          </div>
+        {/each}
+      </details>
+    {/if}
+    <p class="minion-hint">
+      Through an SSH tunnel, or by a public address, choose it when you turn Minion mode on (Advanced).
+    </p>
+  </div>
+
+  <div class="grid min-w-0 gap-1.5">
+    <span class="minion-label">Accesses</span>
+    {#each minion.accesses as access (access.id)}
+      <div class="grid min-w-0 gap-1 rounded-md border px-2 py-1.5">
+        <div class="flex min-w-0 items-center gap-1">
+          <span class="min-w-0 flex-1 truncate font-medium" title={access.name}>{access.name}</span>
+          {#if access.temporary}
+            <span class="minion-hint shrink-0" title="Given for a pairing code: gone when Minion mode stops">temporary</span>
+          {/if}
+          <Button variant="ghost" size="sm" disabled={busy} title="A new token: its clients are dropped, and need it" onclick={() => renew(access)}>
+            New token
+          </Button>
+          <Button variant="ghost" size="sm" disabled={busy} title="Remove: its clients are dropped" onclick={() => remove(access)}>
+            Remove
+          </Button>
+        </div>
+        <div class="flex min-w-0 items-center gap-1">
+          <code class="minion-code min-w-0 flex-1 truncate">{shown[access.id] ? access.token : '•'.repeat(32)}</code>
+          <Button variant="ghost" size="sm" onclick={() => (shown = { ...shown, [access.id]: !shown[access.id] })}>
+            {shown[access.id] ? 'Hide' : 'Show'}
+          </Button>
+          {@render copyButton(`token of ${access.name}`, access.token)}
+        </div>
+        <label class="minion-hint flex items-center gap-2">
+          <Switch
+            checked={access.confirm}
+            disabled={busy}
+            aria-label={`Confirm each new client of ${access.name}`}
+            onCheckedChange={(on) => setConfirm(access, on)}
+          />
+          Confirm each new client
+        </label>
       </div>
     {/each}
+    <form
+      class="flex min-w-0 items-center gap-1"
+      onsubmit={(event) => {
+        event.preventDefault();
+        if (newName.trim()) void add();
+      }}
+    >
+      <Input class="h-8 min-w-0 flex-1" placeholder="New access, e.g. Office PC – Claude Code" maxlength={60} bind:value={newName} disabled={busy} />
+      <Button type="submit" variant="outline" size="sm" disabled={busy || !newName.trim()}>Add</Button>
+    </form>
+    <p class="minion-hint">
+      One for each computer and client: its token lets them in, and you remove or renew it alone. Kept at every start.
+    </p>
   </div>
+
   <div class="grid min-w-0 gap-1">
-    <span class="minion-label">Token</span>
-    <div class="flex min-w-0 items-center gap-1">
-      <code class="minion-code min-w-0 flex-1 truncate">{shownToken ? minion.token : '•'.repeat(32)}</code>
-      <Button variant="ghost" size="sm" onclick={() => (shownToken = !shownToken)}>{shownToken ? 'Hide' : 'Show'}</Button>
-      {@render copyButton('token', minion.token)}
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={busy}
-        title="Replace the token: the clients connected are dropped, and need the new one"
-        onclick={renew}
-      >
-        New token
-      </Button>
-    </div>
-    <p class="minion-hint">The same at every start, until you replace it.</p>
+    <span class="minion-label">Pairing code</span>
+    {#if pairing}
+      <div class="flex min-w-0 items-center gap-1">
+        <code class="minion-code min-w-0 flex-1 text-base font-semibold tracking-widest">{pairing.code}</code>
+        {@render copyButton('pairing code', pairing.code)}
+        <Button variant="ghost" size="sm" disabled={busy} onclick={voidPairing}>Void</Button>
+      </div>
+      <p class="minion-hint">
+        Until {until(pairing.expires_at)}, once: tell it to the client's user. A few wrong tries void it.
+      </p>
+    {:else}
+      <div>
+        <Button variant="outline" size="sm" disabled={busy} onclick={pair}>New pairing code</Button>
+      </div>
+    {/if}
+    <p class="minion-hint">
+      For a client to connect now without an access of its own: it exchanges the code once for a temporary access,
+      listed above, gone when Minion mode stops.
+    </p>
   </div>
+
   <div class="grid min-w-0 gap-1">
     <span class="minion-label">Certificate</span>
     {#if minion.local}
@@ -154,24 +296,33 @@
       {/if}
     {/if}
   </div>
+
   <div class="grid min-w-0 gap-1.5">
-    <div class="flex gap-1" role="tablist" aria-label="Client">
+    <div class="flex flex-wrap items-center gap-1" role="tablist" aria-label="Client">
       <button type="button" role="tab" aria-selected={client === 'claude'} class="minion-tab" onclick={() => (client = 'claude')}>
         Claude Code
       </button>
       <button type="button" role="tab" aria-selected={client === 'codex'} class="minion-tab" onclick={() => (client = 'codex')}>
         Codex
       </button>
+      {#if minion.accesses.length > 1}
+        <select class="minion-hint ml-auto rounded border bg-transparent px-1" aria-label="Access" bind:value={chosen}>
+          {#each minion.accesses as option (option.id)}
+            <option value={option.id}>{option.name}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
     {#if client === 'claude'}
       <div class="flex min-w-0 items-start gap-1">
-        <pre class="minion-code min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap">{shownToken
+        <pre class="minion-code min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap">{access && shown[access.id]
             ? claudeCode
-            : claudeCode.replace(minion.token, '<token>')}</pre>
+            : claudeCode.replace(access?.token ?? '<token>', '<token>')}</pre>
         {@render copyButton('Claude Code command', claudeCode)}
       </div>
+      <span class="minion-hint">With the token of {access?.name ?? 'an access'}: run it yourself, in a terminal.</span>
     {:else}
-      <span class="minion-hint">In <code>~/.codex/config.toml</code>, with the token in <code>KELPY_MINION_TOKEN</code>:</span>
+      <span class="minion-hint">In <code>~/.codex/config.toml</code>, with an access's token in <code>KELPY_MINION_TOKEN</code>:</span>
       <div class="flex min-w-0 items-start gap-1">
         <pre class="minion-code min-w-0 flex-1 overflow-x-auto">{codex}</pre>
         {@render copyButton('Codex configuration', codex)}
@@ -185,10 +336,11 @@
       </Button>
     </div>
     <p class="minion-hint">
-      To paste into an AI agent's conversation: how to connect and to work with this minion, and the
+      To paste into an AI agent's conversation: it sets up its computer for this minion, with the certificate and the
+      address, and learns how to work with it (the
       <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents" target="_blank" rel="noreferrer"
         >guide for agents</a
-      >. Without the token: give it to the agent's configuration apart.
+      >). Never a token: you set it in the variable <code>KELPY_MINION_TOKEN</code> yourself, from an access.
     </p>
   </div>
 </div>

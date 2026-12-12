@@ -1,9 +1,11 @@
 use super::*;
 use crate::Banner;
 use crate::app::tests::{message, session, waiting};
-use crate::model::{Connection, ContextUse, Minion, ProviderState, Role};
+use crate::model::{
+    Connection, ContextUse, Minion, MinionAccess, MinionPairing, ProviderState, Role,
+};
 use crate::theme::Colours;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -678,22 +680,45 @@ fn any_size_of_terminal_draws_without_panicking() {
     }
 }
 
-/// `started` serving as a minion: one client connected in Full and Auto with two calls, one of them waiting, and
-/// another asking to connect.
+/// `started` serving as a minion with two accesses, the first asking about each new client: one client connected in
+/// Full and Auto with two calls, one of them waiting.
 pub(crate) fn serving() -> App {
     let mut app = started();
     app.minion = Some(Minion {
         port: 7439,
         local: false,
-        token: "9f2c".into(),
+        accesses: vec![
+            MinionAccess {
+                id: "a1".into(),
+                name: "Default".into(),
+                token: "9f2c".into(),
+                created_at: 0,
+                confirm: true,
+                temporary: false,
+            },
+            MinionAccess {
+                id: "b2".into(),
+                name: "laptop codex".into(),
+                token: "7d41".repeat(16),
+                created_at: 0,
+                confirm: false,
+                temporary: false,
+            },
+        ],
+        confirm: false,
         fingerprint: "5E:1A:9C:04".into(),
         ca_pem: Some("pem".into()),
-        urls: vec!["https://web-01:7439/mcp".into()],
+        urls: vec![
+            "https://web-01.lan:7439/mcp".into(),
+            "https://web-01:7439/mcp".into(),
+        ],
+        address: "https://web-01:7439/mcp".into(),
         since: unix_now() - 600,
         idle_close: Some(3600),
         allowed: vec!["192.0.2.0/24".into()],
         access: Access::ReadOnly,
         approval: Approval::Ask,
+        pairing: None,
     });
     let mut client = session(9, unix_now());
     // Renamed on the minion: still the client's.
@@ -709,6 +734,7 @@ pub(crate) fn serving() -> App {
         user: "claude-code/2.1.290".into(),
         key: String::new(),
         session_id: Some(9),
+        trusted: false,
     }];
     let now = unix_now();
     app.activity = vec![
@@ -773,7 +799,28 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
             format!("{time}    ↳ Reload nginx").as_str(),
         ],
     );
-    // The band is violet; the rest keeps the terminal's background.
+    // The address given to clients first; each access with its token, and whether it asks about each new client.
+    shows(
+        &wide,
+        &[
+            "Address  https://web-01:7439/mcp",
+            "https://web-01.lan:7439/mcp",
+            " Accesses ",
+            "· Default (asks about each new client)",
+            "9f2c",
+            "· laptop codex",
+            "7d417d417d417d417d417d417d417d417d417d",
+            "Ask about      Per access   f change",
+            "Tab new clients",
+        ],
+    );
+    assert!(!text(&wide).contains("laptop codex (asks"));
+    // Where to make new ones, under them, where the console has room.
+    shows(
+        &drawn(&app, (120, 40), DARK),
+        &["417d41  ", "New accesses: in the Web UI's console."],
+    );
+
     assert_eq!(wide[(0, 0)].bg, DARK.minion_band());
     assert_eq!(wide[(60, 20)].bg, Color::Reset);
     // No message box, no conversations.
@@ -813,9 +860,19 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
     assert!(!text(&narrow).contains("https://web-01:7439/mcp"));
     app.connection_details = true;
     shows(
-        &drawn(&app, (80, 24), DARK),
-        &["https://web-01:7439/mcp", "Token    9f2c"],
+        &drawn(&app, (80, 40), DARK),
+        &[
+            "Address  https://web-01:7439/mcp",
+            "https://web-01.lan:7439/mcp",
+            "· Default (asks about each new client)",
+            "  9f2c",
+            "· laptop codex",
+            "  7d417d41",
+            "New accesses: in the Web UI's console.",
+            "Ask about      Per access",
+        ],
     );
+    app.connection_details = false;
 
     // Inline, over SSH: the console in the footer.
     shows(
@@ -831,6 +888,7 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
         user: "codex/0.98.0".into(),
         key: String::new(),
         session_id: None,
+        trusted: false,
     }];
     shows(
         &drawn(&app, (120, 32), DARK),
@@ -849,4 +907,190 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
         own.contains("Harden SSH") && !own.contains(" MINION "),
         "{own}"
     );
+}
+
+#[test]
+fn the_minion_console_marks_the_access_chosen_and_shows_its_keys() {
+    let mut app = serving();
+    app.console_focus = crate::app::ConsoleFocus::Accesses;
+    app.access_cursor = 1;
+    let wide = drawn(&app, (120, 32), DARK);
+    shows(
+        &wide,
+        &[
+            "› laptop codex",
+            "· Default (asks about each new client)",
+            "Tab clients · ↑↓ access · n new token · x remove · f ask about each client",
+        ],
+    );
+    // Not the client's keys while the accesses have them.
+    assert!(!text(&wide).contains("d disconnect"));
+    shows(
+        &drawn(&app, (80, 24), DARK),
+        &["n new token · x remove · f ask"],
+    );
+    // From what new clients start with, `f` asks about every new client.
+    app.console_focus = crate::app::ConsoleFocus::NewClients;
+    app.minion.as_mut().unwrap().confirm = true;
+    shows(
+        &drawn(&app, (120, 32), DARK),
+        &[
+            "Tab accesses",
+            "Ask about      Every client f change",
+            "f ask about each client",
+        ],
+    );
+}
+
+#[test]
+fn minion_modes_window_lists_each_access_with_its_token() {
+    let mut app = serving();
+    let lines: String = minion_lines(&app, DARK)
+        .iter()
+        .map(|line| line.to_string() + "\n")
+        .collect();
+    for expected in [
+        "Address      https://web-01:7439/mcp",
+        "             https://web-01.lan:7439/mcp",
+        "Accesses     Default: 9f2c (asks about each new client)",
+        "             laptop codex: 7d417d41",
+        "Ask about    the new clients of the accesses that ask",
+        "n twice gives the access chosen a new token and drops its clients",
+    ] {
+        assert!(lines.contains(expected), "{expected}\n{lines}");
+    }
+    assert!(!lines.contains("Token"));
+    app.minion.as_mut().unwrap().confirm = true;
+    let lines: String = minion_lines(&app, DARK)
+        .iter()
+        .map(|line| line.to_string() + "\n")
+        .collect();
+    assert!(
+        lines.contains("every new client, whatever its access"),
+        "{lines}"
+    );
+}
+
+/// Where `needle` starts on the screen, as its column and row.
+fn found(buffer: &Buffer, needle: &str) -> (u16, u16) {
+    let screen = text(buffer);
+    for (y, row) in screen.lines().enumerate() {
+        if let Some(at) = row.find(needle) {
+            let x = row[..at].chars().count();
+            return (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+        }
+    }
+    panic!("{needle}\n{screen}");
+}
+
+#[test]
+fn the_minion_console_shows_the_pairing_code_the_temporary_accesses_and_full_trust() {
+    let mut app = serving();
+    let expires_at = unix_now() + 600;
+    let until = chrono::DateTime::from_timestamp(expires_at, 0)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string();
+    let minion = app.minion.as_mut().unwrap();
+    minion.pairing = Some(MinionPairing {
+        code: "ABCD-EFGH".into(),
+        expires_at,
+    });
+    minion.accesses.push(MinionAccess {
+        id: "p1".into(),
+        name: "Paired client".into(),
+        token: "5b0e".into(),
+        created_at: 0,
+        confirm: false,
+        temporary: true,
+    });
+    app.clients[0].trusted = true;
+    app.console_focus = crate::app::ConsoleFocus::Accesses;
+    let wide = drawn(&app, (130, 40), DARK);
+    let pairing = format!("Pairing code ABCD-EFGH until {until}  O void");
+    shows(
+        &wide,
+        &[
+            pairing.as_str(),
+            "· Paired client (temporary)",
+            "o makes a pairing code for one client.",
+            "f ask about each client · o pairing code · O void code",
+            "FULL TRUST · Full · Auto",
+        ],
+    );
+    assert!(!text(&wide).contains("Default (temporary)"));
+    let (x, y) = found(&wide, "ABCD-EFGH");
+    assert_eq!(wide[(x, y)].fg, DARK.accent());
+    let (x, y) = found(&wide, "FULL TRUST");
+    assert_eq!(wide[(x, y)].fg, DARK.warn());
+
+    // Narrow, behind `c`, in fewer words.
+    app.connection_details = true;
+    let narrow = drawn(&app, (99, 40), DARK);
+    shows(
+        &narrow,
+        &[
+            "Pairing code ABCD-EFGH",
+            "· Paired client (temporary)",
+            "FULL TRUST",
+            "f ask · o pairing · O void",
+        ],
+    );
+    app.connection_details = false;
+
+    // The client chosen: its Full trust taken back in one press, else given in two, with what the second does.
+    app.console_focus = crate::app::ConsoleFocus::Clients;
+    shows(
+        &drawn(&app, (130, 40), DARK),
+        &["d disconnect · u end full trust"],
+    );
+    app.clients[0].trusted = false;
+    let wide = drawn(&app, (130, 40), DARK);
+    shows(&wide, &["d disconnect · u full trust"]);
+    assert!(!text(&wide).contains("FULL TRUST"));
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    let armed = drawn(&app, (130, 40), DARK);
+    let warning = " u again: Full trust for claude-code: its calls run without asking, the floor included · any \
+                   other key: no";
+    shows(&armed, &[warning]);
+    let (x, y) = found(&armed, "u again");
+    assert_eq!(armed[(x, y)].fg, DARK.warn());
+    assert!(armed[(x, y)].modifier.contains(Modifier::BOLD));
+
+    // Without a code, nothing to void.
+    app.minion.as_mut().unwrap().pairing = None;
+    app.armed = None;
+    app.console_focus = crate::app::ConsoleFocus::Accesses;
+    let wide = text(&drawn(&app, (130, 40), DARK));
+    assert!(
+        wide.contains("o pairing code") && !wide.contains("O void"),
+        "{wide}"
+    );
+    assert!(!wide.contains("Pairing code"), "{wide}");
+}
+
+#[test]
+fn minion_modes_window_shows_the_pairing_code_and_the_temporary_accesses() {
+    let mut app = serving();
+    let expires_at = unix_now() + 600;
+    let minion = app.minion.as_mut().unwrap();
+    minion.pairing = Some(MinionPairing {
+        code: "ABCD-EFGH".into(),
+        expires_at,
+    });
+    minion.accesses[1].temporary = true;
+    let lines: String = minion_lines(&app, DARK)
+        .iter()
+        .map(|line| line.to_string() + "\n")
+        .collect();
+    for expected in [
+        "Pairing code ABCD-EFGH until ",
+        ", for one client",
+        "laptop codex (temporary): 7d41",
+        "o makes a pairing code that one client exchanges for a temporary access",
+    ] {
+        assert!(lines.contains(expected), "{expected}\n{lines}");
+    }
+    assert!(!lines.contains("Default (temporary)"));
 }

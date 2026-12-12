@@ -3,6 +3,7 @@
   import * as Alert from '$lib/components/ui/alert';
   import ActionCard from './ActionCard.svelte';
   import { Button } from '$lib/components/ui/button';
+  import { Switch } from '$lib/components/ui/switch';
   import {
     decideAction,
     decideConnection,
@@ -10,8 +11,11 @@
     disconnectMinionClient,
     fetchConnections,
     fetchConversation,
+    fetchMinion,
     saveMinionModes,
     setMinion,
+    setMinionClientTrust,
+    setMinionConfirm,
     setModes,
     stopAction,
     type Access,
@@ -168,6 +172,12 @@
       onChanged({ ...minion, access, approval });
     });
 
+  const changeConfirm = (confirm: boolean) =>
+    act(async () => {
+      await setMinionConfirm(confirm);
+      onChanged(await fetchMinion());
+    });
+
   const changeClient = (session: Session, access: Access, approval: Approval) =>
     act(async () => onSessionChanged(await setModes(session.id, { access, approval })));
 
@@ -196,6 +206,21 @@
       await disconnectMinionClient(connection.id);
       await loadConnections();
     });
+
+  /** Full trust, turned on only once the administrator read what it does; turned off at once. */
+  function trust(connection: RemoteConnection, on: boolean) {
+    if (
+      on &&
+      !confirm(
+        `Full trust for ${connection.user}?\n\nEvery call of this client runs without asking you, the actions that always ask included: SSH, the firewall, the network, boot files, reboots, removing packages, deleting files, files that may hold secrets. Risky commands are recognised by their text, which is no guarantee. Its conversation's System access and Approval mode stay as they are, and apply again as soon as you turn this off. It ends when the client disconnects or Minion mode stops.`,
+      )
+    )
+      return;
+    void act(async () => {
+      await setMinionClientTrust(connection.id, on);
+      await loadConnections();
+    });
+  }
 
   const turnOff = () => act(async () => onChanged(await setMinion(false)));
 
@@ -292,8 +317,21 @@
           />
           <p class="minion-hint mt-2.5">
             Restrictive by default. At start: <code>--minion-access</code>, <code>--minion-approval</code>.
+          </p>
+          <label class="minion-hint mt-2.5 flex items-center gap-2">
+            <Switch
+              checked={minion.confirm}
+              disabled={busy}
+              aria-label="Confirm each new client, whatever its access"
+              onCheckedChange={changeConfirm}
+            />
+            Confirm each new client, whatever its access
+          </label>
+          <p class="minion-hint mt-1">
+            Asked about once, as a new SSH host; an access can ask on its own too. At start:
+            <code>--minion-confirm-clients</code>.
             {#if minion.allowed.length > 0}
-              Clients from {minion.allowed.join(', ')} connect without asking, with the token.
+              Clients from {minion.allowed.join(', ')} are let in without asking, with an access's token.
             {/if}
           </p>
         </section>
@@ -325,7 +363,7 @@
             <span class="minion-hint font-normal">{open.length} connected{asking.length > 0 ? ` · ${asking.length} asking` : ''}</span>
           </h2>
           {#if open.length === 0 && asking.length === 0}
-            <p class="minion-hint">None yet: a client connects with the address and the token.</p>
+            <p class="minion-hint">None yet: a client connects with the address and an access's token.</p>
           {/if}
           <div class="grid gap-1">
             {#each asking as connection (connection.id)}
@@ -349,12 +387,26 @@
             {#each open as connection (connection.id)}
               {@const session = sessionOf(connection)}
               {@const made = callsOf(session)}
-              <div class="minion-row">
+              <div class={connection.trusted ? 'minion-row minion-trusted' : 'minion-row'}>
                 <div class="min-w-0">
-                  <p class="truncate font-medium"><i class="minion-dot bg-emerald-500"></i>{connection.user}</p>
-                  <p class="minion-hint">
-                    {connection.address} · since {day(connection.since)} {time(connection.since).slice(0, 5)}
+                  <p class="truncate font-medium">
+                    <i class="minion-dot bg-emerald-500"></i>{connection.user}
+                    {#if connection.trusted}<span class="minion-full-trust">FULL TRUST</span>{/if}
                   </p>
+                  <p class="minion-hint">
+                    {connection.address} · since {day(connection.since)} {time(connection.since).slice(0, 5)}{connection.allowed_by
+                      ? ` · ${connection.allowed_by}`
+                      : ''}
+                  </p>
+                  <label class="minion-hint mt-1 flex items-center gap-2" title="Its calls run without asking, the floor included">
+                    <Switch
+                      checked={connection.trusted ?? false}
+                      disabled={busy}
+                      aria-label={`Full trust for ${connection.user}`}
+                      onCheckedChange={(on) => trust(connection, on)}
+                    />
+                    Full trust
+                  </label>
                 </div>
                 {#if session}
                   <MinionModes
@@ -377,7 +429,7 @@
                   variant="outline"
                   size="sm"
                   disabled={busy}
-                  title="Its call under way stops, and it cannot connect again until Minion mode starts again or you renew the token"
+                  title="Its call under way stops, and it cannot connect again until Minion mode starts again or you renew its access's token"
                   onclick={() => disconnect(connection)}
                 >
                   Disconnect
@@ -403,7 +455,9 @@
                 <span class="minion-client truncate" title={call.client}>{shortName(call.client)}</span>
                 <span class="minion-tool">{call.action.tool}</span>
                 <span class="minion-what truncate" title={what(call.action)}>{what(call.action)}</span>
-                <span class={`minion-result minion-${result.tone}`}>{result.text}</span>
+                <span class={`minion-result minion-${result.tone}`} title={call.action.always === 'trusted' ? 'Ran under Full trust' : undefined}
+                  >{result.text}{call.action.always === 'trusted' ? ' ⚑' : ''}</span
+                >
                 <button
                   type="button"
                   class="minion-toggle"
@@ -498,6 +552,22 @@
     border-top: 1px solid var(--color-border);
     padding: 0.5rem 0.25rem;
     font-size: 0.875rem;
+  }
+
+  .minion-trusted {
+    box-shadow: inset 3px 0 0 var(--color-amber-500, #f59e0b);
+  }
+
+  .minion-full-trust {
+    margin-left: 0.5rem;
+    border-radius: 0.25rem;
+    background: var(--color-amber-500, #f59e0b);
+    color: black;
+    padding: 0 0.35rem;
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    vertical-align: middle;
   }
 
   .minion-row:first-child {

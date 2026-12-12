@@ -5,6 +5,7 @@
 //! told to the caller, which may ask its client too: the first decision, there or on the minion, counts.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use kelpy_common::lock;
 use kelpy_providers::{Outcome, StopReason, ToolCall};
@@ -49,6 +50,7 @@ impl Turns {
         session_id: i64,
         (asked, author): (String, String),
         call: ToolCall,
+        trusted: Arc<AtomicBool>,
         waiting: oneshot::Sender<Action>,
     ) -> Result<MinionResult, AgentError> {
         let (stop, registered) = {
@@ -56,6 +58,7 @@ impl Turns {
             let registered = self.register(&mut answers, session_id)?;
             if let Some(running) = answers.running.get_mut(&session_id) {
                 running.author = Some(author);
+                running.trusted = Some(trusted);
             }
             registered
         };

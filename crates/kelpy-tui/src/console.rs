@@ -1,7 +1,7 @@
 //! Minion mode's console, in place of the conversations while Kelpy serves as a minion: how to connect, what new
-//! clients start with, the clients and their calls, live, and what waits for a decision. The terminal's own
-//! background stays, for legibility; violet marks Minion mode: the band on top, the pill, the clients' names. Two
-//! columns where they fit, else one, with how to connect behind `c`.
+//! clients start with, the accesses, the clients and their calls, live, and what waits for a decision. The
+//! terminal's own background stays, for legibility; violet marks Minion mode: the band on top, the pill, the
+//! clients' names. Two columns where they fit, else one, with how to connect behind `c`.
 
 use chrono::{Local, TimeZone};
 use ratatui::Frame;
@@ -11,11 +11,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, ConsoleFocus};
+use crate::app::{App, ConsoleFocus, Effect};
 use crate::model::{Action, ActionState, Minion};
 use crate::theme::Theme;
 use crate::transcript::{Keys, action_lines};
-use crate::ui::{access_name, approval_name, span_of};
+use crate::ui::{access_name, approval_name, confirm_name, span_of};
 
 /// From this many columns, how to connect shows beside the clients and their calls.
 pub const TWO_COLUMNS: u16 = 100;
@@ -142,7 +142,8 @@ fn band(app: &App, minion: &Minion, theme: Theme, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Wide: how to connect and what new clients start with on the left; the clients and their calls on the right.
+/// Wide: how to connect and what new clients start with on the left; the accesses, the clients and their calls on
+/// the right.
 fn two_columns(frame: &mut Frame, app: &App, minion: &Minion, theme: Theme, body: Rect) {
     let left = Rect {
         width: LEFT.min(body.width / 2),
@@ -182,9 +183,30 @@ fn two_columns(frame: &mut Frame, app: &App, minion: &Minion, theme: Theme, body
         },
     );
 
+    // The accesses on top of the right column: their tokens are long, and the left one has little room left.
     let width = usize::from(right.width.saturating_sub(4));
+    let accesses = access_lines(app, minion, theme);
+    let accesses_height = (rows(&accesses, width.max(1)) + 2)
+        .min(right.height / 3)
+        .max(3.min(right.height));
+    boxed(
+        frame,
+        theme,
+        (" Accesses ", None),
+        accesses,
+        app.console_focus == ConsoleFocus::Accesses,
+        Rect {
+            height: accesses_height,
+            ..right
+        },
+    );
+    let right = Rect {
+        y: right.y + accesses_height,
+        height: right.height - accesses_height,
+        ..right
+    };
     let clients = client_lines(app, theme, width);
-    let clients_height = (u16::try_from(clients.len()).unwrap_or(u16::MAX) + 2)
+    let clients_height = (rows(&clients, width.max(1)) + 2)
         .min(right.height / 2)
         .max(3.min(right.height));
     let count = app.clients.len();
@@ -253,6 +275,8 @@ fn one_column(frame: &mut Frame, app: &App, minion: &Minion, theme: Theme, body:
     lines.push(Line::default());
     if app.connection_details {
         lines.extend(connect_lines(minion, theme));
+        lines.push(Line::default());
+        lines.extend(access_lines(app, minion, theme));
         lines.push(Line::default());
         lines.extend(new_client_lines(app, minion, theme));
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
@@ -325,7 +349,7 @@ fn rows(lines: &[Line<'_>], width: usize) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
-/// Where clients connect, with what, and how they trust the certificate.
+/// Where clients connect, and how they trust the certificate.
 fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
     let (text, dim) = (Style::new().fg(theme.text()), Style::new().fg(theme.dim()));
     let field = |name: &str, value: String| {
@@ -334,13 +358,20 @@ fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
             Span::styled(value, text),
         ])
     };
-    let mut lines: Vec<Line<'static>> = minion
-        .urls
-        .iter()
+    // The address given to clients first, then the others known.
+    let address = minion.client_address();
+    let mut lines: Vec<Line<'static>> = address
+        .into_iter()
+        .chain(
+            minion
+                .urls
+                .iter()
+                .map(String::as_str)
+                .filter(|url| Some(*url) != address),
+        )
         .enumerate()
-        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.clone()))
+        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.to_owned()))
         .collect();
-    lines.push(field("Token", minion.token.clone()));
     if minion.local {
         lines.push(field(
             "Plain",
@@ -356,27 +387,93 @@ fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
         lines.push(field("SHA-256", format!("{} (yours)", minion.fingerprint)));
     }
     lines.push(Line::styled(
-        "Clients send the token as Authorization: Bearer <token>. The Web UI's console has the lines for \
-         Claude Code and Codex, ready to copy.",
+        "A client that sends an access's token as Authorization: Bearer <token> is let in. The Web UI's console \
+         has the lines for Claude Code and Codex, ready to copy.",
         dim,
     ));
     lines
 }
 
-/// What new clients start with, and who connects without asking.
+/// What a client of an access that asks is told of.
+pub(crate) const ASKS: &str = "(asks about each new client)";
+
+/// The pairing code waiting, if any; the accesses, each with its token, the one chosen marked while they have the
+/// keys; where to make new ones.
+fn access_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
+    let (text, dim) = (Style::new().fg(theme.text()), Style::new().fg(theme.dim()));
+    let focused = app.console_focus == ConsoleFocus::Accesses;
+    let mut lines = Vec::new();
+    let pairing = app.pairing();
+    if let Some(pairing) = pairing {
+        let accent = Style::new().fg(theme.accent());
+        lines.push(Line::from(vec![
+            Span::styled("Pairing code ", accent),
+            Span::styled(pairing.code.clone(), accent.bold()),
+            Span::styled(
+                format!(" until {}", clock(pairing.expires_at, "%H:%M")),
+                accent,
+            ),
+            Span::styled("  O void", dim),
+        ]));
+    }
+    for (index, access) in minion.accesses.iter().enumerate() {
+        let chosen = focused && index == app.access_cursor;
+        let mut spans = vec![
+            if chosen {
+                Span::styled("› ", Style::new().fg(theme.minion()).bold())
+            } else {
+                Span::styled("· ", dim)
+            },
+            Span::styled(access.name.clone(), Style::new().fg(theme.strong()).bold()),
+        ];
+        if access.temporary {
+            spans.push(Span::styled(" (temporary)", dim));
+        }
+        if access.confirm {
+            spans.push(Span::styled(
+                format!(" {ASKS}"),
+                Style::new().fg(theme.warn()),
+            ));
+        }
+        let mut name = Line::from(spans);
+        if chosen {
+            name = name.style(Style::new().bg(theme.chip()));
+        }
+        lines.push(name);
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(access.token.clone(), text),
+        ]));
+    }
+    if minion.accesses.is_empty() && pairing.is_none() {
+        lines.push(Line::styled("No access: no client can connect.", dim));
+    }
+    lines.push(Line::styled(
+        "New accesses: in the Web UI's console. o makes a pairing code for one client.",
+        dim,
+    ));
+    lines
+}
+
+/// What new clients start with, whether each is asked about, and who connects without asking.
 fn new_client_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
     let (text, dim) = (Style::new().fg(theme.text()), Style::new().fg(theme.dim()));
     let (access, approval) = app.starting_modes();
     let mut lines = vec![
         Line::from(vec![
             Span::styled("System access  ", dim),
-            Span::styled(format!("{:<11}", access_name(access)), text.bold()),
+            Span::styled(format!("{:<13}", access_name(access)), text.bold()),
             Span::styled("a change", dim),
         ]),
         Line::from(vec![
             Span::styled("Approval mode  ", dim),
-            Span::styled(format!("{:<11}", approval_name(approval)), text.bold()),
+            Span::styled(format!("{:<13}", approval_name(approval)), text.bold()),
             Span::styled("p change", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("Ask about      ", dim),
+            Span::styled(format!("{:<13}", confirm_name(minion.confirm)), text.bold()),
+            Span::styled("f change", dim),
         ]),
     ];
     if !minion.allowed.is_empty() {
@@ -424,6 +521,10 @@ fn client_lines(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
             Span::styled(cell(&client.user, 22), strong),
             Span::styled(cell(&client.address, 16), dim),
         ];
+        if client.trusted {
+            spans.push(Span::styled("FULL TRUST", warn.bold()));
+            spans.push(Span::styled(" · ", dim));
+        }
         match app.client_session(client) {
             Some(session) => {
                 let access =
@@ -471,7 +572,7 @@ fn client_lines(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
     if lines.is_empty() {
         lines.push(Line::styled(
             cut(
-                "No client yet: connect one with an address and the token.",
+                "No client yet: connect one with the address and an access's token.",
                 width,
             ),
             dim,
@@ -656,17 +757,76 @@ fn chip_line(text: &str, keys: &str, width: usize, chip: Style) -> Line<'static>
 
 /// The console's keys that fit, and how to quit.
 fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
-    let mut keys = vec![match app.console_focus {
-        ConsoleFocus::Clients => "Tab new clients",
-        ConsoleFocus::NewClients => "Tab clients",
-    }];
-    if app.console_focus == ConsoleFocus::Clients && app.clients.len() > 1 {
-        keys.push("↑↓ client");
+    // A new token, a removal or Full trust asked once: what the same key again does.
+    let name = app
+        .chosen_access()
+        .map_or("", |access| access.name.as_str());
+    let warning = match &app.armed {
+        Some(Effect::RenewMinionAccess(_)) => Some(format!(
+            " n again: a new token for {name}, its clients dropped · any other key: no"
+        )),
+        Some(Effect::RemoveMinionAccess(_)) => Some(format!(
+            " x again: remove {name}, its clients dropped · any other key: no"
+        )),
+        Some(Effect::SetMinionTrust { connection, .. }) => {
+            let client = app
+                .clients
+                .iter()
+                .find(|client| client.id == *connection)
+                .map_or("?", |client| short(&client.user));
+            Some(format!(
+                " u again: Full trust for {client}: its calls run without asking, the floor included · any other \
+                 key: no"
+            ))
+        }
+        _ => None,
+    };
+    if let Some(warning) = warning {
+        return Line::styled(warning, Style::new().fg(theme.warn()).bold());
     }
-    let disconnect = app.console_focus == ConsoleFocus::Clients && !app.clients.is_empty();
+    let focus = app.console_focus;
+    let narrow = width < usize::from(TWO_COLUMNS);
+    let mut keys = vec![match focus {
+        ConsoleFocus::Clients => "Tab new clients",
+        ConsoleFocus::NewClients => "Tab accesses",
+        ConsoleFocus::Accesses => "Tab clients",
+    }];
+    let accesses = app
+        .minion
+        .as_ref()
+        .map_or(0, |minion| minion.accesses.len());
+    match focus {
+        ConsoleFocus::Clients if app.clients.len() > 1 => keys.push("↑↓ client"),
+        ConsoleFocus::Accesses if accesses > 1 => keys.push("↑↓ access"),
+        _ => {}
+    }
+    // The access chosen's keys first: they are why the accesses have the keys.
+    if focus == ConsoleFocus::Accesses && accesses > 0 {
+        keys.extend([
+            "n new token",
+            "x remove",
+            if narrow {
+                "f ask"
+            } else {
+                "f ask about each client"
+            },
+        ]);
+    }
+    if focus == ConsoleFocus::Accesses {
+        keys.push(if narrow {
+            "o pairing"
+        } else {
+            "o pairing code"
+        });
+        if app.pairing().is_some() {
+            keys.push(if narrow { "O void" } else { "O void code" });
+        }
+    }
     // Narrow, the keys that matter most first, in fewer words.
-    if width < usize::from(TWO_COLUMNS) {
-        keys.push("a/p modes");
+    if narrow {
+        if focus != ConsoleFocus::Accesses {
+            keys.push("a/p modes");
+        }
         keys.push(if app.connection_details {
             "c calls"
         } else {
@@ -674,12 +834,29 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
         });
         keys.push("F7 conversations");
     } else {
-        keys.extend(["a access", "p approval", "F7 Kelpy's own conversations"]);
+        if focus != ConsoleFocus::Accesses {
+            keys.extend(["a access", "p approval"]);
+        }
+        keys.push("F7 Kelpy's own conversations");
     }
-    if disconnect {
+    if focus == ConsoleFocus::NewClients {
+        keys.push(if narrow {
+            "f ask"
+        } else {
+            "f ask about each client"
+        });
+    }
+    if focus == ConsoleFocus::Clients
+        && let Some(client) = app.chosen_client()
+    {
         keys.push("d disconnect");
+        keys.push(if client.trusted {
+            "u end full trust"
+        } else {
+            "u full trust"
+        });
     }
-    keys.extend(["t turn off", "n new token"]);
+    keys.push("t turn off");
     let quit = if app.stops_runtime {
         "Ctrl+Q stop Kelpy"
     } else {
@@ -708,7 +885,7 @@ fn short(client: &str) -> &str {
 }
 
 /// `at` on this computer's clock, as `format`.
-fn clock(at: i64, format: &str) -> String {
+pub(crate) fn clock(at: i64, format: &str) -> String {
     Local
         .timestamp_opt(at, 0)
         .single()

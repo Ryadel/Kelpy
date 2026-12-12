@@ -496,6 +496,8 @@ pub(super) struct Running {
     queue: VecDeque<Queued>,
     /// Whose calls these are, when not the model's: a minion's client. Its notes in the memory say so.
     author: Option<String>,
+    /// That client's Full trust, read as each of its calls is decided: on, the call runs without asking.
+    trusted: Option<Arc<AtomicBool>>,
 }
 
 impl Running {

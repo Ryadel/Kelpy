@@ -546,6 +546,7 @@ fn always_note(always: Always) -> &'static str {
             "Always approved: commands like this run without asking in this conversation"
         }
         Always::Ran => "Ran without asking: always approved in this conversation",
+        Always::Trusted => "Ran under Full trust: its Minion client's calls run without asking",
     }
 }
 

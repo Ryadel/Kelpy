@@ -1061,7 +1061,7 @@ fn key_line(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
     } else if app.minion_window {
         Line::styled(
             if app.minion.is_some() {
-                " Enter turn Minion mode off · n new token · Esc close"
+                " Enter turn Minion mode off · Esc close"
             } else {
                 " Enter turn Minion mode on · a access · p approval · Esc close"
             },
@@ -1318,8 +1318,9 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
             Line::default(),
             Line::styled(
                 "Another Kelpy, or an MCP client such as Claude Code or Codex, uses this Kelpy's tools on this \
-                 computer, as Kelpy's model would. Each client sends a token and waits for your approval here; its \
-                 calls show in a conversation of its own, under that conversation's modes.",
+                 computer, as Kelpy's model would. A client with an access's token is let in; an access that asks \
+                 has each new client wait for your approval here. Its calls show in a conversation of its own, under \
+                 that conversation's modes.",
                 text,
             ),
             Line::default(),
@@ -1330,13 +1331,45 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
             ),
         ];
     };
-    let mut lines: Vec<Line<'static>> = minion
-        .urls
-        .iter()
+    // The address given to clients first, then the others known.
+    let address = minion.client_address();
+    let mut lines: Vec<Line<'static>> = address
+        .into_iter()
+        .chain(
+            minion
+                .urls
+                .iter()
+                .map(String::as_str)
+                .filter(|url| Some(*url) != address),
+        )
         .enumerate()
-        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.clone()))
+        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.to_owned()))
         .collect();
-    lines.push(field("Token", minion.token.clone()));
+    for (index, access) in minion.accesses.iter().enumerate() {
+        let temporary = if access.temporary { " (temporary)" } else { "" };
+        let asks = if access.confirm {
+            format!(" {}", crate::console::ASKS)
+        } else {
+            String::new()
+        };
+        lines.push(field(
+            if index == 0 { "Accesses" } else { "" },
+            format!("{}{temporary}: {}{asks}", access.name, access.token),
+        ));
+    }
+    if minion.accesses.is_empty() {
+        lines.push(field("Accesses", "none: no client can connect".to_owned()));
+    }
+    if let Some(pairing) = app.pairing() {
+        lines.push(field(
+            "Pairing code",
+            format!(
+                "{} until {}, for one client",
+                pairing.code,
+                crate::console::clock(pairing.expires_at, "%H:%M")
+            ),
+        ));
+    }
     if minion.local {
         lines.push(field(
             "Certificate",
@@ -1363,19 +1396,30 @@ pub(crate) fn minion_lines(app: &App, theme: Theme) -> Vec<Line<'static>> {
             approval_name(minion.approval)
         ),
     ));
+    lines.push(field(
+        "Ask about",
+        if minion.confirm {
+            "every new client, whatever its access".to_owned()
+        } else {
+            "the new clients of the accesses that ask".to_owned()
+        },
+    ));
     if !minion.allowed.is_empty() {
         lines.push(field(
             "Allowed",
             format!(
-                "clients from {} connect without asking, with the token",
+                "clients from {} connect without asking, with an access's token",
                 minion.allowed.join(", ")
             ),
         ));
     }
     lines.push(Line::default());
     lines.push(Line::styled(
-        "Each client sends the token as Authorization: Bearer <token>, and waits for your approval here or in the \
-         Web UI. The token is the same at every start: n replaces it, and the clients connected are dropped.",
+        "Each client sends an access's token as Authorization: Bearer <token>, and is let in. An access that asks, \
+         or the minion, has each new client wait for your approval here or in the Web UI. Each token is the same \
+         at every start: in the console, n twice gives the access chosen a new token and drops its clients. \
+         There, o makes a pairing code that one client exchanges for a temporary access, gone when Minion mode \
+         stops.",
         dim,
     ));
     if let Some(idle) = minion.idle_close {
@@ -1406,6 +1450,15 @@ pub fn access_name(access: Access) -> &'static str {
         Access::None => "None",
         Access::ReadOnly => "Read-only",
         Access::Full => "Full",
+    }
+}
+
+/// Who is asked about, as the console says it: every new client, or those of the accesses that ask.
+pub fn confirm_name(confirm: bool) -> &'static str {
+    if confirm {
+        "Every client"
+    } else {
+        "Per access"
     }
 }
 

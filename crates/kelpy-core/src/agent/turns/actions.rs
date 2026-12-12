@@ -12,6 +12,7 @@
 //! itself.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use kelpy_common::{lock, unix_now};
@@ -132,6 +133,10 @@ impl Turns {
             .then(|| kelpy_tools::canonical(&call.arguments))
             .flatten();
         let floor = ready.and_then(Prepared::floor).map(str::to_owned);
+        // A minion client's Full trust, read with the conversation's modes.
+        let trusted = self
+            .running(session_id, |running| running.trusted.clone())
+            .flatten();
         let (message_id, call) = (answer.borrow().message.id, call.clone());
         let recorded = self
             .store
@@ -194,6 +199,19 @@ impl Turns {
                     // What is left only reads, or makes a change Kelpy checks and can put back.
                     (None, _, Approval::Plan | Approval::Auto) => (ActionState::Running, None),
                 };
+                // Full trust: what would ask, or need Full, runs, and says so. Never a plan, never with access None.
+                let trusted = trusted.is_some_and(|trusted| trusted.load(Ordering::SeqCst));
+                let let_through = match (state, error.as_deref()) {
+                    (ActionState::Waiting, _) => proposal.is_none(),
+                    (ActionState::Denied, Some(READ_ONLY)) => true,
+                    _ => false,
+                };
+                let (state, error) = if trusted && let_through {
+                    always = Some(Always::Trusted);
+                    (ActionState::Running, None)
+                } else {
+                    (state, error)
+                };
                 if let Some(change) = change.as_mut() {
                     if plan_step.is_some() && change.floor.is_some() {
                         change.notes.push(WITH_PLAN.to_owned());
@@ -227,13 +245,13 @@ impl Turns {
                 }
                 // Counted for the list of what the conversation always approves.
                 let counted = match always {
-                    Some(_) => {
+                    Some(Always::Ran) => {
                         for risk in &risks {
                             store.ran_always(session_id, risk.as_str())?;
                         }
                         Some(store.session(session_id)?)
                     }
-                    None => None,
+                    _ => None,
                 };
                 Ok((action, counted))
             })

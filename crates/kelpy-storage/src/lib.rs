@@ -454,6 +454,8 @@ pub enum Always {
     Approved,
     /// It ran without asking because the conversation always approves its kind of risk.
     Ran,
+    /// It ran without asking, or despite System access Read-only, because its Minion client had Full trust.
+    Trusted,
 }
 
 /// A change to the system an action makes, as its card shows it before it runs.
@@ -2023,7 +2025,7 @@ stored_as!(ActionState {
     Denied => "denied",
     Uncertain => "uncertain",
 });
-stored_as!(Always { Approved => "approved", Ran => "ran" });
+stored_as!(Always { Approved => "approved", Ran => "ran", Trusted => "trusted" });
 stored_as!(RecordKind { File => "file", Service => "service", Package => "package" });
 
 impl Settled {

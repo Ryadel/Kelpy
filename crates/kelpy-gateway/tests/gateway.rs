@@ -50,12 +50,11 @@ fn router(status: RuntimeStatus, port: u16, activity: Arc<Activity>, auth: Arc<A
 /// Minion mode, off until turned on, for `agent`.
 fn switch(agent: &Arc<Agent>) -> Arc<kelpy_minion::Switch> {
     kelpy_minion::Switch::new(kelpy_minion::SwitchOptions {
-        port: 0,
-        allowed: Vec::new(),
+        settings: kelpy_minion::Settings {
+            port: 0,
+            ..kelpy_minion::Settings::default()
+        },
         data_dir: tempfile::tempdir().unwrap().keep(),
-        certificate: None,
-        names: Vec::new(),
-        local: false,
         modes: Default::default(),
         agent: Arc::clone(agent),
         busy: Arc::new(|| Box::new(())),
@@ -1341,6 +1340,74 @@ async fn files_are_uploaded_listed_downloaded_and_deleted() {
 }
 
 #[tokio::test]
+async fn minion_mode_starts_with_the_settings_chosen_and_refuses_those_that_do_not_go_together() {
+    let auth = auth();
+    let agent = agent();
+    let switch = switch(&agent);
+    let app = kelpy_gateway::router(
+        status(),
+        PORT,
+        Arc::new(Activity::new()),
+        Arc::clone(&auth),
+        Arc::clone(&agent),
+        Arc::new(StopRequest::new()),
+        no_elevation(),
+        Arc::clone(&switch),
+    );
+    let start = |settings: serde_json::Value| {
+        (
+            authorized(Request::post("/api/minion"), &auth)
+                .header(header::CONTENT_TYPE, "application/json"),
+            Body::from(serde_json::json!({ "on": true, "settings": settings }).to_string()),
+        )
+    };
+    let settings = |local: bool, address: &str| {
+        serde_json::json!({
+            "port": 0,
+            "local": local,
+            "certificate": null,
+            "names": [],
+            "allowed": [],
+            "idle_close": null,
+            "confirm": false,
+            "address": address,
+        })
+    };
+    // A certificate with a local minion, and an address that is not HTTP: refused, and nothing kept.
+    let mut both = settings(true, "http://localhost:5539/mcp");
+    both["certificate"] = serde_json::json!(["cert.pem", "key.pem"]);
+    for refused in [both, settings(true, "localhost:5539/mcp")] {
+        let (request, body) = start(refused);
+        assert_eq!(
+            call(&app, request, body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(switch.view().is_none());
+
+    // Through an SSH tunnel: the address the clients use is the tunnel's.
+    let (request, body) = start(settings(true, "http://localhost:5539/mcp"));
+    let on = json_body(call(&app, request, body).await).await;
+    assert_eq!(on["local"], true);
+    assert_eq!(on["address"], "http://localhost:5539/mcp");
+    assert_eq!(on["idle_close"], serde_json::Value::Null);
+    let kept = json_body(
+        call(
+            &app,
+            authorized(Request::get("/api/minion/settings"), &auth),
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (&kept["local"], &kept["address"]),
+        (&true.into(), &"http://localhost:5539/mcp".into())
+    );
+    switch.disable(std::time::Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
     let auth = auth();
     let agent = agent();
@@ -1378,7 +1445,13 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
     let (request, body) = set(true);
     let on = json_body(call(&app, request, body).await).await;
     assert!(on["port"].as_u64().unwrap() > 0);
-    assert_eq!(on["token"].as_str().unwrap().len(), 64);
+    let accesses = on["accesses"].as_array().unwrap();
+    assert_eq!(accesses.len(), 1);
+    assert_eq!(accesses[0]["name"], "Default");
+    assert_eq!(accesses[0]["token"].as_str().unwrap().len(), 64);
+    // The access of the versions before confirms each new client, as they did.
+    assert_eq!(accesses[0]["confirm"], true);
+    assert_eq!(on["confirm"], false);
     assert_eq!(on["idle_close"], 3600);
     assert!(
         on["urls"]
@@ -1441,21 +1514,138 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
         .unwrap();
     assert!(pem.starts_with(b"-----BEGIN CERTIFICATE-----"));
 
-    // A new token, shown at once.
+    // Accesses: added, renewed, confirming or not, removed; each shown at once.
+    let send = |request: axum::http::request::Builder, value: serde_json::Value| {
+        (
+            authorized(request, &auth).header(header::CONTENT_TYPE, "application/json"),
+            Body::from(value.to_string()),
+        )
+    };
+    let (request, body) = send(
+        Request::post("/api/minion/accesses"),
+        serde_json::json!({ "name": "  Office PC  " }),
+    );
+    let added = call(&app, request, body).await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+    let added = json_body(added).await;
+    assert_eq!(added["name"], "Office PC");
+    assert_eq!(added["confirm"], false);
+    let id = added["id"].as_str().unwrap().to_owned();
+    let (request, body) = send(
+        Request::post("/api/minion/accesses"),
+        serde_json::json!({ "name": " " }),
+    );
+    assert_eq!(
+        call(&app, request, body).await.status(),
+        StatusCode::CONFLICT
+    );
+
     let renewed = json_body(
         call(
             &app,
-            authorized(Request::post("/api/minion/token"), &auth),
+            authorized(
+                Request::post(format!("/api/minion/accesses/{id}/token")),
+                &auth,
+            ),
             Body::empty(),
         )
         .await,
     )
     .await;
-    assert_ne!(renewed["token"], on["token"]);
+    assert_ne!(renewed["token"], added["token"]);
     assert_eq!(renewed["token"].as_str().unwrap().len(), 64);
+    let (request, body) = send(
+        Request::put(format!("/api/minion/accesses/{id}/confirm")),
+        serde_json::json!({ "confirm": true }),
+    );
     assert_eq!(
-        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["token"],
-        renewed["token"]
+        call(&app, request, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let shown = json_body(call(&app, get("/api/minion"), Body::empty()).await).await;
+    let office = shown["accesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|access| access["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&office["token"], &office["confirm"]),
+        (&renewed["token"], &true.into())
+    );
+
+    let (request, body) = send(
+        Request::put("/api/minion/confirm"),
+        serde_json::json!({ "confirm": true }),
+    );
+    assert_eq!(
+        call(&app, request, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["confirm"],
+        true
+    );
+    // Kept for the next start.
+    assert_eq!(
+        json_body(call(&app, get("/api/minion/settings"), Body::empty()).await).await["confirm"],
+        true
+    );
+
+    let remove =
+        |id: &str| authorized(Request::delete(format!("/api/minion/accesses/{id}")), &auth);
+    assert_eq!(
+        call(&app, remove(&id), Body::empty()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, remove(&id), Body::empty()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["accesses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A pairing code: shown until voided.
+    let pairing = call(
+        &app,
+        authorized(Request::post("/api/minion/pairing"), &auth),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(pairing.status(), StatusCode::CREATED);
+    let pairing = json_body(pairing).await;
+    assert_eq!(pairing["code"].as_str().unwrap().len(), 9);
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["pairing"],
+        pairing
+    );
+    let void = || authorized(Request::delete("/api/minion/pairing"), &auth);
+    assert_eq!(
+        call(&app, void(), Body::empty()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, void(), Body::empty()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["pairing"],
+        serde_json::Value::Null
+    );
+    // Full trust for a client not connected: nothing to trust.
+    let (request, body) = send(
+        Request::put("/api/minion/clients/999/trust"),
+        serde_json::json!({ "trusted": true, "interface": "terminal" }),
+    );
+    assert_eq!(
+        call(&app, request, body).await.status(),
+        StatusCode::NOT_FOUND
     );
 
     let (request, body) = set(false);
@@ -1471,6 +1661,7 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
             seen += 1;
         }
     }
-    // On, the starting modes changed, the token renewed, off.
-    assert_eq!(seen, 4);
+    // On, the starting modes changed, an access added, renewed, made to confirm and removed, the minion made to
+    // confirm, a pairing code made and voided, off.
+    assert_eq!(seen, 10);
 }

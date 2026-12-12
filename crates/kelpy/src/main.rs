@@ -75,10 +75,16 @@ struct Cli {
     #[arg(long, value_name = "PORT", default_value_t = kelpy_minion::DEFAULT_PORT)]
     minion_port: u16,
 
-    /// Let Minion mode's clients from this address, or network such as 192.0.2.0/24, connect without asking; they
-    /// still send the token (repeatable).
+    /// Let Minion mode's clients from this address, or network such as 192.0.2.0/24, connect without being asked
+    /// about, even when their access or --minion-confirm-clients confirms each new client; they still send an
+    /// access's token (repeatable).
     #[arg(long, value_name = "ADDRESS")]
     minion_allow: Vec<kelpy_minion::Network>,
+
+    /// Ask you about each new Minion mode client, whatever its access, as for a new SSH host: without it, a token
+    /// lets the client in unless its access confirms each new client.
+    #[arg(long)]
+    minion_confirm_clients: bool,
 
     /// Your certificate chain (PEM) for Minion mode, in place of the minion's own CA; with --minion-key.
     #[arg(long, value_name = "FILE", requires = "minion_key")]
@@ -259,6 +265,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     certificate: cli.minion_cert.clone().zip(cli.minion_key.clone()),
                     names: cli.minion_name.clone(),
                     local: cli.minion_local,
+                    confirm: cli.minion_confirm_clients,
                     modes: runtime::MinionModes {
                         access: match cli.minion_access {
                             MinionAccess::ReadOnly => kelpy_core::agent::Access::ReadOnly,

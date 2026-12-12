@@ -119,6 +119,9 @@ pub struct Connection {
     /// A minion's client: its conversation, once made at its first call.
     #[serde(default)]
     pub session_id: Option<i64>,
+    /// A minion's client with Full trust: its calls run without asking, the floor included, until it disconnects.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,12 +146,21 @@ pub struct Minion {
     /// On this computer only, over plain HTTP (`--minion-local`): no certificate.
     #[serde(default)]
     pub local: bool,
-    pub token: String,
+    /// The accesses: a client that sends one's token is let in, or asked about when its access, or the minion,
+    /// confirms each new client.
+    #[serde(default)]
+    pub accesses: Vec<MinionAccess>,
+    /// Each new client is asked about, whatever its access.
+    #[serde(default)]
+    pub confirm: bool,
     pub fingerprint: String,
     /// The minion's CA, as PEM; none with a certificate of the owner's.
     #[serde(default)]
     pub ca_pem: Option<String>,
     pub urls: Vec<String>,
+    /// The address given to clients: the one chosen, or the first known; empty from a runtime that did not say.
+    #[serde(default)]
+    pub address: String,
     /// When it was turned on, Unix time in seconds.
     #[serde(default)]
     pub since: i64,
@@ -163,6 +175,44 @@ pub struct Minion {
     pub access: kelpy_core::agent::Access,
     #[serde(default)]
     pub approval: kelpy_core::agent::Approval,
+    /// The pairing code waiting to be exchanged, if any.
+    #[serde(default)]
+    pub pairing: Option<MinionPairing>,
+}
+
+/// A pairing code: a client exchanges it once at the minion for a temporary access.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MinionPairing {
+    /// As `ABCD-EFGH`.
+    pub code: String,
+    /// Unix time, in seconds.
+    pub expires_at: i64,
+}
+
+impl Minion {
+    /// The address given to clients: the one the runtime says, else the first known.
+    pub fn client_address(&self) -> Option<&str> {
+        Some(self.address.as_str())
+            .filter(|address| !address.is_empty())
+            .or_else(|| self.urls.first().map(String::as_str))
+    }
+}
+
+/// An access to a minion: a name, and the token its clients send.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MinionAccess {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    /// Unix time, in seconds.
+    #[serde(default)]
+    pub created_at: i64,
+    /// Each new client that comes with its token is asked about.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Given for a pairing code: gone when Minion mode stops.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 /// The provider as the terminal UI shows it: its name and model, and what keeps it from answering, if anything.
@@ -230,6 +280,30 @@ mod tests {
             event,
             RuntimeEvent::AnswerStarted { session_id: 4 }
         ));
+    }
+
+    #[test]
+    fn a_pairing_code_temporary_accesses_and_full_trust_are_read() {
+        let minion: Minion = serde_json::from_str(
+            r#"{"port":7439,"fingerprint":"AB","urls":[],"pairing":{"code":"ABCD-EFGH","expires_at":60},
+                "accesses":[{"id":"p1","name":"Paired client","token":"t","temporary":true},
+                            {"id":"a1","name":"Default","token":"u"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            minion.pairing,
+            Some(MinionPairing {
+                code: "ABCD-EFGH".into(),
+                expires_at: 60,
+            })
+        );
+        assert!(minion.accesses[0].temporary && !minion.accesses[1].temporary);
+        let connections: Connections = serde_json::from_str(
+            r#"{"waiting":[],"open":[{"id":1,"kind":"minion","address":"a","user":"u","key":"","trusted":true},
+                                     {"id":2,"kind":"minion","address":"a","user":"u","key":""}]}"#,
+        )
+        .unwrap();
+        assert!(connections.open[0].trusted && !connections.open[1].trusted);
     }
 
     #[test]

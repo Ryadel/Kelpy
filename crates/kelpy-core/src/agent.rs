@@ -304,11 +304,16 @@ impl Agent {
     /// conversation `session_id`: through the conversation's policy, as the model's own calls. Only the tools of
     /// [`Agent::minion_tools`]; busy while an answer is written in that conversation. Should the action wait for
     /// approval, it is sent to `waiting`: the client may be asked too, and [`Agent::decide`] given its answer.
+    ///
+    /// `trusted` is the client's Full trust, held by Minion mode and read as the call is decided: on, the call runs
+    /// without asking, the floor included, and even with System access Read-only (never None), and is recorded as
+    /// run under Full trust; off, the conversation's own modes decide. Its conversation's modes never change.
     pub async fn minion_call(
         &self,
         session_id: i64,
         client: &str,
         (name, arguments): (&str, String),
+        trusted: Arc<std::sync::atomic::AtomicBool>,
         waiting: tokio::sync::oneshot::Sender<Action>,
     ) -> Result<MinionResult, AgentError> {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -328,6 +333,7 @@ impl Agent {
                 session_id,
                 (format!("{client} calls {name}"), client.to_owned()),
                 call,
+                trusted,
                 waiting,
             )
             .await
@@ -2326,15 +2332,23 @@ mod tests {
         );
         // A call asks, as the model's would: the waiting action is told, and the decision given back.
         let conversation = session.id;
+        let trust = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let call = |name: &'static str, arguments: String, approve: Option<bool>| {
             let agent = Arc::clone(&agent);
+            let trust = Arc::clone(&trust);
             async move {
                 let (waiting, waited) = tokio::sync::oneshot::channel();
                 let call = tokio::spawn({
                     let agent = Arc::clone(&agent);
                     async move {
                         agent
-                            .minion_call(conversation, "controller@pc", (name, arguments), waiting)
+                            .minion_call(
+                                conversation,
+                                "controller@pc",
+                                (name, arguments),
+                                trust,
+                                waiting,
+                            )
                             .await
                     }
                 });
@@ -2414,6 +2428,35 @@ mod tests {
         assert_eq!(refused.action.state, ActionState::Denied, "{refused:?}");
         assert!(!path.exists());
 
+        // Full trust: the same change runs without asking, despite Read-only, and says so.
+        trust.store(true, std::sync::atomic::Ordering::SeqCst);
+        let write = json!({ "reason": "Test", "path": path, "content": "x" }).to_string();
+        let trusted = call("write_file", write, None).await.unwrap();
+        assert_eq!(trusted.action.state, ActionState::Done, "{trusted:?}");
+        assert_eq!(trusted.action.always, Some(Always::Trusted));
+        assert!(path.exists());
+        // In Ask a read asks too: let through as well, and marked.
+        let arguments = json!({ "reason": "Files", "path": folder.path() }).to_string();
+        let read = call("list_directory", arguments, None).await.unwrap();
+        assert_eq!(read.action.state, ActionState::Done, "{read:?}");
+        assert_eq!(read.action.always, Some(Always::Trusted));
+        // Off, the conversation's own modes decide at once: they never changed.
+        trust.store(false, std::sync::atomic::Ordering::SeqCst);
+        let other = folder.path().join("other.txt");
+        let write = json!({ "reason": "Test", "path": other, "content": "x" }).to_string();
+        let refused = call("write_file", write, None).await.unwrap();
+        assert_eq!(refused.action.state, ActionState::Denied, "{refused:?}");
+        assert!(!other.exists());
+        let modes = agent
+            .store
+            .call(move |store| store.session(conversation))
+            .await
+            .unwrap();
+        assert_eq!(
+            (modes.access, modes.approval),
+            (Access::ReadOnly, Approval::Ask)
+        );
+
         // A tool not served is refused.
         let (waiting, _) = tokio::sync::oneshot::channel();
         let unknown = agent
@@ -2421,6 +2464,7 @@ mod tests {
                 session.id,
                 "controller@pc",
                 ("propose_plan", "{}".into()),
+                Arc::default(),
                 waiting,
             )
             .await;

@@ -1,9 +1,10 @@
 //! Minion mode: this Kelpy's tools served over MCP (Streamable HTTP, over TLS, on a port of its own) to another Kelpy
 //! or to any MCP client. A minion is an executor: it plans nothing and needs no AI provider. Each client sends the
-//! minion's token and is asked about once on the minion's interfaces, unless its address was allowed; its calls go through the same rules as the
-//! model's own and show in a conversation of that client. Turned on with `--minion` or from the interfaces, it is
+//! token of one of the minion's accesses (see [`accesses`]); its calls go through the same rules as the model's own
+//! and show in a conversation of that client. Turned on with `--minion` or from the interfaces, it is
 //! open only while Kelpy runs, and closes after a while without calls.
 
+pub mod accesses;
 mod clients;
 mod handler;
 mod switch;
@@ -11,7 +12,7 @@ pub mod tls;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,21 +26,22 @@ use hyper_util::service::TowerToHyperService;
 use kelpy_common::{lock, unix_now};
 use kelpy_core::agent::{Agent, Modes};
 use kelpy_core::connections::Connections;
-use kelpy_core::private_file;
 use rmcp::model::RequestStateCodec;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use clients::{Client, Clients, Refused};
+use accesses::{Grant, Pairing};
+use clients::{Client, Clients, Refused, Via};
 use handler::Handler;
 
 pub use clients::{ADMIT_WAIT, Network};
-pub use switch::{MinionView, Switch, SwitchOptions};
+pub use switch::{
+    AccessView, IDLE_CLOSE, MinionView, PairingView, Settings, Switch, SwitchOptions, settings_for,
+};
 
 /// Marks Kelpy busy while a call is served, for its idle stop: the guard it returns is dropped once the call ends.
 pub type Busy = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
@@ -47,11 +49,19 @@ pub type Busy = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
 /// The port Minion mode listens on, unless told another: fixed, so that a firewall can let only it through.
 pub const DEFAULT_PORT: u16 = 7439;
 
-/// Where the token is kept between starts, readable by the owner only: the clients' configurations hold it.
-const TOKEN_FILE: &str = "minion-token";
-
 /// The path MCP is served at.
 pub const MCP_PATH: &str = "/mcp";
+
+/// The path the minion's CA is served at, to anyone: it is public, and a client compares its fingerprint with the
+/// one Kelpy's console shows before trusting it, as SSH asks on a first connection.
+pub const CA_PATH: &str = "/ca.pem";
+
+/// The path a pairing code is exchanged at for a temporary access, without a token: `POST` with
+/// `{"code": "ABCD-EFGH", "name": "what the client is"}` as JSON, answered with the access's token.
+pub const PAIR_PATH: &str = "/pair";
+
+/// The most a pairing request may send.
+const MAX_PAIR_BODY: usize = 4 * 1024;
 
 /// How long a connection has to finish the TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -74,6 +84,8 @@ pub enum MinionError {
     Listen { port: u16, error: std::io::Error },
     #[error("the minion's certificate: {0}")]
     Certificate(String),
+    #[error("{0}")]
+    Access(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -111,6 +123,9 @@ pub struct MinionOptions {
     /// How long a call keeps its client's request before answering that it is not finished yet, with a ticket for
     /// `await_call`: [`HOLD`], shorter in tests.
     pub hold: Duration,
+    /// Asks about each new client, whatever its access, as for a new SSH host: off, only the accesses that confirm
+    /// ask.
+    pub confirm: bool,
 }
 
 /// How long a call waiting for approval, or still running, keeps its client's request: well under the time clients
@@ -140,21 +155,114 @@ pub struct Minion {
 }
 
 impl Minion {
-    /// What each client must send, as `Authorization: Bearer <token>`: the same from one start to the next.
-    pub fn token(&self) -> String {
-        lock(&self.shared.token).clone()
+    /// The accesses, each with its token, as kept from one start to the next.
+    pub fn accesses(&self) -> Vec<Grant> {
+        lock(&self.shared.grants).clone()
     }
 
-    /// Replaces the token with a new one, kept for the next starts too: the clients are dropped, and those that
-    /// connect again with the new token are asked about again.
-    pub fn renew_token(&self) -> Result<String, MinionError> {
-        let token = new_token(&self.data_dir)?;
-        // Under the token's lock: a request finds the old token with the clients of the old one, or the new with
-        // none (see `admit`).
-        let mut current = lock(&self.shared.token);
-        *current = token.clone();
-        self.clients.clear();
-        Ok(token)
+    /// A new access named `name`, kept for the next starts too.
+    pub fn add_access(&self, name: &str) -> Result<Grant, MinionError> {
+        let grant = accesses::grant(name).map_err(MinionError::Access)?;
+        let mut grants = lock(&self.shared.grants);
+        if grants.len() >= accesses::MAX_ACCESSES {
+            return Err(MinionError::Access(format!(
+                "At most {} accesses: remove one first",
+                accesses::MAX_ACCESSES
+            )));
+        }
+        let mut kept = grants.clone();
+        kept.push(grant.clone());
+        accesses::save(&self.data_dir, &kept)?;
+        *grants = kept;
+        Ok(grant)
+    }
+
+    /// Removes the access `id`: its clients are dropped, and its token lets nobody in. Tells whether it was there.
+    pub fn remove_access(&self, id: &str) -> Result<bool, MinionError> {
+        let mut grants = lock(&self.shared.grants);
+        let kept: Vec<Grant> = grants
+            .iter()
+            .filter(|grant| grant.id != id)
+            .cloned()
+            .collect();
+        if kept.len() == grants.len() {
+            return Ok(false);
+        }
+        accesses::save(&self.data_dir, &kept)?;
+        *grants = kept;
+        // Under the accesses' lock: a request finds the old token with the clients of the old one, or none (see
+        // `admit`).
+        self.clients.clear(id);
+        Ok(true)
+    }
+
+    /// Gives the access `id` a new token, kept for the next starts too: its clients are dropped, and those that
+    /// connect again with the new token are let in, or asked about, again.
+    pub fn renew_access(&self, id: &str) -> Result<Option<Grant>, MinionError> {
+        let mut grants = lock(&self.shared.grants);
+        let mut kept = grants.clone();
+        let Some(grant) = kept.iter_mut().find(|grant| grant.id == id) else {
+            return Ok(None);
+        };
+        grant.token = accesses::new_token();
+        let renewed = grant.clone();
+        accesses::save(&self.data_dir, &kept)?;
+        *grants = kept;
+        self.clients.clear(id);
+        Ok(Some(renewed))
+    }
+
+    /// Asks about each new client of the access `id` from now on, or not, kept for the next starts too; those let
+    /// in stay. Tells whether the access is there.
+    pub fn set_access_confirm(&self, id: &str, confirm: bool) -> Result<bool, MinionError> {
+        let mut grants = lock(&self.shared.grants);
+        let mut kept = grants.clone();
+        let Some(grant) = kept.iter_mut().find(|grant| grant.id == id) else {
+            return Ok(false);
+        };
+        grant.confirm = confirm;
+        accesses::save(&self.data_dir, &kept)?;
+        *grants = kept;
+        Ok(true)
+    }
+
+    /// The pairing code waiting to be exchanged, if any.
+    pub fn pairing(&self) -> Option<Pairing> {
+        lock(&self.shared.pairing).clone().filter(Pairing::open)
+    }
+
+    /// A new pairing code, in place of the one before: exchanged once at [`PAIR_PATH`] within
+    /// [`accesses::PAIRING_TIME`], for a temporary access.
+    pub fn new_pairing(&self) -> Pairing {
+        let pairing = Pairing::new();
+        *lock(&self.shared.pairing) = Some(pairing.clone());
+        self.shared
+            .connections
+            .note("minion: a pairing code was made, for a temporary access");
+        pairing
+    }
+
+    /// Voids the pairing code waiting, if any. Tells whether there was one.
+    pub fn cancel_pairing(&self) -> bool {
+        lock(&self.shared.pairing)
+            .take()
+            .is_some_and(|pairing| pairing.open())
+    }
+
+    /// Gives the client of the connection `connection` Full trust, or takes it back, from `by`, such as `in the Web
+    /// UI` (see [`Clients::set_trusted`]): returns its label, if it is connected.
+    pub fn set_trusted(&self, connection: u64, trusted: bool, by: &str) -> Option<String> {
+        self.clients.set_trusted(connection, trusted, by)
+    }
+
+    /// Whether each new client is asked about, whatever its access.
+    pub fn confirm(&self) -> bool {
+        self.shared.confirm.load(Ordering::Relaxed)
+    }
+
+    /// Asks about each new client from now on, whatever its access, or not; those let in stay.
+    pub fn set_confirm(&self, confirm: bool) {
+        self.shared.confirm.store(confirm, Ordering::Relaxed);
     }
 
     /// The address clients connect to, through `name`, one of [`Minion::names`].
@@ -189,14 +297,17 @@ impl Minion {
         self.stop.cancel();
         self.tasks.close();
         let ended = tokio::time::timeout(grace, self.tasks.wait()).await.is_ok();
-        self.clients.clear();
+        self.clients.clear_all();
         ended
     }
 }
 
 /// Shared by the requests of one minion.
 struct Shared {
-    token: Mutex<String>,
+    /// The accesses: a request with one's token is let in.
+    grants: Mutex<Vec<Grant>>,
+    /// Asks about each new client, whatever its access (see [`MinionOptions::confirm`]).
+    confirm: std::sync::atomic::AtomicBool,
     busy_kelpy: Busy,
     clients: Arc<Clients>,
     /// When the last request came, in Unix seconds, and how many are under way: the idle close waits for both.
@@ -204,6 +315,12 @@ struct Shared {
     busy: AtomicUsize,
     /// The client of each MCP session, as it named itself when the session began: its later requests do not say.
     sessions: Mutex<HashMap<String, String>>,
+    /// The pairing code waiting to be exchanged, if any.
+    pairing: Mutex<Option<Pairing>>,
+    /// Where pairings are noted.
+    connections: Arc<Connections>,
+    /// Where an access paired is told, for the interfaces to show it.
+    agent: Arc<Agent>,
 }
 
 /// The address a request came from.
@@ -242,12 +359,16 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         stop.clone(),
     ));
     let shared = Arc::new(Shared {
-        token: Mutex::new(stored_token(&options.data_dir)?),
+        grants: Mutex::new(accesses::load(&options.data_dir)?),
+        confirm: std::sync::atomic::AtomicBool::new(options.confirm),
         busy_kelpy: Arc::clone(&options.busy),
         clients: Arc::clone(&clients),
         last: AtomicI64::new(unix_now()),
         busy: AtomicUsize::new(0),
         sessions: Mutex::default(),
+        pairing: Mutex::default(),
+        connections: Arc::clone(&options.connections),
+        agent: Arc::clone(&options.agent),
     });
 
     let agent = Arc::clone(&options.agent);
@@ -277,9 +398,31 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let router = axum::Router::new()
+    let mut router = axum::Router::new()
         .route_service(MCP_PATH, mcp)
-        .layer(middleware::from_fn_with_state(Arc::clone(&shared), admit));
+        .layer(middleware::from_fn_with_state(Arc::clone(&shared), admit))
+        // Outside the token's check: a pairing code stands in for it.
+        .route(
+            PAIR_PATH,
+            axum::routing::post(pair).with_state(Arc::clone(&shared)),
+        );
+    if let Some(pem) = certificate
+        .as_ref()
+        .and_then(|certificate| certificate.ca_pem.clone())
+    {
+        router = router.route(
+            CA_PATH,
+            axum::routing::get(move || {
+                let pem = pem.clone();
+                async move {
+                    (
+                        [(http::header::CONTENT_TYPE, "application/x-pem-file")],
+                        pem,
+                    )
+                }
+            }),
+        );
+    }
 
     let tls = certificate
         .as_ref()
@@ -395,6 +538,89 @@ async fn serve<IO>(
     }
 }
 
+/// What a client sends to exchange a pairing code.
+#[derive(serde::Deserialize)]
+struct PairRequest {
+    code: String,
+    /// What the client is, such as `Claude Code on the office PC`: the temporary access is named after it.
+    #[serde(default)]
+    name: String,
+}
+
+/// Exchanges a pairing code, once, for a temporary access: its token in the answer. A wrong code counts as a try;
+/// past [`accesses::PAIRING_TRIES`] the code is voided. Every exchange, and every wrong code, is noted.
+async fn pair(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    shared.last.store(unix_now(), Ordering::Relaxed);
+    let peer = request
+        .extensions()
+        .get::<Peer>()
+        .map_or_else(|| "?".to_owned(), |Peer(peer)| peer.to_string());
+    let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_PAIR_BODY).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request is too large for the minion.",
+        )
+            .into_response();
+    };
+    let Ok(asked) = serde_json::from_slice::<PairRequest>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Send the pairing code as JSON: {\"code\": \"ABCD-EFGH\", \"name\": \"what you are\"}.",
+        )
+            .into_response();
+    };
+    let paired = {
+        let mut pairing = lock(&shared.pairing);
+        let Some(waiting) = pairing.as_mut().filter(|waiting| waiting.open()) else {
+            *pairing = None;
+            return (
+                StatusCode::FORBIDDEN,
+                "No pairing code is waiting, or it expired or was used: ask for a new one in Kelpy's console.",
+            )
+                .into_response();
+        };
+        if !waiting.matches(&asked.code) {
+            waiting.tries += 1;
+            let voided = !waiting.open();
+            if voided {
+                *pairing = None;
+            }
+            drop(pairing);
+            shared.connections.note(&format!(
+                "minion: a wrong pairing code from {peer}{}",
+                if voided { "; the code is voided" } else { "" }
+            ));
+            return (StatusCode::FORBIDDEN, "Wrong pairing code.").into_response();
+        }
+        let mut grants = lock(&shared.grants);
+        if grants.len() >= accesses::MAX_ACCESSES {
+            return (
+                StatusCode::CONFLICT,
+                "The minion has as many accesses as it can: ask for one to be removed.",
+            )
+                .into_response();
+        }
+        *pairing = None;
+        let paired = accesses::paired(&asked.name);
+        grants.push(paired.clone());
+        paired
+    };
+    shared.connections.note(&format!(
+        "minion: the pairing code was exchanged from {peer} for the temporary access {}",
+        paired.name
+    ));
+    shared
+        .agent
+        .events()
+        .publish(kelpy_core::events::Event::MinionChanged);
+    axum::Json(serde_json::json!({
+        "token": paired.token,
+        "access": paired.name,
+        "until": "Minion mode stops, or the access is removed in Kelpy's console",
+    }))
+    .into_response()
+}
+
 /// Lets a request through only with the minion's token, from a client allowed on the minion, which goes with it to
 /// the handler.
 async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
@@ -413,21 +639,27 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
             .map(str::to_owned)
     });
     let sent = sent.unwrap_or_default();
-    let sent = sent.strip_prefix("Bearer ").unwrap_or_default();
-    // The token and the clients known with it, read together: a token renewed from here on refuses the request.
-    let (token, generation) = {
-        let token = lock(&shared.token);
-        (token.clone(), shared.clients.generation())
+    let sent = sent.strip_prefix("Bearer ").unwrap_or_default().trim();
+    // The access of the request, and the clients known for it, read together: an access renewed or removed from
+    // here on refuses the request.
+    let (via, generation) = {
+        let grants = lock(&shared.grants);
+        let Some(grant) = accesses::find(&grants, sent) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "Wrong or missing token: send the token of one of the minion's accesses as Authorization: Bearer \
+                 <token>. The accesses are in Kelpy's console, where the minion was turned on.",
+            )
+                .into_response();
+        };
+        let via = Via {
+            id: grant.id.clone(),
+            shown: format!("the access {}", grant.name),
+            trusted: !(grant.confirm || shared.confirm.load(Ordering::Relaxed)),
+        };
+        let generation = shared.clients.generation(&via.id);
+        (via, generation)
     };
-    if !bool::from(sent.as_bytes().ct_eq(token.as_bytes())) {
-        // 403, not 401: MCP clients take a 401 as a request to sign in with OAuth, which a minion does not use, and
-        // then fail without saying that the token is wrong.
-        return (
-            StatusCode::FORBIDDEN,
-            "Wrong or missing token: send the minion's token as Authorization: Bearer <token>. It is shown where the minion was turned on.",
-        )
-            .into_response();
-    }
     let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -454,7 +686,7 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     let mut request = Request::from_parts(parts, axum::body::Body::from(body));
     let client: Arc<Client> = match shared
         .clients
-        .admit(peer.ip(), agent.clone(), generation)
+        .admit(peer.ip(), agent.clone(), &via, generation)
         .await
     {
         Ok(client) => client,
@@ -475,7 +707,7 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
         Err(Refused::Renewed) => {
             return (
                 StatusCode::FORBIDDEN,
-                "The minion's token was renewed: send the new one, shown where the minion was turned on.",
+                "The token of this access was renewed, or the access removed: send the new one, shown in Kelpy's console where the minion was turned on.",
             )
                 .into_response();
         }
@@ -502,25 +734,4 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     }
     drop(sessions);
     response
-}
-
-/// The token kept in `data_dir`: made and kept there if missing, or if what is there is not one.
-fn stored_token(data_dir: &Path) -> Result<String, MinionError> {
-    if let Ok(kept) = std::fs::read_to_string(data_dir.join(TOKEN_FILE)) {
-        let kept = kept.trim();
-        if kept.len() == 64 && kept.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Ok(kept.to_owned());
-        }
-    }
-    new_token(data_dir)
-}
-
-/// A new token, 32 random bytes as hex, kept in `data_dir` in place of the one before.
-fn new_token(data_dir: &Path) -> Result<String, MinionError> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).expect("the system's random source works");
-    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    std::fs::create_dir_all(data_dir)?;
-    private_file::write(&data_dir.join(TOKEN_FILE), token.as_bytes())?;
-    Ok(token)
 }

@@ -27,10 +27,20 @@ pub fn routes() -> Router<Arc<Agent>> {
 /// Where the decision is made, for the log.
 #[derive(Deserialize, Default, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
-enum Interface {
+pub(crate) enum Interface {
     #[default]
     Web,
     Terminal,
+}
+
+impl Interface {
+    /// As the log says it.
+    pub(crate) fn by(self) -> &'static str {
+        match self {
+            Self::Web => "in the Web UI",
+            Self::Terminal => "in the terminal UI",
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -65,13 +75,10 @@ fn decide(
     decision: Option<Json<Decision>>,
     allow: bool,
 ) -> Response {
-    let by = match decision
+    let by = decision
         .map(|Json(decision)| decision.interface)
         .unwrap_or_default()
-    {
-        Interface::Web => "in the Web UI",
-        Interface::Terminal => "in the terminal UI",
-    };
+        .by();
     match agent.connections().decide(id, allow, by) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => error(StatusCode::CONFLICT, "not_waiting", failure.to_string()),
