@@ -11,6 +11,7 @@
 //! | `POST /api/minion/accesses/{id}/token` | a new token for an access: its clients are dropped |
 //! | `PUT /api/minion/accesses/{id}/confirm` | `{ "confirm" }`: ask about each new client of that access, or not |
 //! | `PUT /api/minion/confirm` | `{ "confirm" }`: ask about each new client whatever its access, now and at the next start |
+//! | `PUT /api/minion/trust-new` | `{ "trust_new" }`: give each new client Full trust as it comes in, now and at the next start |
 //! | `GET /api/minion/modes` | what new clients' conversations start with: `{ "access", "approval" }`, on or off |
 //! | `PUT /api/minion/modes` | changes it, for the clients that connect from now on |
 //! | `POST /api/minion/pairing` | a new pairing code, in place of the one before, to exchange once for a temporary access |
@@ -46,6 +47,7 @@ pub fn routes() -> Router<Arc<Switch>> {
         .route("/api/minion/accesses/{id}/token", post(renew_access))
         .route("/api/minion/accesses/{id}/confirm", put(set_access_confirm))
         .route("/api/minion/confirm", put(set_confirm))
+        .route("/api/minion/trust-new", put(set_trust_new))
         .route("/api/minion/modes", get(modes).put(set_modes))
         .route(
             "/api/minion/pairing",
@@ -176,6 +178,18 @@ async fn set_access_confirm(
 
 async fn set_confirm(State(switch): State<Arc<Switch>>, Json(set): Json<Confirm>) -> Response {
     match switch.set_confirm(set.confirm).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => access_error(failure),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrustNew {
+    trust_new: bool,
+}
+
+async fn set_trust_new(State(switch): State<Arc<Switch>>, Json(set): Json<TrustNew>) -> Response {
+    match switch.set_trust_new(set.trust_new).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => access_error(failure),
     }

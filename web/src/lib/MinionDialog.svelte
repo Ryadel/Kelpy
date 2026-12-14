@@ -45,6 +45,7 @@
   let allowed = $state('');
   let closing = $state('3600');
   let confirmAll = $state(false);
+  let trustNew = $state(false);
   let address = $state('');
 
   // What new clients start with, and how it starts: as chosen at Kelpy's start, or the last time.
@@ -68,6 +69,7 @@
       allowed = loaded.allowed.join(', ');
       closing = loaded.idle_close === null ? 'never' : String(loaded.idle_close);
       confirmAll = loaded.confirm;
+      trustNew = loaded.trust_new ?? false;
       address = loaded.address ?? '';
     } catch {
       // As last chosen, on the server's side.
@@ -91,6 +93,7 @@
       allowed: list(allowed),
       idle_close: closing === 'never' ? null : Number.parseInt(closing, 10),
       confirm: confirmAll,
+      trust_new: trustNew,
       address: address.trim() || null,
     };
   }
@@ -131,6 +134,17 @@
         Code, gets the approvals still needed there, and nothing waits on this computer. You change each client's on
         its row once it connects.
       </p>
+      <label class="flex items-start gap-2">
+        <Switch class="mt-0.5" bind:checked={trustNew} disabled={busy} aria-label="Full trust for every new client" />
+        <span class="grid gap-0.5">
+          <span class="font-medium">Full trust for every new client</span>
+          <span class={trustNew ? 'text-xs text-amber-600 dark:text-amber-400' : 'text-muted-foreground text-xs'}>
+            Every call of each client runs without asking you, the actions that always ask included: SSH, the firewall,
+            the network, boot files, reboots, removing packages, deleting files, files that may hold secrets. Only for
+            clients you watch. You take it back on a client's row, or here for the clients to come.
+          </span>
+        </span>
+      </label>
     </div>
     <details class="grid gap-2 text-sm" bind:open={advanced}>
       <summary class="cursor-pointer font-medium">Advanced</summary>

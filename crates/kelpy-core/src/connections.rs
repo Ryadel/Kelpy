@@ -57,6 +57,14 @@ pub struct ConnectionView {
     /// A minion's client with Full trust: its calls run without asking.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trusted: bool,
+    /// A minion's client: the programs it said it is, by name without version, in the order seen. A client is its
+    /// address and its access; more than one program means several share the access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<String>,
+    /// A minion's client that called by hand at least once: with a generic tool such as curl or a script, or as
+    /// `by-hand`, rather than through its MCP client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +190,8 @@ impl Connections {
             allowed_by: None,
             session_id: None,
             trusted: false,
+            programs: Vec::new(),
+            by_hand: false,
         }
     }
 
@@ -271,6 +281,46 @@ impl Open {
         if changed {
             self.connections.events.publish(Event::ConnectionsChanged);
         }
+    }
+
+    /// Notes that the connection's client says it is `program` (`name/version`), by hand or not: shown as its user,
+    /// its name added to its programs; a change of program, another program, and the first call by hand are logged.
+    pub fn seen(&self, program: &str, by_hand: bool) {
+        let program = shown(program, MAX_USER);
+        let name = program.split('/').next().unwrap_or_default().to_owned();
+        let (view, notes) = {
+            let mut state = lock(&self.connections.state);
+            let Some(view) = state.open.get_mut(&self.id) else {
+                return;
+            };
+            let mut notes = Vec::new();
+            let mut changed = view.user != program;
+            if !view.programs.contains(&name) {
+                changed = true;
+                if !view.programs.is_empty() {
+                    notes.push(format!(
+                        "also says it is {program}: more programs share this access from this address"
+                    ));
+                }
+                view.programs.push(name);
+            } else if view.user != program {
+                notes.push(format!("now says it is {program}"));
+            }
+            if by_hand && !view.by_hand {
+                view.by_hand = true;
+                changed = true;
+                notes.push("calls by hand, not through its MCP client".to_owned());
+            }
+            view.user = program;
+            if !changed {
+                return;
+            }
+            (view.clone(), notes)
+        };
+        for note in &notes {
+            self.connections.log(&view, note);
+        }
+        self.connections.events.publish(Event::ConnectionsChanged);
     }
 
     /// Shows the connection with Full trust, or without, as `by` set it, such as `in the Web UI`: logged.

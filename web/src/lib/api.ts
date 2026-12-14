@@ -1196,6 +1196,13 @@ export interface RemoteConnection {
   session_id?: number;
   /** A minion's client with Full trust: its calls run without asking. */
   trusted?: boolean;
+  /**
+   * A minion's client: the programs it said it is, by name, in the order seen. A client is its address and its
+   * access: more than one program means several share the access.
+   */
+  programs?: string[];
+  /** A minion's client that called by hand at least once, with curl or a script rather than its MCP client. */
+  by_hand?: boolean;
 }
 
 export const fetchConnections = () =>
@@ -1234,6 +1241,8 @@ export interface MinionView {
   accesses: MinionAccess[];
   /** Each new client is asked about, whatever its access. */
   confirm: boolean;
+  /** Each new client gets Full trust as it comes in. */
+  trust_new?: boolean;
   /** The pairing code waiting, if any. */
   pairing?: MinionPairing | null;
   /** The SHA-256 fingerprint of the minion's CA, or of the owner's certificate. */
@@ -1273,6 +1282,8 @@ export interface MinionSettings {
   idle_close: number | null;
   /** Asks about each new client, whatever its access. */
   confirm: boolean;
+  /** Gives each new client Full trust as it comes in: its calls run without asking, the floor included. */
+  trust_new?: boolean;
   /** The address clients use, such as http://localhost:5539/mcp through an SSH tunnel; the first known if null. */
   address: string | null;
 }
@@ -1310,6 +1321,11 @@ export async function setMinionAccessConfirm(id: string, confirm: boolean): Prom
 /** Asks about each new client whatever its access, or not, now and at the next start. */
 export async function setMinionConfirm(confirm: boolean): Promise<void> {
   await request('/api/minion/confirm', { method: 'PUT', body: JSON.stringify({ confirm }) });
+}
+
+/** Gives each new client Full trust as it comes in, or not: now, and at the next start. */
+export async function setMinionTrustNew(trust_new: boolean): Promise<void> {
+  await request('/api/minion/trust-new', { method: 'PUT', body: JSON.stringify({ trust_new }) });
 }
 
 /** What a minion's new clients start with: System access Read-only or Full, Approval mode Ask or Auto. */

@@ -94,10 +94,18 @@ impl Turns {
         let secrets = self.server.secrets(session_id);
         let prepared = async {
             let mut prepared = self.tools.prepare(&call.name, &call.arguments)?;
+            let author = self
+                .running(session_id, |running| running.author.clone())
+                .flatten();
+            // A minion's client places what it uploaded; Kelpy's model is never offered it, and never gets it.
+            if matches!(prepared.work, Work::Upload(_)) && author.is_none() {
+                return Err(ToolError::Invalid(format!(
+                    "{} is only for a minion's clients: there is no such tool here",
+                    kelpy_tools::UPLOAD_FILE
+                )));
+            }
             if let Work::Remember { by, .. } = &mut prepared.work {
-                *by = self
-                    .running(session_id, |running| running.author.clone())
-                    .flatten();
+                *by = author;
             }
             self.executor.resolve(&mut prepared)?;
             self.executor.plan(&mut prepared, &secrets).await?;
@@ -338,14 +346,28 @@ impl Turns {
                 }
             }
         };
-        // Dropping the run ends its program, and what the program started.
-        drop(run);
+        // The answer stops, whatever became of the action.
+        let stopped = matches!(ended, Ended::Stopped);
+        // An upload is not dropped: asked to stop, it ends where it still can, and what it did is what is recorded.
+        let ended = match ended {
+            Ended::Halted | Ended::Stopped if prepared.stops_itself() => {
+                output.stop();
+                match run.await {
+                    Err(ToolError::Stopped) => ended,
+                    ran => Ended::Ran(ran),
+                }
+            }
+            ended => {
+                // Dropping the run ends its program, and what the program started.
+                drop(run);
+                ended
+            }
+        };
         self.running(session_id, |running| running.halts.remove(&action.id));
         // What it wrote before it was stopped or failed stays with it, secrets hidden.
         action.output = secrets.redact(&output.snapshot().1);
         action.phase = output.phase().or(action.phase);
         action.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        let stopped = matches!(ended, Ended::Stopped);
         let mut records = Vec::new();
         match ended {
             Ended::Ran(Ok(ran)) => {

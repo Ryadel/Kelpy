@@ -39,6 +39,8 @@ pub struct Settings {
     pub idle_close: Option<u64>,
     /// Asks about each new client, whatever its access.
     pub confirm: bool,
+    /// Gives each new client Full trust as it comes in: its calls run without asking, the floor included.
+    pub trust_new: bool,
     /// The address clients use, as given to them, such as `http://localhost:5539/mcp` through an SSH tunnel; the
     /// first one known if none.
     pub address: Option<String>,
@@ -54,6 +56,7 @@ impl Default for Settings {
             allowed: Vec::new(),
             idle_close: Some(IDLE_CLOSE),
             confirm: false,
+            trust_new: false,
             address: None,
         }
     }
@@ -176,6 +179,8 @@ pub struct MinionView {
     pub accesses: Vec<AccessView>,
     /// Each new client is asked about, whatever its access.
     pub confirm: bool,
+    /// Each new client gets Full trust as it comes in.
+    pub trust_new: bool,
     /// The pairing code waiting to be exchanged for a temporary access, if any.
     pub pairing: Option<PairingView>,
     /// The fingerprint of the minion's CA, or of the owner's certificate; empty when local.
@@ -280,6 +285,7 @@ impl Switch {
             .map(AccessView::from)
             .collect();
         view.confirm = minion.confirm();
+        view.trust_new = minion.trust_new();
         view.pairing = minion.pairing().map(PairingView::from);
         Some(view)
     }
@@ -382,6 +388,7 @@ impl Switch {
                 busy: Arc::clone(&self.busy),
                 hold: crate::HOLD,
                 confirm: settings.confirm,
+                trust_new: settings.trust_new,
             })
             .await?,
         );
@@ -391,6 +398,7 @@ impl Switch {
             local: minion.local,
             accesses: Vec::new(),
             confirm: settings.confirm,
+            trust_new: settings.trust_new,
             pairing: None,
             fingerprint: minion.fingerprint.clone(),
             ca_pem: minion.ca_pem.clone(),
@@ -514,6 +522,27 @@ impl Switch {
         *lock(&self.settings) = settings;
         if let Some(minion) = current.as_ref() {
             minion.set_confirm(confirm);
+        }
+        drop(current);
+        self.changed();
+        Ok(())
+    }
+
+    /// Gives each new client Full trust as it comes in, or not: now if on, and at the next start. The clients
+    /// connected keep theirs.
+    pub async fn set_trust_new(&self, trust_new: bool) -> Result<(), MinionError> {
+        let current = self.current.lock().await;
+        let mut settings = self.settings();
+        settings.trust_new = trust_new;
+        settings.keep(&self.data_dir)?;
+        *lock(&self.settings) = settings;
+        if let Some(minion) = current.as_ref() {
+            minion.set_trust_new(trust_new);
+            self.agent.connections().note(if trust_new {
+                "Minion mode: each new client gets Full trust from now on"
+            } else {
+                "Minion mode: new clients no longer get Full trust"
+            });
         }
         drop(current);
         self.changed();

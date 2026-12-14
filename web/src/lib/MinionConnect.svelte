@@ -82,6 +82,16 @@
       return '';
     }
   });
+  /** Where a file is uploaded for upload_file: the address clients use, at /upload. */
+  const uploadUrl = $derived.by(() => {
+    try {
+      const address = new URL(url);
+      address.pathname = '/upload';
+      return address.toString();
+    } catch {
+      return '';
+    }
+  });
   let now = $state(Date.now() / 1000);
   $effect(() => {
     const clock = setInterval(() => (now = Date.now() / 1000), 5_000);
@@ -114,6 +124,9 @@
             minion.ca_pem.trim(),
           ]
         : ['1. Certificate: from a public or organisation CA, nothing to trust.'];
+    /** What curl needs to trust the minion for an upload: its own CA, as in step 1. */
+    const uploadTrust =
+      !minion.local && minion.ca_pem ? ' --cacert ~/kelpy-minion-ca.pem (and --ssl-no-revoke on Windows)' : '';
     return [
       `You can work on ${server} through Kelpy in Minion mode: Kelpy serves its tools for that computer over MCP (streamable HTTP) and carries out each of your calls there, under the access and approvals I set. The full guide for agents: ${AGENTS_GUIDE}`,
       '',
@@ -131,8 +144,10 @@
       'Working:',
       "- Read the server's instructions as you connect: the computer, the account commands run as, how calls are approved, Kelpy's memory.",
       '- Give every call a short reason in my language. One call at a time.',
+      "- Call through your client's MCP connection. If Kelpy's tools are not in your session, ask me to restart the client instead of calling the minion by hand; if you really must (curl, a script), give your client's own name in clientInfo with the version by-hand, never a name of your own.",
       '- A call may wait for my approval. One not finished within about 20 seconds answers "Not finished yet" with a ticket: call await_call with it until it gives the result. Never make the call again.',
       '- A denied call: do not ask for it again unless I tell you to.',
+      `- To put a file of any kind on the server, binary included, never write its content in a call: upload it with curl --fail -T <local file> -H "Authorization: Bearer $${tokenVariable}" ${uploadUrl}${uploadTrust}, the token read from the variable by the shell, never printed; then call upload_file with the upload id it answers and the file's absolute path on the server.`,
     ].join('\n');
   });
 

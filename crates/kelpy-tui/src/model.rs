@@ -122,6 +122,13 @@ pub struct Connection {
     /// A minion's client with Full trust: its calls run without asking, the floor included, until it disconnects.
     #[serde(default)]
     pub trusted: bool,
+    /// A minion's client: the programs it said it is, by name, in the order seen; more than one means several share
+    /// its access from its address.
+    #[serde(default)]
+    pub programs: Vec<String>,
+    /// A minion's client that called by hand at least once, with curl or a script rather than its MCP client.
+    #[serde(default)]
+    pub by_hand: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,6 +160,9 @@ pub struct Minion {
     /// Each new client is asked about, whatever its access.
     #[serde(default)]
     pub confirm: bool,
+    /// Each new client gets Full trust as it comes in.
+    #[serde(default)]
+    pub trust_new: bool,
     pub fingerprint: String,
     /// The minion's CA, as PEM; none with a certificate of the owner's.
     #[serde(default)]

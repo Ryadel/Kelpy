@@ -21,10 +21,12 @@ mod inspect;
 pub mod memory;
 mod output;
 pub mod package;
+pub mod private;
 mod script;
 pub mod secret;
 pub mod service;
 mod tree;
+pub mod upload;
 pub mod windows;
 
 use std::io;
@@ -44,6 +46,7 @@ pub use script::Risk;
 pub use script::{Written, written};
 pub use secret::{Registry, Secrets};
 pub use service::{ServiceAction, ServiceChange};
+pub use upload::{UPLOAD_FILE, Upload};
 pub use windows::{FeatureChange, SiteChange};
 
 /// Why an action could not be prepared or run. Its text is the call's result for the model, and is shown in the
@@ -90,6 +93,9 @@ pub enum ToolError {
     /// The change did not give what was expected: what it is, and what was put back.
     #[error("{0}")]
     Unverified(String),
+    /// Asked to stop with [`Output::stop`] before it changed anything.
+    #[error("stopped before anything was changed")]
+    Stopped,
 }
 
 /// `duration` in minutes when whole, else in seconds.
@@ -248,6 +254,8 @@ pub enum Work {
     },
     /// Changes proposed together: approving it runs nothing.
     Plan(Box<Proposal>),
+    /// A file a minion's client uploaded, to place, planned by [`Executor::plan`] before it is shown.
+    Upload(Box<Upload>),
 }
 
 /// A call of a tool, checked and ready to show and run.
@@ -290,6 +298,13 @@ impl Prepared {
         }
     }
 
+    /// Whether, to stop it, it must be asked with [`Output::stop`] and awaited rather than dropped: an upload's
+    /// copy runs on a thread of its own, which dropping it would not stop, and once the file starts taking its
+    /// place, that ends one way or the other. It returns [`ToolError::Stopped`] when nothing was changed.
+    pub fn stops_itself(&self) -> bool {
+        matches!(self.work, Work::Upload(_))
+    }
+
     /// Whether it runs without approval in every Approval mode: it neither looks at nor changes the system.
     pub fn never_asks(&self) -> bool {
         matches!(self.work, Work::Secret(_))
@@ -305,6 +320,7 @@ impl Prepared {
                 | Work::Database(_)
                 | Work::Features(_)
                 | Work::Site(_)
+                | Work::Upload(_)
         )
     }
 
@@ -315,6 +331,7 @@ impl Prepared {
             Work::ChangeFile(change) => change.planned.as_ref()?.floor.as_deref(),
             Work::Service(change) => change.planned.as_ref()?.floor.as_deref(),
             Work::Packages(change) => change.planned.as_ref()?.floor.as_deref(),
+            Work::Upload(upload) => upload.planned.as_ref()?.floor.as_deref(),
             _ => None,
         }
     }
@@ -398,6 +415,15 @@ impl Prepared {
                 floor: None,
                 path: None,
             }),
+            Work::Upload(upload) => {
+                let planned = upload.planned.as_ref()?;
+                Some(Card {
+                    diff: String::new(),
+                    notes: upload.notes(planned),
+                    floor: planned.floor.clone(),
+                    path: Some(planned.real.clone()),
+                })
+            }
             _ => None,
         }
     }
@@ -440,7 +466,8 @@ impl Prepared {
             | Work::Secret(_)
             | Work::ReadMemory(_)
             | Work::Remember { .. }
-            | Work::Plan(_) => None,
+            | Work::Plan(_)
+            | Work::Upload(_) => None,
         }
     }
 }
@@ -1110,6 +1137,23 @@ impl Tools {
                 };
                 (change.summary(), Work::Site(Box::new(change)))
             }
+            UPLOAD_FILE => {
+                let size = arguments
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid("`size` is required, as a number of bytes"))?;
+                let staged = absolute(&required("staged")?)?;
+                upload::check_staged(&staged, size)?;
+                let upload = Upload {
+                    path: absolute(&required("path")?)?,
+                    staged,
+                    size,
+                    sha256: upload::sha256(&required("sha256")?)?,
+                    from_backup: false,
+                    planned: None,
+                };
+                (upload.summary(), Work::Upload(Box::new(upload)))
+            }
             "propose_plan" => {
                 let goal = required("goal")?;
                 let steps = match arguments.get("steps") {
@@ -1149,6 +1193,11 @@ impl Tools {
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("`tool` is required, as a string"))?;
+        if tool == UPLOAD_FILE {
+            return Err(invalid(format!(
+                "{UPLOAD_FILE} is only for a minion's clients, which place files they uploaded: a plan cannot hold it"
+            )));
+        }
         let arguments = match step.get("arguments") {
             Some(Value::Object(arguments)) => Value::Object(arguments.clone()).to_string(),
             _ => return Err(invalid("`arguments` must be an object")),

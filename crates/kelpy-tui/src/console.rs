@@ -475,6 +475,18 @@ fn new_client_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'stati
             Span::styled(format!("{:<13}", confirm_name(minion.confirm)), text.bold()),
             Span::styled("f change", dim),
         ]),
+        Line::from(vec![
+            Span::styled("Full trust     ", dim),
+            if minion.trust_new {
+                Span::styled(
+                    format!("{:<13}", "Every client"),
+                    Style::new().fg(theme.warn()).bold(),
+                )
+            } else {
+                Span::styled(format!("{:<13}", "None"), text.bold())
+            },
+            Span::styled("u change", dim),
+        ]),
     ];
     if !minion.allowed.is_empty() {
         lines.push(Line::from(vec![
@@ -525,6 +537,10 @@ fn client_lines(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
             spans.push(Span::styled("FULL TRUST", warn.bold()));
             spans.push(Span::styled(" · ", dim));
         }
+        if client.by_hand {
+            spans.push(Span::styled("BY HAND", dim.bold()));
+            spans.push(Span::styled(" · ", dim));
+        }
         match app.client_session(client) {
             Some(session) => {
                 let access =
@@ -568,6 +584,16 @@ fn client_lines(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
             line = line.style(Style::new().bg(theme.chip()));
         }
         lines.push(line);
+        if client.programs.len() > 1 {
+            lines.push(Line::styled(
+                format!(
+                    "  Several programs share this access from this address ({}): one client. Give each its own \
+                     access to keep them apart.",
+                    client.programs.join(", ")
+                ),
+                warn,
+            ));
+        }
     }
     if lines.is_empty() {
         lines.push(Line::styled(
@@ -779,6 +805,11 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
                  key: no"
             ))
         }
+        Some(Effect::SetMinionTrustNew(_)) => Some(
+            " u again: Full trust for every new client: their calls run without asking, the floor included · any \
+             other key: no"
+                .to_owned(),
+        ),
         _ => None,
     };
     if let Some(warning) = warning {
@@ -845,6 +876,7 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
         } else {
             "f ask about each client"
         });
+        keys.push(if narrow { "u trust" } else { "u full trust" });
     }
     if focus == ConsoleFocus::Clients
         && let Some(client) = app.chosen_client()

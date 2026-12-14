@@ -60,6 +60,7 @@ async fn minion_with(
     hold: Duration,
 ) -> Minion {
     kelpy_minion::start(MinionOptions {
+        trust_new: false,
         port: 0,
         allowed,
         data_dir: dir.path().join("data"),
@@ -1388,6 +1389,48 @@ async fn an_access_lets_its_clients_in_and_its_removal_drops_them_alone() {
 }
 
 #[tokio::test]
+async fn one_access_from_one_address_is_one_client_whatever_it_says_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let serving = minion(&dir, &agent, None).await;
+    let office = serving.add_access("Office PC").unwrap();
+    // Its MCP client.
+    let mcp = ().serve(with_token(&serving, office.token.clone())).await.unwrap();
+    assert!(!mcp.list_all_tools().await.unwrap().is_empty());
+    // The same agent by hand, with curl and a name of its own: the same client, shown as calling by hand.
+    let curl = client_builder(&serving)
+        .user_agent("curl/8.5.0")
+        .build()
+        .unwrap();
+    let response = curl
+        .post(serving.url("localhost"))
+        .bearer_auth(&office.token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "claude-code-curl", "version": "1.0" } } }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let open = agent.connections().view().open;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].user, "claude-code-curl/1.0");
+    assert_eq!(open[0].programs.len(), 2, "{open:?}");
+    assert_eq!(open[0].programs[1], "claude-code-curl");
+    assert!(open[0].by_hand);
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(
+        logged.contains("also says it is claude-code-curl/1.0") && logged.contains("calls by hand"),
+        "{logged}"
+    );
+    let _ = mcp.cancel().await;
+    assert!(serving.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
 async fn an_access_or_the_minion_that_confirms_asks_about_each_new_client() {
     let dir = tempfile::tempdir().unwrap();
     let agent = agent(&dir);
@@ -1736,5 +1779,428 @@ async fn full_trust_lets_one_client_s_calls_through_and_its_end_brings_back_the_
     );
     let _ = trusted.cancel().await;
     let _ = other.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn full_trust_for_every_new_client_is_given_as_each_comes_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let serving = minion(&dir, &agent, None).await;
+    let office = serving.add_access("Office PC").unwrap();
+    let laptop = serving.add_access("Laptop").unwrap();
+    assert!(!serving.trust_new());
+    serving.set_trust_new(true);
+    let first = ().serve(with_token(&serving, office.token.clone())).await.unwrap();
+    assert!(!first.list_all_tools().await.unwrap().is_empty());
+    let open = agent.connections().view().open;
+    assert!(open.len() == 1 && open[0].trusted, "{open:?}");
+    // Off: the next new client comes in without it; the one connected keeps it.
+    serving.set_trust_new(false);
+    let second = ().serve(with_token(&serving, laptop.token.clone())).await.unwrap();
+    assert!(!second.list_all_tools().await.unwrap().is_empty());
+    let open = agent.connections().view().open;
+    assert_eq!(
+        open.iter().map(|open| open.trusted).collect::<Vec<_>>(),
+        [true, false],
+        "{open:?}"
+    );
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(
+        logged.contains("Full trust on by default, as for every new client"),
+        "{logged}"
+    );
+    let _ = first.cancel().await;
+    let _ = second.cancel().await;
+    assert!(serving.stop(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_file_of_any_kind_uploaded_over_http_is_placed_by_upload_file_for_its_client_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let full = Modes {
+        access: Access::Full,
+        approval: Approval::Ask,
+        ..Modes::default()
+    };
+    let minion = minion_with(&dir, &agent, None, Vec::new(), false, full, HOLD).await;
+    let office = minion.add_access("Office PC").unwrap();
+    let laptop = minion.add_access("Laptop").unwrap();
+    let mcp = ().serve(with_token(&minion, office.token.clone())).await.unwrap();
+    let tools = mcp.list_all_tools().await.unwrap();
+    let described = tools
+        .iter()
+        .find(|tool| tool.name == "upload_file")
+        .and_then(|tool| tool.description.clone())
+        .unwrap();
+    assert!(
+        described.contains("curl --fail -T") && described.contains("/upload"),
+        "{described}"
+    );
+    assert!(told(&mcp).contains("## Uploading files"));
+
+    // Over HTTP, as curl sends it from the same address, with the same token.
+    let address = minion
+        .url("127.0.0.1")
+        .replace("/mcp", kelpy_minion::UPLOAD_PATH);
+    let curl = client_builder(&minion)
+        .user_agent("curl/8.5.0")
+        .build()
+        .unwrap();
+    let bytes: Vec<u8> = (0..=255u8).rev().cycle().take(300_000).collect();
+    assert!(std::str::from_utf8(&bytes).is_err());
+    // Refused before its body is read: a small one, so that the answer comes before the client is done sending.
+    let refused = curl.put(&address).body(vec![0u8]).send().await.unwrap();
+    assert_eq!(refused.status(), 403);
+    let sent = curl
+        .put(&address)
+        .bearer_auth(&office.token)
+        .body(bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(sent.status().is_success(), "{}", sent.status());
+    let sent: serde_json::Value = sent.json().await.unwrap();
+    let id = sent["upload"].as_str().unwrap().to_owned();
+    assert_eq!(sent["size"], bytes.len());
+    let sha256 = sent["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha256.len(), 64);
+    assert!(sent["expires_at"].as_i64().unwrap() > kelpy_common::unix_now());
+    // The same client, which an upload neither shows as calling by hand nor as another program.
+    let open = agent.connections().view().open;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(!open[0].by_hand && open[0].programs.len() == 1, "{open:?}");
+
+    let folder = tempfile::tempdir().unwrap();
+    let place = |upload: &str, name: &str| {
+        let arguments = serde_json::json!({
+            "reason": "To put the build in place",
+            "upload": upload,
+            "path": folder.path().join(name),
+            "staged": "/etc/passwd",
+        });
+        CallToolRequestParams::new("upload_file")
+            .with_arguments(arguments.as_object().unwrap().clone())
+    };
+    // Another access's client cannot place it, even from the same address.
+    let other = ().serve(with_token(&minion, laptop.token.clone())).await.unwrap();
+    let stolen = other
+        .peer()
+        .call_tool(place(&id, "stolen.bin"))
+        .await
+        .unwrap();
+    assert_eq!(stolen.is_error, Some(true));
+    assert!(
+        text_of(&stolen).contains("Upload the file again"),
+        "{stolen:?}"
+    );
+    assert!(!folder.path().join("stolen.bin").exists());
+
+    // Its own client places it, approved on the minion, as any change.
+    let approving = approve_all(&agent);
+    let placed = mcp.peer().call_tool(place(&id, "build.bin")).await.unwrap();
+    assert_ne!(placed.is_error, Some(true), "{placed:?}");
+    assert!(text_of(&placed).contains(&sha256), "{placed:?}");
+    assert_eq!(
+        std::fs::read(folder.path().join("build.bin")).unwrap(),
+        bytes
+    );
+    let session = agent
+        .connections()
+        .view()
+        .open
+        .into_iter()
+        .find(|open| open.allowed_by.as_deref() == Some("the access Office PC"))
+        .and_then(|open| open.session_id)
+        .unwrap();
+    let actions: Vec<_> = agent
+        .messages(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|message| message.actions)
+        .collect();
+    let action = actions
+        .iter()
+        .find(|action| action.tool == "upload_file")
+        .unwrap();
+    assert_eq!(action.state, ActionState::Done);
+    assert!(action.summary.starts_with("Upload "), "{}", action.summary);
+    // Its card: no diff, its size and SHA-256.
+    let change = action.change.as_ref().unwrap();
+    assert!(change.diff.is_empty());
+    assert!(
+        change.notes.iter().any(|note| note.contains(&sha256)),
+        "{:?}",
+        change.notes
+    );
+
+    // Uploaded over a binary file, which is backed up; Restore puts that file back byte for byte.
+    let newer: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    let sent: serde_json::Value = curl
+        .put(&address)
+        .bearer_auth(&office.token)
+        .body(newer.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let over = sent["upload"].as_str().unwrap();
+    let replaced = mcp
+        .peer()
+        .call_tool(place(over, "build.bin"))
+        .await
+        .unwrap();
+    assert_ne!(replaced.is_error, Some(true), "{replaced:?}");
+    assert_eq!(
+        std::fs::read(folder.path().join("build.bin")).unwrap(),
+        newer
+    );
+    let replacing = agent
+        .messages(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|message| message.actions)
+        .rfind(|action| action.tool == "upload_file")
+        .unwrap();
+    assert!(replacing.change.as_ref().unwrap().backup.is_some());
+    let kelpy_core::agent::Operated::Preview { fingerprint, .. } =
+        agent.restore(session, replacing.id, None).await.unwrap()
+    else {
+        panic!("not a preview");
+    };
+    let kelpy_core::agent::Operated::Done { action: restored } = agent
+        .restore(session, replacing.id, Some(fingerprint))
+        .await
+        .unwrap()
+    else {
+        panic!("not done");
+    };
+    assert_eq!(restored.state, ActionState::Done, "{:?}", restored.error);
+    assert_eq!(
+        std::fs::read(folder.path().join("build.bin")).unwrap(),
+        bytes
+    );
+    // The version it replaced was backed up too, and the backup put back is kept.
+    assert!(restored.change.as_ref().unwrap().backup.is_some());
+    assert!(
+        std::path::Path::new(replacing.change.as_ref().unwrap().backup.as_ref().unwrap()).exists()
+    );
+
+    // A text file an upload replaced with a binary one is put back byte for byte too: the file there is not text.
+    std::fs::write(folder.path().join("notes.txt"), "first line\n").unwrap();
+    let sent: serde_json::Value = curl
+        .put(&address)
+        .bearer_auth(&office.token)
+        .body(newer.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let over = sent["upload"].as_str().unwrap();
+    let replaced = mcp
+        .peer()
+        .call_tool(place(over, "notes.txt"))
+        .await
+        .unwrap();
+    assert_ne!(replaced.is_error, Some(true), "{replaced:?}");
+    let replacing = agent
+        .messages(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|message| message.actions)
+        .rfind(|action| action.tool == "upload_file")
+        .unwrap();
+    let kelpy_core::agent::Operated::Preview { fingerprint, .. } =
+        agent.restore(session, replacing.id, None).await.unwrap()
+    else {
+        panic!("not a preview");
+    };
+    let kelpy_core::agent::Operated::Done { action: restored } = agent
+        .restore(session, replacing.id, Some(fingerprint))
+        .await
+        .unwrap()
+    else {
+        panic!("not done");
+    };
+    assert_eq!(restored.state, ActionState::Done, "{:?}", restored.error);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("notes.txt")).unwrap(),
+        "first line\n"
+    );
+
+    // A binary file an upload replaced with text, put back, then that Restore undone: the backup is text, the file
+    // there binary, and it is put back byte for byte whichever action made the backup.
+    let restore = |action: i64| {
+        let agent = Arc::clone(&agent);
+        async move {
+            let kelpy_core::agent::Operated::Preview { fingerprint, .. } =
+                agent.restore(session, action, None).await.unwrap()
+            else {
+                panic!("not a preview");
+            };
+            let kelpy_core::agent::Operated::Done { action } = agent
+                .restore(session, action, Some(fingerprint))
+                .await
+                .unwrap()
+            else {
+                panic!("not done");
+            };
+            assert_eq!(action.state, ActionState::Done, "{:?}", action.error);
+            action
+        }
+    };
+    let sent: serde_json::Value = curl
+        .put(&address)
+        .bearer_auth(&office.token)
+        .body("plain text\n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let over = sent["upload"].as_str().unwrap();
+    let replaced = mcp
+        .peer()
+        .call_tool(place(over, "build.bin"))
+        .await
+        .unwrap();
+    assert_ne!(replaced.is_error, Some(true), "{replaced:?}");
+    let replacing = agent
+        .messages(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|message| message.actions)
+        .rfind(|action| action.tool == "upload_file")
+        .unwrap();
+    let put_back = restore(replacing.id).await;
+    assert_eq!(
+        std::fs::read(folder.path().join("build.bin")).unwrap(),
+        bytes
+    );
+    restore(put_back.id).await;
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("build.bin")).unwrap(),
+        "plain text\n"
+    );
+
+    // Used once.
+    let again = mcp.peer().call_tool(place(&id, "again.bin")).await.unwrap();
+    assert_eq!(again.is_error, Some(true));
+    assert!(!folder.path().join("again.bin").exists());
+    approving.abort();
+
+    // At most 16 waiting for one client.
+    for _ in 0..16 {
+        let sent = curl
+            .put(&address)
+            .bearer_auth(&office.token)
+            .body(vec![0u8])
+            .send()
+            .await
+            .unwrap();
+        assert!(sent.status().is_success(), "{}", sent.status());
+    }
+    let full = curl
+        .put(&address)
+        .bearer_auth(&office.token)
+        .body(vec![0u8])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), 429);
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(
+        logged.contains(&format!("uploaded {} bytes, SHA-256 {sha256}", bytes.len())),
+        "{logged}"
+    );
+
+    // Gone when the minion stops.
+    let staging = dir.path().join("data").join("minion-uploads");
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 16);
+    let _ = mcp.cancel().await;
+    let _ = other.cancel().await;
+    assert!(minion.stop(Duration::from_secs(5)).await);
+    assert!(!staging.exists());
+}
+
+#[tokio::test]
+async fn an_upload_under_way_stops_when_its_client_is_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = agent(&dir);
+    let minion = minion_with(
+        &dir,
+        &agent,
+        None,
+        Vec::new(),
+        false,
+        Modes::default(),
+        HOLD,
+    )
+    .await;
+    let office = minion.add_access("Office PC").unwrap();
+    let address = minion
+        .url("127.0.0.1")
+        .replace("/mcp", kelpy_minion::UPLOAD_PATH);
+    let curl = client_builder(&minion)
+        .user_agent("curl/8.5.0")
+        .build()
+        .unwrap();
+    // A body that never ends on its own: its first piece, then nothing until the client is revoked.
+    let (more, pieces) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    more.send(Ok(vec![7u8; 64 << 10])).await.unwrap();
+    let body = futures_util::stream::unfold(pieces, |mut pieces| async move {
+        pieces.recv().await.map(|piece| (piece, pieces))
+    });
+    let sending = tokio::spawn(
+        curl.put(&address)
+            .bearer_auth(&office.token)
+            .body(reqwest::Body::wrap_stream(body))
+            .send(),
+    );
+    let staging = dir.path().join("data").join("minion-uploads");
+    let receiving = || std::fs::read_dir(&staging).map_or(0, Iterator::count);
+    let started = tokio::time::Instant::now();
+    while receiving() == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never received"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    minion.renew_access(&office.id).unwrap().unwrap();
+    // Answered at once, or cut while the client still sends: either way, nothing is kept.
+    let answered = tokio::time::timeout(Duration::from_secs(10), sending)
+        .await
+        .expect("the upload went on after its client was revoked")
+        .unwrap();
+    if let Ok(answer) = answered {
+        assert_eq!(answer.status(), 403);
+    }
+    let started = tokio::time::Instant::now();
+    while receiving() != 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the upload was kept"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(more);
+    let logged = std::fs::read_to_string(dir.path().join("logs").join("remote.log")).unwrap();
+    assert!(
+        logged
+            .contains("was refused: the client was disconnected, or its access renewed or removed"),
+        "{logged}"
+    );
     assert!(minion.stop(Duration::from_secs(5)).await);
 }

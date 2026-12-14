@@ -182,6 +182,13 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn set_minion_trust_new(&self, trust_new: bool) -> Result<(), ClientError> {
+        let body = json!({ "trust_new": trust_new });
+        self.0
+            .act(Method::PUT, "/api/minion/trust-new", Some(&body))
+            .await
+    }
+
     /// What Minion mode's new clients' conversations start with, on or off.
     pub(crate) async fn minion_modes(&self) -> Result<StartingModes, ClientError> {
         self.0.get("/api/minion/modes").await

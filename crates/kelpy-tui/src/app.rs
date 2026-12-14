@@ -42,6 +42,8 @@ pub enum Effect {
     },
     /// Whether each new client of the minion is asked about, whatever its access.
     SetMinionConfirm(bool),
+    /// Whether each new client of the minion gets Full trust as it comes in.
+    SetMinionTrustNew(bool),
     /// Makes a new pairing code, in place of the one before: a client exchanges it once for a temporary access.
     NewMinionPairing,
     /// Voids the pairing code waiting.
@@ -863,6 +865,19 @@ impl App {
                     .map(|minion| Effect::SetMinionConfirm(!minion.confirm))
                     .into_iter()
                     .collect()
+            }
+            KeyCode::Char('u') if !control && self.console_focus == ConsoleFocus::NewClients => {
+                let Some(minion) = self.minion.as_ref() else {
+                    return Vec::new();
+                };
+                let trust = Effect::SetMinionTrustNew(!minion.trust_new);
+                // Taken back at once; given only at the second press, as every new client's calls then run without
+                // asking.
+                if minion.trust_new {
+                    vec![trust]
+                } else {
+                    self.twice(Some(trust), armed)
+                }
             }
             KeyCode::Char('t') if !control => vec![Effect::SetMinion(false)],
             KeyCode::Char('d') if !control && self.console_focus == ConsoleFocus::Clients => self
@@ -1921,6 +1936,7 @@ pub(crate) mod tests {
             access: Default::default(),
             approval: Default::default(),
             pairing: None,
+            trust_new: false,
         })));
         // On, its console takes the screen.
         assert!(!app.minion_window && app.console());
@@ -1934,6 +1950,8 @@ pub(crate) mod tests {
             key: String::new(),
             session_id: None,
             trusted: false,
+            programs: Vec::new(),
+            by_hand: false,
         }]));
         assert_eq!(
             app.key(control('y')),
@@ -1995,6 +2013,8 @@ pub(crate) mod tests {
             key: String::new(),
             session_id: None,
             trusted: false,
+            programs: Vec::new(),
+            by_hand: false,
         }];
         assert_eq!(
             app.key(control('n')),
@@ -2177,6 +2197,17 @@ pub(crate) mod tests {
             app.key(key(KeyCode::Char('f'))),
             [Effect::SetMinionConfirm(false)]
         );
+        // `u` twice gives every new client Full trust; once takes it back.
+        assert!(app.key(key(KeyCode::Char('u'))).is_empty());
+        assert_eq!(
+            app.key(key(KeyCode::Char('u'))),
+            [Effect::SetMinionTrustNew(true)]
+        );
+        app.minion.as_mut().unwrap().trust_new = true;
+        assert_eq!(
+            app.key(key(KeyCode::Char('u'))),
+            [Effect::SetMinionTrustNew(false)]
+        );
         app.key(key(KeyCode::Tab));
         assert_eq!(app.console_focus, ConsoleFocus::Accesses);
         app.key(key(KeyCode::Tab));
@@ -2342,6 +2373,7 @@ pub(crate) mod tests {
             access: Default::default(),
             approval: Default::default(),
             pairing: None,
+            trust_new: false,
         })));
         assert!(app.setup.is_none());
         assert!(app.provider.problem.is_some());
@@ -2795,6 +2827,8 @@ pub(crate) mod tests {
             key: "ssh-ed25519 SHA256:abc".into(),
             session_id: None,
             trusted: false,
+            programs: Vec::new(),
+            by_hand: false,
         }]));
         assert_eq!(
             app.key(control('n')),

@@ -690,6 +690,8 @@ async fn serve(home: &Home, launch: &Launch, limits: Limits, start: Start) -> Re
                 .collect(),
             idle_close: Some(kelpy_minion::IDLE_CLOSE),
             confirm: minion_launch.confirm,
+            // Never from the command line: only as chosen in an interface.
+            trust_new: false,
             address: None,
         },
         &home.data_dir(),
@@ -2002,6 +2004,7 @@ mod tests {
             local: false,
             accesses: Vec::new(),
             confirm: false,
+            trust_new: false,
             pairing: None,
             fingerprint: String::new(),
             ca_pem: None,

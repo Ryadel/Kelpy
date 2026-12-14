@@ -1627,6 +1627,28 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
         true
     );
 
+    // Full trust for every new client: off until chosen, then shown and kept.
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["trust_new"],
+        false
+    );
+    let (request, body) = send(
+        Request::put("/api/minion/trust-new"),
+        serde_json::json!({ "trust_new": true }),
+    );
+    assert_eq!(
+        call(&app, request, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        json_body(call(&app, get("/api/minion"), Body::empty()).await).await["trust_new"],
+        true
+    );
+    assert_eq!(
+        json_body(call(&app, get("/api/minion/settings"), Body::empty()).await).await["trust_new"],
+        true
+    );
+
     let remove =
         |id: &str| authorized(Request::delete(format!("/api/minion/accesses/{id}")), &auth);
     assert_eq!(
@@ -1696,6 +1718,6 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
         }
     }
     // On, the starting modes changed, an access added, renewed, made to confirm and removed, the minion made to
-    // confirm, a pairing code made and voided, off.
-    assert_eq!(seen, 10);
+    // confirm and to trust each new client, a pairing code made and voided, off.
+    assert_eq!(seen, 11);
 }

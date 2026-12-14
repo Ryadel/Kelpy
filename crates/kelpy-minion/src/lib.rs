@@ -9,6 +9,7 @@ mod clients;
 mod handler;
 mod switch;
 pub mod tls;
+mod uploads;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -59,6 +60,14 @@ pub const CA_PATH: &str = "/ca.pem";
 /// The path a pairing code is exchanged at for a temporary access, without a token: `POST` with
 /// `{"code": "ABCD-EFGH", "name": "what the client is"}` as JSON, answered with the access's token.
 pub const PAIR_PATH: &str = "/pair";
+
+/// The path a client uploads a file at, any kind of file, for `upload_file` to place: `PUT` with the file as the
+/// body and the token as for MCP, answered with the upload's id, size and SHA-256 as JSON. The bytes never pass
+/// through a model.
+pub const UPLOAD_PATH: &str = "/upload";
+
+/// How often the uploads expired are removed.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// The most a pairing request may send.
 const MAX_PAIR_BODY: usize = 4 * 1024;
@@ -126,6 +135,8 @@ pub struct MinionOptions {
     /// Asks about each new client, whatever its access, as for a new SSH host: off, only the accesses that confirm
     /// ask.
     pub confirm: bool,
+    /// Gives each new client Full trust as it comes in (see [`Clients::set_trusted`]): its calls run without asking.
+    pub trust_new: bool,
 }
 
 /// How long a call waiting for approval, or still running, keeps its client's request: well under the time clients
@@ -265,6 +276,16 @@ impl Minion {
         self.shared.confirm.store(confirm, Ordering::Relaxed);
     }
 
+    /// Whether each new client gets Full trust as it comes in.
+    pub fn trust_new(&self) -> bool {
+        self.clients.trust_new()
+    }
+
+    /// Gives each new client Full trust from now on, or not; the clients connected keep theirs.
+    pub fn set_trust_new(&self, trust_new: bool) {
+        self.clients.set_trust_new(trust_new);
+    }
+
     /// The address clients connect to, through `name`, one of [`Minion::names`].
     pub fn url(&self, name: &str) -> String {
         let host = match name.parse::<IpAddr>() {
@@ -298,6 +319,8 @@ impl Minion {
         self.tasks.close();
         let ended = tokio::time::timeout(grace, self.tasks.wait()).await.is_ok();
         self.clients.clear_all();
+        // Best effort: the next start empties it again.
+        let _ = uploads::empty(&self.shared.uploads);
         ended
     }
 }
@@ -321,6 +344,10 @@ struct Shared {
     connections: Arc<Connections>,
     /// Where an access paired is told, for the interfaces to show it.
     agent: Arc<Agent>,
+    /// Where uploads wait to be placed.
+    uploads: PathBuf,
+    /// The room every client's uploads hold.
+    held: uploads::Budget,
 }
 
 /// The address a request came from.
@@ -351,12 +378,16 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
             error,
         })?;
     let port = listener.local_addr()?.port();
+    // What a previous start left, should it have ended without stopping: best effort, as no client knows of it.
+    let uploads = uploads::folder(&options.data_dir);
+    let _ = uploads::empty(&uploads);
     let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
     let clients = Arc::new(Clients::new(
         Arc::clone(&options.connections),
         options.allowed.clone(),
         tasks.clone(),
         stop.clone(),
+        options.trust_new,
     ));
     let shared = Arc::new(Shared {
         grants: Mutex::new(accesses::load(&options.data_dir)?),
@@ -369,6 +400,8 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
         pairing: Mutex::default(),
         connections: Arc::clone(&options.connections),
         agent: Arc::clone(&options.agent),
+        uploads,
+        held: uploads::Budget::default(),
     });
 
     let agent = Arc::clone(&options.agent);
@@ -400,6 +433,10 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
     );
     let mut router = axum::Router::new()
         .route_service(MCP_PATH, mcp)
+        .route(
+            UPLOAD_PATH,
+            axum::routing::put(upload).with_state(Arc::clone(&shared)),
+        )
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), admit))
         // Outside the token's check: a pairing code stands in for it.
         .route(
@@ -463,6 +500,17 @@ pub async fn start(options: MinionOptions) -> Result<Minion, MinionError> {
             });
         }
     });
+    {
+        let (clients, stopping) = (Arc::clone(&clients), stop.clone());
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopping.cancelled() => break,
+                    () = tokio::time::sleep(PRUNE_EVERY) => clients.prune_uploads(),
+                }
+            }
+        });
+    }
     if let Some(idle) = options.idle {
         let (shared, stopping) = (Arc::clone(&shared), stop.clone());
         tasks.spawn(async move {
@@ -621,6 +669,26 @@ async fn pair(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     .into_response()
 }
 
+/// Receives an upload of the client the request was let in for (see [`uploads::receive`]).
+async fn upload(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    let Some(client) = request.extensions().get::<Arc<Client>>().cloned() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let length = request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    uploads::receive(
+        (&shared.uploads, &shared.held),
+        &client,
+        &shared.connections,
+        length,
+        request.into_body(),
+    )
+    .await
+}
+
 /// Lets a request through only with the minion's token, from a client allowed on the minion, which goes with it to
 /// the handler.
 async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
@@ -665,28 +733,38 @@ async fn admit(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     };
     let user_agent = user_agent.unwrap_or_default();
     let ending = request.method() == http::Method::DELETE;
-    // The body is read here to find who the client says it is, then handed on as it came.
-    let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "The request is too large for the minion.",
-        )
-            .into_response();
+    let (mut request, agent, by_hand) = if request.uri().path() == UPLOAD_PATH {
+        // An upload is streamed where it goes, never read here. It says nothing of the program: its User-Agent only
+        // names a client it is the first request of.
+        (request, clients::shown(&user_agent), None)
+    } else {
+        // The body is read here to find who the client says it is, then handed on as it came.
+        let (parts, body) = request.into_parts();
+        let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The request is too large for the minion.",
+            )
+                .into_response();
+        };
+        let agent = match (clients::named(&body), &session) {
+            (Some(named), _) => named,
+            (None, Some(session)) => match lock(&shared.sessions).get(session) {
+                Some(agent) => agent.clone(),
+                // As the MCP service would answer: the client starts a new session.
+                None => {
+                    return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
+                }
+            },
+            (None, None) => clients::shown(&user_agent),
+        };
+        let by_hand = clients::by_hand(&user_agent, &agent);
+        let request = Request::from_parts(parts, axum::body::Body::from(body));
+        (request, agent, Some(by_hand))
     };
-    let agent = match (clients::named(&body), &session) {
-        (Some(named), _) => named,
-        (None, Some(session)) => match lock(&shared.sessions).get(session) {
-            Some(agent) => agent.clone(),
-            // As the MCP service would answer: the client starts a new session.
-            None => return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response(),
-        },
-        (None, None) => clients::shown(&user_agent),
-    };
-    let mut request = Request::from_parts(parts, axum::body::Body::from(body));
     let client: Arc<Client> = match shared
         .clients
-        .admit(peer.ip(), agent.clone(), &via, generation)
+        .admit(peer.ip(), agent.clone(), by_hand, &via, generation)
         .await
     {
         Ok(client) => client,

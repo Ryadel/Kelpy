@@ -419,7 +419,7 @@ pub async fn apply(
     let saved = match &planned.before {
         Some(before) => {
             output.set_phase("backing up the file");
-            let saved = backup(backups, real, before)
+            let saved = backup(backups, real, before.as_bytes())
                 .await
                 .map_err(|source| ToolError::Write {
                     path: backups.to_owned(),
@@ -565,7 +565,7 @@ fn write_now(path: &Path, content: &[u8], _secret: bool) -> io::Result<()> {
 
 /// Saves `content`, the version of `real` before a change, in `backups`; readable by Kelpy's account only, as
 /// the file may be. Returns where.
-async fn backup(backups: &Path, real: &Path, content: &str) -> io::Result<PathBuf> {
+pub(crate) async fn backup(backups: &Path, real: &Path, content: &[u8]) -> io::Result<PathBuf> {
     let (backups, content) = (backups.to_owned(), content.to_owned());
     let flat: String = real
         .to_string_lossy()
@@ -594,7 +594,7 @@ async fn backup(backups: &Path, real: &Path, content: &str) -> io::Result<PathBu
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&target)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(&content)?;
         file.sync_all()
     })
     .await

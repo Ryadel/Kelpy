@@ -3,6 +3,7 @@
   import * as Alert from '$lib/components/ui/alert';
   import ActionCard from './ActionCard.svelte';
   import { Button } from '$lib/components/ui/button';
+  import * as Dialog from '$lib/components/ui/dialog';
   import { Switch } from '$lib/components/ui/switch';
   import {
     decideAction,
@@ -16,6 +17,7 @@
     setMinion,
     setMinionClientTrust,
     setMinionConfirm,
+    setMinionTrustNew,
     setModes,
     stopAction,
     type Access,
@@ -207,19 +209,49 @@
       await loadConnections();
     });
 
-  /** Full trust, turned on only once the administrator read what it does; turned off at once. */
-  function trust(connection: RemoteConnection, on: boolean) {
-    if (
-      on &&
-      !confirm(
-        `Full trust for ${connection.user}?\n\nEvery call of this client runs without asking you, the actions that always ask included: SSH, the firewall, the network, boot files, reboots, removing packages, deleting files, files that may hold secrets. Risky commands are recognised by their text, which is no guarantee. Its conversation's System access and Approval mode stay as they are, and apply again as soon as you turn this off. It ends when the client disconnects or Minion mode stops.`,
-      )
-    )
+  /** Where the administrator chose, in this browser, not to be warned again before giving Full trust. */
+  const TRUST_WARNING = 'kelpy.minion.fullTrustWarning';
+  /** The warning shown before giving Full trust: to whom, and what follows once accepted. */
+  let warning = $state<{ who: string; go: () => void } | null>(null);
+  let noMore = $state(false);
+
+  /** Runs `go` once the administrator read what Full trust does, unless they chose not to be warned again. */
+  function warnFirst(who: string, go: () => void) {
+    if (localStorage.getItem(TRUST_WARNING) === 'off') {
+      go();
       return;
-    void act(async () => {
-      await setMinionClientTrust(connection.id, on);
-      await loadConnections();
-    });
+    }
+    noMore = false;
+    warning = { who, go };
+  }
+
+  function accept() {
+    if (noMore) localStorage.setItem(TRUST_WARNING, 'off');
+    const go = warning?.go;
+    warning = null;
+    go?.();
+  }
+
+  /** Full trust, turned on once the administrator read what it does; turned off at once. */
+  function trust(connection: RemoteConnection, on: boolean) {
+    const run = () =>
+      void act(async () => {
+        await setMinionClientTrust(connection.id, on);
+        await loadConnections();
+      });
+    if (on) warnFirst(connection.user, run);
+    else run();
+  }
+
+  /** Full trust for every new client, from now on and at the next start; the clients connected keep theirs. */
+  function trustNew(on: boolean) {
+    const run = () =>
+      void act(async () => {
+        await setMinionTrustNew(on);
+        onChanged(await fetchMinion());
+      });
+    if (on) warnFirst('every new client', run);
+    else run();
   }
 
   const turnOff = () => act(async () => onChanged(await setMinion(false)));
@@ -330,6 +362,21 @@
             />
             Confirm each new client, whatever its access
           </label>
+          <label class="minion-hint mt-2.5 flex items-center gap-2">
+            <Switch
+              checked={minion.trust_new ?? false}
+              disabled={busy}
+              aria-label="Full trust for every new client"
+              onCheckedChange={trustNew}
+            />
+            Full trust for every new client
+          </label>
+          {#if minion.trust_new}
+            <p class="minion-hint mt-1 text-amber-600 dark:text-amber-400">
+              Each client that comes in gets Full trust: its calls run without asking, the floor included. Take it back on
+              its row.
+            </p>
+          {/if}
           <p class="minion-hint mt-1">
             Asked about once, as a new SSH host; an access can ask on its own too. At start:
             <code>--minion-confirm-clients</code>.
@@ -395,12 +442,23 @@
                   <p class="truncate font-medium">
                     <i class="minion-dot bg-emerald-500"></i>{connection.user}
                     {#if connection.trusted}<span class="minion-full-trust">FULL TRUST</span>{/if}
+                    {#if connection.by_hand}<span
+                        class="minion-by-hand"
+                        title="It called at least once with curl or a script rather than through its MCP client"
+                        >BY HAND</span
+                      >{/if}
                   </p>
                   <p class="minion-hint">
                     {connection.address} · since {day(connection.since)} {time(connection.since).slice(0, 5)}{connection.allowed_by
                       ? ` · ${connection.allowed_by}`
                       : ''}
                   </p>
+                  {#if (connection.programs?.length ?? 0) > 1}
+                    <p class="minion-hint text-amber-600 dark:text-amber-400">
+                      Several programs share this access from this address ({connection.programs?.join(', ')}): they are one
+                      client, with one conversation. To keep them apart, give each an access of its own.
+                    </p>
+                  {/if}
                   <label class="minion-hint mt-1 flex items-center gap-2" title="Its calls run without asking, the floor included">
                     <Switch
                       checked={connection.trusted ?? false}
@@ -502,6 +560,33 @@
   </footer>
 </div>
 
+<Dialog.Root
+  open={warning !== null}
+  onOpenChange={(open) => {
+    if (!open) warning = null;
+  }}
+>
+  <Dialog.Content class="sm:max-w-lg">
+    <Dialog.Header>
+      <Dialog.Title>Full trust for {warning?.who}?</Dialog.Title>
+      <Dialog.Description>
+        Every call runs without asking you, the actions that always ask included: SSH, the firewall, the network, boot
+        files, reboots, removing packages, deleting files, files that may hold secrets. Risky commands are recognised by
+        their text, which is no guarantee. Its conversation's System access and Approval mode stay as they are, and
+        apply again as soon as you turn this off. It ends when the client disconnects or Minion mode stops.
+      </Dialog.Description>
+    </Dialog.Header>
+    <label class="flex items-center gap-2 text-sm">
+      <input type="checkbox" bind:checked={noMore} />
+      Don't ask me again
+    </label>
+    <Dialog.Footer>
+      <Button variant="outline" onclick={() => (warning = null)}>Cancel</Button>
+      <Button onclick={accept}>Give Full trust</Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
 <style>
   .minion-console {
     background: var(--minion-page);
@@ -559,6 +644,18 @@
 
   .minion-trusted {
     box-shadow: inset 3px 0 0 var(--color-amber-500, #f59e0b);
+  }
+
+  .minion-by-hand {
+    margin-left: 0.5rem;
+    border-radius: 0.25rem;
+    border: 1px solid currentColor;
+    padding: 0 0.35rem;
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    vertical-align: middle;
+    opacity: 0.75;
   }
 
   .minion-full-trust {

@@ -36,6 +36,9 @@ struct Written {
     phase: Option<String>,
     /// Changes whenever anything above does.
     changes: u64,
+    /// Asked to stop: a change that must not be cut short, such as an upload taking a file's place, stops where it
+    /// still can and says how it ended.
+    stopping: bool,
 }
 
 impl Output {
@@ -66,6 +69,17 @@ impl Output {
         let mut written = lock(&self.0);
         written.phase = Some(phase.to_owned());
         written.changes += 1;
+    }
+
+    /// Asks the change to stop where it still can, instead of being dropped: one that cannot be cut short anywhere,
+    /// such as an upload, then ends with what it did. See [`crate::Prepared::stops_itself`].
+    pub fn stop(&self) {
+        lock(&self.0).stopping = true;
+    }
+
+    /// Whether the change was asked to stop.
+    pub(crate) fn stopping(&self) -> bool {
+        lock(&self.0).stopping
     }
 
     /// Adds a line.

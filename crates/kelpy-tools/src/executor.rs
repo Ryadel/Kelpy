@@ -13,7 +13,7 @@ use crate::output::{Output, Stream};
 use crate::tree::Tree;
 use crate::{
     Account, Command, Os, Prepared, Recorded, RecordedKind, Secrets, ToolError, Work, change,
-    database, files, memory, package, service, windows,
+    database, files, memory, package, service, upload, windows,
 };
 
 /// How long one command of an inspection, or reading a file or a folder, may take. A command the model wrote has no
@@ -180,7 +180,10 @@ impl Executor {
     /// [`Prepared::already`]. The error says, for the model, why it cannot be made.
     pub async fn plan(&self, prepared: &mut Prepared, secrets: &Secrets) -> Result<(), ToolError> {
         let Self::Local {
-            protected, held, ..
+            protected,
+            held,
+            backups,
+            ..
         } = self;
         let os = self.os();
         let installed = |program: &str| self.installed(program);
@@ -210,6 +213,11 @@ impl Executor {
             Work::Site(change) => {
                 let planned = within(windows::plan_site(change)).await?;
                 planned.map(|planned| change.planned = Some(planned)).err()
+            }
+            Work::Upload(file) => {
+                file.planned =
+                    Some(within(upload::plan(file, os, protected, &held, backups)).await?);
+                None
             }
             Work::Secret(name) if secrets.has(name) => Some(format!(
                 "The secret {name} exists already: write {} where it goes.",
@@ -335,6 +343,12 @@ impl Executor {
             Work::Site(change) => {
                 let planned = change.planned.as_ref().ok_or_else(not_planned)?;
                 windows::apply_site(planned, output).await?;
+                None
+            }
+            // Not recorded: Kelpy compares what it recorded as text, and an upload may be any file of any size.
+            Work::Upload(file) => {
+                let planned = file.planned.as_ref().ok_or_else(not_planned)?;
+                backup = upload::apply(file, planned, backups, output).await?;
                 None
             }
             Work::Secret(name) => {

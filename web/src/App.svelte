@@ -27,6 +27,7 @@
     fetchProvider,
     fetchSuggestions,
     fetchMinion,
+    setMinion,
     finishChatGptSignIn,
     keepChatGptReturn,
     takeChatGptReturn,
@@ -126,6 +127,23 @@
    * it turns on, the console shows again.
    */
   let consoleShown = $state(true);
+  let minionStarting = $state(false);
+
+  /**
+   * Turns Minion mode on at once, as it was set last time, its console in place of the conversations; when it
+   * cannot start so, the dialog that sets it up opens.
+   */
+  async function startMinion() {
+    minionStarting = true;
+    try {
+      minion = await setMinion(true);
+      consoleShown = true;
+    } catch {
+      minionOpen = true;
+    } finally {
+      minionStarting = false;
+    }
+  }
   const showConsole = $derived(minion !== null && consoleShown);
   let minionSince: number | null = null;
   $effect(() => {
@@ -678,6 +696,17 @@
             >
               <NetworkIcon class="size-4" /> Minion
             </Button>
+          {:else if connection.reachable}
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground gap-1.5 rounded-full"
+              title="Turn Minion mode on, as it was set last time (Minion mode in the menu to set it up)"
+              disabled={minionStarting}
+              onclick={startMinion}
+            >
+              <NetworkIcon class="size-4" /> Minion
+            </Button>
           {/if}
           <ThemeToggle />
           <DropdownMenu.Root>
@@ -724,9 +753,11 @@
               >
                 <NetworkIcon class="mt-0.5" />
                 <span>
-                  Minion mode{minion ? ': on' : ''}
+                  Minion mode{minion ? ': on' : '…'}
                   <span class="text-muted-foreground block text-xs">
-                    Let another Kelpy or an MCP client use this Kelpy's tools.
+                    {minion
+                      ? "Back to its console."
+                      : "Let another Kelpy or an MCP client use this Kelpy's tools: choose how it starts. Minion, at the top, starts it as set last time."}
                   </span>
                 </span>
               </DropdownMenu.Item>

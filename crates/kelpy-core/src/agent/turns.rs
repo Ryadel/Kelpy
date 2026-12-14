@@ -142,6 +142,21 @@ meanwhile. If a call is denied, do not ask for it again unless told to. Every to
 sentence in the user's language, read before approving. There are no plans here: each change is approved on its own, \
 and one call runs at a time.";
 
+/// What a minion's clients are told of putting files on this computer (Minion mode): the bytes go over HTTP, never
+/// in a call, then `upload_file` places them.
+const MINION_UPLOADS: &str = "To put a file of any kind on this computer, binary included, never write its content \
+in a call: send it to the minion over HTTP, then place it. 1. PUT the file to the minion's upload address, its MCP \
+address with /upload in place of /mcp, sending the token your MCP connection sends, read from its variable by the \
+shell, never printed: `curl --fail -T <local file> -H \"Authorization: Bearer $<the variable holding the token>\" \
+https://<minion>:<port>/upload` (add `--cacert ~/kelpy-minion-ca.pem` when the minion uses its own CA, and \
+`--ssl-no-revoke` on Windows). It answers JSON with the upload's id (`upload`), `size` and `sha256`. 2. Call \
+`upload_file` with that id and the file's absolute `path` here: it is approved and placed like `write_file`, an \
+existing file keeping its permissions, backed up first when at most 20 MiB; replacing a larger one, which cannot be \
+undone, always asks. An upload is at most 2 GiB, kept 1 hour, used once; a client has at most 16 uploads and 4 GiB \
+waiting or under way (an upload without Content-Length counts as 2 GiB until it ends). It is yours alone: send it \
+from the computer your MCP client runs on, with the same token, as the minion knows a client by its address and \
+token.";
+
 /// How a minion's client's calls are approved, its conversation starting with `modes`.
 fn minion_approvals(modes: Modes) -> String {
     let access = match modes.access {
@@ -1604,8 +1619,8 @@ impl Turns {
             "# Kelpy on {host}\n\nThis is Kelpy {version}, an assistant for system administrators, on {host} \
              ({system}, {arch}). Its tools look at this computer and change it: Kelpy carries out each call here, \
              under its own rules, and runs commands as {account}.{limits}\n\n## Approvals\n\n{approvals}\n\n\
-             ## How to work\n\n{CHANGING}\n\n## Memory\n\n{MEMORY_TOOLS} Notes you add are signed with your \
-             client's name.",
+             ## How to work\n\n{CHANGING}\n\n## Uploading files\n\n{MINION_UPLOADS}\n\n## Memory\n\n\
+             {MEMORY_TOOLS} Notes you add are signed with your client's name.",
             host = kelpy_common::host_name(),
             version = env!("CARGO_PKG_VERSION"),
             system = kelpy_common::system_name(),

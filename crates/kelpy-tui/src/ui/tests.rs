@@ -719,6 +719,7 @@ pub(crate) fn serving() -> App {
         access: Access::ReadOnly,
         approval: Approval::Ask,
         pairing: None,
+        trust_new: false,
     });
     let mut client = session(9, unix_now());
     // Renamed on the minion: still the client's.
@@ -735,6 +736,8 @@ pub(crate) fn serving() -> App {
         key: String::new(),
         session_id: Some(9),
         trusted: false,
+        programs: Vec::new(),
+        by_hand: false,
     }];
     let now = unix_now();
     app.activity = vec![
@@ -889,6 +892,8 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
         key: String::new(),
         session_id: None,
         trusted: false,
+        programs: Vec::new(),
+        by_hand: false,
     }];
     shows(
         &drawn(&app, (120, 32), DARK),

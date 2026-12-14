@@ -2098,12 +2098,14 @@ name = "kelpy-minion"
 version = "0.7.3"
 dependencies = [
  "axum",
+ "futures-util",
  "getrandom 0.4.3",
  "http",
  "hyper",
  "hyper-util",
  "kelpy-common",
  "kelpy-core",
+ "kelpy-tools",
  "rcgen",
  "reqwest",
  "ring",
@@ -2111,6 +2113,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

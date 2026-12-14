@@ -1,12 +1,13 @@
 //! The operations the administrator asks for, outside the answers: putting a file back as it was before a change
 //! (Restore), or as Kelpy last wrote it in place of a difference found (Put back). Each is shown first and runs only
-//! while the file is as shown, then is kept in the conversation as an action.
+//! while the file is as shown, then is kept in the conversation as an action. A backup that is not text, such as a
+//! binary file a minion's client uploaded over, is put back byte for byte.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use kelpy_storage::{Action, ActionState, Change, NewAction, RecordKind, Settled};
-use kelpy_tools::{Card, Edit, FileChange, Output, Prepared, Work};
+use kelpy_tools::{Card, Edit, FileChange, Output, Prepared, Upload, Work};
 use serde::Serialize;
 
 use super::{Server, change_of};
@@ -61,8 +62,7 @@ impl Server {
                 session_id,
                 "put_back_file",
                 summary,
-                path,
-                content.clone(),
+                written(path, content.clone()),
                 confirmed,
             )
             .await?;
@@ -106,58 +106,75 @@ impl Server {
                 "this action has no backup to put back".into(),
             ));
         };
-        let content = self.backup(Path::new(&backup)).await?;
+        // What an upload replaced is put back byte for byte, text or not: the file there now may not be text.
+        let bytes = action.tool == kelpy_tools::UPLOAD_FILE;
+        let work = self
+            .backup(PathBuf::from(&path), Path::new(&backup), bytes)
+            .await?;
         let summary = format!("Put back {path} as it was before this change");
-        self.operate(
-            session_id,
-            "restore_file",
-            summary,
-            PathBuf::from(path),
-            content,
-            confirmed,
-        )
-        .await
+        self.operate(session_id, "restore_file", summary, work, confirmed)
+            .await
     }
 
-    /// The content of a backup, which must be in the backups folder.
-    async fn backup(&self, path: &Path) -> Result<String, AgentError> {
+    /// What puts the backup at `backup`, which must be in the backups folder, back at `path`: written as text, or
+    /// placed byte for byte when it or the file there now is not text, or `bytes` says so.
+    async fn backup(&self, path: PathBuf, backup: &Path, bytes: bool) -> Result<Work, AgentError> {
         let folder = tokio::fs::canonicalize(&self.backups).await;
-        let file = tokio::fs::canonicalize(path).await;
-        match (folder, file) {
-            (Ok(folder), Ok(file)) if file.starts_with(&folder) => {
-                tokio::fs::read_to_string(&file).await.map_err(|error| {
-                    AgentError::Invalid(format!("the backup cannot be read: {error}"))
-                })
+        let file = tokio::fs::canonicalize(backup).await;
+        let file = match (folder, file) {
+            (Ok(folder), Ok(file)) if file.starts_with(&folder) => file,
+            _ => {
+                return Err(AgentError::Invalid(
+                    "the backup is gone from Kelpy's backups folder".into(),
+                ));
             }
-            _ => Err(AgentError::Invalid(
-                "the backup is gone from Kelpy's backups folder".into(),
-            )),
+        };
+        let unreadable = |error: std::io::Error| {
+            AgentError::Invalid(format!("the backup cannot be read: {error}"))
+        };
+        // Written as text only when both the backup and the file there now are text: either may not be, whichever
+        // action made the backup, such as a Restore of what an upload replaced.
+        let text = if bytes || !is_text(&path).await {
+            None
+        } else {
+            as_text(tokio::fs::read(&file).await.map_err(unreadable)?)
+        };
+        match text {
+            Some(content) => Ok(written(path, content)),
+            None => {
+                let size = tokio::fs::metadata(&file).await.map_err(unreadable)?.len();
+                let sha256 = kelpy_tools::upload::file_sha256(&file)
+                    .await
+                    .map_err(unreadable)?;
+                Ok(Work::Upload(Box::new(Upload {
+                    path,
+                    staged: file,
+                    size,
+                    sha256,
+                    from_backup: true,
+                    planned: None,
+                })))
+            }
         }
     }
 
-    /// Writes `content` to the file at `path`, as the operation `tool` of the administrator in the conversation
-    /// `session_id`: planned, and shown without `confirmed`; with it, planned again and run only if it is the change
-    /// shown, then recorded with what it gave. The plan is made again because the file may change meanwhile: the
-    /// fingerprint makes sure that what runs is what the administrator saw.
+    /// Writes a file with `work`, as the operation `tool` of the administrator in the conversation `session_id`:
+    /// planned, and shown without `confirmed`; with it, planned again and run only if it is the change shown, then
+    /// recorded with what it gave. The plan is made again because the file may change meanwhile: the fingerprint
+    /// makes sure that what runs is what the administrator saw.
     async fn operate(
         &self,
         session_id: i64,
         tool: &'static str,
         summary: String,
-        path: PathBuf,
-        content: String,
+        work: Work,
         confirmed: Option<String>,
     ) -> Result<Operated, AgentError> {
         let secrets = self.secrets(session_id);
         let mut prepared = Prepared {
             reason: "Asked by the administrator.".to_owned(),
             summary,
-            work: Work::ChangeFile(Box::new(FileChange {
-                path,
-                edit: Edit::Write(content),
-                sensitive: false,
-                planned: None,
-            })),
+            work,
             already: None,
         };
         self.executor
@@ -174,7 +191,7 @@ impl Server {
         {
             change.diff = "The file may hold secrets: neither version is shown.".to_owned();
         }
-        let shown = fingerprint(prepared.planned());
+        let shown = fingerprint(&prepared).await?;
         let Some(confirmed) = confirmed else {
             return Ok(Operated::Preview {
                 summary: prepared.summary,
@@ -259,8 +276,61 @@ impl Server {
     }
 }
 
+/// `bytes` as text, as Kelpy writes and shows it: UTF-8, without NUL bytes.
+fn as_text(bytes: Vec<u8>) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether the file at `path` can be written as text: missing, or text of at most [`kelpy_tools::change::MAX_FILE`].
+/// What is not a regular file counts as text, for the text path to say why it cannot be written.
+async fn is_text(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => {
+            metadata.len() <= kelpy_tools::change::MAX_FILE
+                && tokio::fs::read(path)
+                    .await
+                    .is_ok_and(|bytes| as_text(bytes).is_some())
+        }
+        _ => true,
+    }
+}
+
+/// `content` written whole to the file at `path`.
+fn written(path: PathBuf, content: String) -> Work {
+    Work::ChangeFile(Box::new(FileChange {
+        path,
+        edit: Edit::Write(content),
+        sensitive: false,
+        planned: None,
+    }))
+}
+
 /// What a preview of a file change showed: the file as it was, or its absence, and the version written.
-fn fingerprint(planned: Option<&kelpy_tools::Planned>) -> String {
+async fn fingerprint(prepared: &Prepared) -> Result<String, AgentError> {
+    if let Work::Upload(upload) = &prepared.work
+        && let Some(planned) = &upload.planned
+    {
+        let before = match planned.before {
+            None => "absent".to_owned(),
+            Some(_) => kelpy_tools::upload::file_sha256(&planned.real)
+                .await
+                .map_err(|error| {
+                    AgentError::Invalid(format!("the file cannot be read: {error}"))
+                })?,
+        };
+        return Ok(kelpy_tools::change::digest(&format!(
+            "{before}\n{}",
+            upload.sha256
+        )));
+    }
+    Ok(text_fingerprint(prepared.planned()))
+}
+
+/// The same, for a file written as text.
+fn text_fingerprint(planned: Option<&kelpy_tools::Planned>) -> String {
     let Some(planned) = planned else {
         return String::new();
     };

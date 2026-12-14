@@ -5,7 +5,30 @@ the install scripts and the signed checksums. Versions follow [Semantic Versioni
 
 ## 0.7.4 (unreleased)
 
+- **A Minion client is its address and its access**: the same access from the same address is one client, with one
+  conversation, one approval and one Full trust, whatever program it says it is. An agent that calls by hand with
+  curl or a script, under a name of its own, no longer shows as a new client: its row is marked *BY HAND*. Several
+  programs sharing one access from one address are one client, and its row says so: give each an access of its own
+  to keep them apart. Changes of name and the first call by hand are logged. The guide for agents asks them to call
+  through their MCP client, or by hand under their client's own name.
+- **Uploading files to a minion**: a client sends a file of any kind, binary included, with a `PUT` to `/upload` on the
+  minion's address and its token, then places it with `upload_file`, approved like `write_file`: the file it replaces is
+  backed up and keeps its permissions, or nothing is replaced; replacing a file too large to back up (over 20 MiB)
+  always asks; *Restore* puts a file back byte for byte when it or the backup is not text, such as what an upload
+  replaced; the copy is readable by Kelpy's account only until it takes the file's place; an upload still being sent
+  stops when its client is disconnected; stopping it while it copies replaces nothing. A client's uploads hold at most
+  16 files and 4 GiB at once, every client's 8 GiB, reserved before a byte is received. An upload is at most 2 GiB,
+  waits an hour, is placed once and only by the client that sent it, and is written to `logs/remote.log` with its size
+  and SHA-256. Kelpy's own model never gets this tool. The guide for agents explains how.
+- **Minion mode in one click**: *Minion* at the top of the Web UI turns it on at once, as it was set the last time;
+  *Minion mode…* in the menu opens the dialog that sets it up.
+- **Full trust for every new client**: in the dialog that turns Minion mode on and under *New clients start with* in
+  the console (`u` twice in the terminal UI): each client that comes in gets Full trust. Off by default, kept for the
+  next starts once chosen, never from the command line.
+- **Full trust's warning**: *Don't ask me again* skips it from then on.
 - **Minion console**: the *MINION* pill's text sits on the baseline of *Kelpy* beside it.
+- **Release check**: the install test on Linux and macOS waits for Kelpy's address, not only for `kelpy status` to
+  succeed while Kelpy is starting.
 
 ## 0.7.3 (2026-12-12)
 

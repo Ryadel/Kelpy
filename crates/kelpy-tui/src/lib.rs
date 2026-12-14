@@ -577,6 +577,10 @@ impl Runner {
                 api.set_minion_confirm(confirm).await?;
                 Ok(Update::Minion(api.minion().await?))
             }),
+            Effect::SetMinionTrustNew(trust_new) => self.spawn(async move {
+                api.set_minion_trust_new(trust_new).await?;
+                Ok(Update::Minion(api.minion().await?))
+            }),
             Effect::NewMinionPairing => self.spawn(async move {
                 api.new_minion_pairing().await?;
                 Ok(Update::Minion(api.minion().await?))

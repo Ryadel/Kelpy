@@ -1,7 +1,9 @@
-//! The clients of a minion. Each one is told apart by its address, the program it says it is (the name and version
-//! it gives over MCP, or else its `User-Agent`) and the access whose token it sent. Let in by its access, it is
-//! asked about once on the minion's interfaces only when that access, or the minion, confirms each new client, and
-//! then not from an address allowed when Kelpy started.
+//! The clients of a minion. Each one is told apart by its address and the access whose token it sent: what it is
+//! cannot choose. The program it says it is (the name and version it gives over MCP, or else its `User-Agent`) is
+//! only shown: the latest, with every program seen, so that several programs sharing an access show, and whether it
+//! called by hand, with curl or a script rather than its MCP client. Let in by its access, it is asked about once on
+//! the minion's interfaces only when that access, or the minion, confirms each new client, and then not from an
+//! address allowed when Kelpy started.
 //! Allowed, it stays allowed until the minion stops or the administrator disconnects it; refused or disconnected, it
 //! stays refused until the minion starts again or its access's token is renewed. Its calls show in a conversation of
 //! its own, made at its first call, one call at a time.
@@ -17,6 +19,7 @@ use kelpy_core::connections::{ConnectionKind, Connections, Open, Request};
 use tokio::sync::watch;
 
 use crate::handler::Pending;
+use crate::uploads::Uploads;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -45,12 +48,21 @@ pub struct Client {
     open: Mutex<Option<Open>>,
     /// Full trust, in memory only: read as each of its calls is decided, gone with the client.
     pub trusted: Arc<AtomicBool>,
+    /// The files it uploaded, waiting for `upload_file`: removed with the client.
+    pub uploads: Uploads,
 }
 
 impl Client {
     /// What stops one of its calls: cancelled when the client gives the call up, and when the client is revoked.
     pub fn call_stop(&self) -> CancellationToken {
         self.revoked.child_token()
+    }
+
+    /// Shows that it says it is `agent`, by hand or not (see [`by_hand`]).
+    pub fn seen(&self, agent: &str, by_hand: bool) {
+        if let Some(open) = lock(&self.open).as_ref() {
+            open.seen(agent, by_hand);
+        }
     }
 
     /// Its conversation, as the interfaces list it with its connection.
@@ -61,10 +73,10 @@ impl Client {
     }
 }
 
+/// A client: where it connects from and the access it came in by, never what it says it is.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Key {
     pub address: IpAddr,
-    pub agent: String,
     /// The id of the access it came in by.
     pub via: String,
 }
@@ -103,6 +115,8 @@ pub struct Clients {
     entries: Mutex<Entries>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    /// Each new client gets Full trust as it comes in.
+    trust_new: AtomicBool,
 }
 
 /// The clients known with the accesses' tokens as they are: a decision is kept only for the token it was asked with.
@@ -127,6 +141,7 @@ impl Clients {
         allowed: Vec<Network>,
         tasks: TaskTracker,
         stop: CancellationToken,
+        trust_new: bool,
     ) -> Self {
         Self {
             connections,
@@ -134,7 +149,18 @@ impl Clients {
             entries: Mutex::default(),
             tasks,
             stop,
+            trust_new: AtomicBool::new(trust_new),
         }
+    }
+
+    /// Whether each new client gets Full trust as it comes in.
+    pub fn trust_new(&self) -> bool {
+        self.trust_new.load(Ordering::SeqCst)
+    }
+
+    /// Gives each new client Full trust from now on, or not; the clients connected keep theirs.
+    pub fn set_trust_new(&self, trust_new: bool) {
+        self.trust_new.store(trust_new, Ordering::SeqCst);
     }
 
     /// Which token of the access `via` the clients are known for: read together with the token (see
@@ -143,21 +169,37 @@ impl Clients {
         lock(&self.entries).generation(via)
     }
 
-    /// The client at `address` that says it is `agent` (as [`named`] or [`shown`] give it), come in `via` an access,
-    /// once allowed: let in at once when `via` is trusted or its address allowed, otherwise asked
-    /// about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision. `generation` is
-    /// [`Clients::generation`] as it was when the request's token was found right: with an access renewed or
-    /// removed since, the request is refused.
+    /// The client at `address` come in `via` an access, saying it is `agent` (as [`named`] or [`shown`] give it), by
+    /// hand or not (see [`by_hand`]), once allowed: let in at once when `via` is trusted or its address allowed,
+    /// otherwise asked about on the minion the first time, waiting up to [`ADMIT_WAIT`] for the decision.
+    /// `generation` is [`Clients::generation`] as it was when the request's token was found right: with an access
+    /// renewed or removed since, the request is refused. `by_hand` is `None` for a request that says nothing of the
+    /// program, such as an upload: `agent` then only names a new client, which is neither shown as another program
+    /// nor as calling by hand.
     pub async fn admit(
         self: &Arc<Self>,
         address: IpAddr,
         agent: String,
+        by_hand: Option<bool>,
+        via: &Via,
+        generation: u64,
+    ) -> Result<Arc<Client>, Refused> {
+        let client = self.admitted(address, &agent, via, generation).await?;
+        if let Some(by_hand) = by_hand {
+            client.seen(&agent, by_hand);
+        }
+        Ok(client)
+    }
+
+    async fn admitted(
+        self: &Arc<Self>,
+        address: IpAddr,
+        agent: &str,
         via: &Via,
         generation: u64,
     ) -> Result<Arc<Client>, Refused> {
         let key = Key {
             address,
-            agent,
             via: via.id.clone(),
         };
         let mut decided = {
@@ -179,15 +221,23 @@ impl Clients {
                     } else {
                         "--minion-allow".to_owned()
                     };
-                    let open = self.connections.allow(request(&key, &via.shown), &how);
-                    let client = client(&key, open);
+                    let open = self
+                        .connections
+                        .allow(request(&key, agent, &via.shown), &how);
+                    let client = client(&key, agent, open, self.trust_new());
                     entries.insert(key, Entry::Allowed(Arc::clone(&client)));
                     return Ok(client);
                 }
                 None => {
                     let (tell, decided) = watch::channel(());
                     entries.insert(key.clone(), Entry::Waiting(decided.clone()));
-                    self.ask(key.clone(), via.shown.clone(), tell, generation, renewed);
+                    self.ask(
+                        key.clone(),
+                        (agent.to_owned(), via.shown.clone()),
+                        tell,
+                        generation,
+                        renewed,
+                    );
                     decided
                 }
             }
@@ -209,7 +259,7 @@ impl Clients {
     fn ask(
         self: &Arc<Self>,
         key: Key,
-        shown: String,
+        (agent, shown): (String, String),
         tell: watch::Sender<()>,
         generation: u64,
         renewed: CancellationToken,
@@ -219,10 +269,10 @@ impl Clients {
             let decided = tokio::select! {
                 () = clients.stop.cancelled() => None,
                 () = renewed.cancelled() => return,
-                decided = clients.connections.ask(request(&key, &shown)) => decided,
+                decided = clients.connections.ask(request(&key, &agent, &shown)) => decided,
             };
             let entry = match decided {
-                Some(open) => Entry::Allowed(client(&key, open)),
+                Some(open) => Entry::Allowed(client(&key, &agent, open, clients.trust_new())),
                 None => Entry::Refused,
             };
             let mut entries = lock(&clients.entries);
@@ -250,6 +300,7 @@ impl Clients {
         drop(entries);
         client.trusted.store(false, Ordering::SeqCst);
         client.revoked.cancel();
+        client.uploads.clear();
         lock(&client.open).take();
         Some(client.label.clone())
     }
@@ -285,6 +336,7 @@ impl Clients {
             if let Entry::Allowed(client) = entry {
                 client.trusted.store(false, Ordering::SeqCst);
                 client.revoked.cancel();
+                client.uploads.clear();
                 lock(&client.open).take();
             }
             false
@@ -301,6 +353,7 @@ impl Clients {
             if let Entry::Allowed(client) = entry {
                 client.trusted.store(false, Ordering::SeqCst);
                 client.revoked.cancel();
+                client.uploads.clear();
             }
             *entries.generations.entry(key.via).or_default() += 1;
         }
@@ -308,29 +361,49 @@ impl Clients {
             renewed.cancel();
         }
     }
+
+    /// Removes the uploads that expired, of every client.
+    pub fn prune_uploads(&self) {
+        let clients: Vec<Arc<Client>> = lock(&self.entries)
+            .known
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Allowed(client) => Some(Arc::clone(client)),
+                _ => None,
+            })
+            .collect();
+        for client in clients {
+            client.uploads.prune();
+        }
+    }
 }
 
-/// What a client asks, as the minion's interfaces show it: come in by `shown`, an access.
-fn request(key: &Key, shown: &str) -> Request {
+/// What a client asks, as the minion's interfaces show it: saying it is `agent`, come in by `shown`, an access.
+fn request(key: &Key, agent: &str, shown: &str) -> Request {
     Request {
         kind: ConnectionKind::Minion,
         address: key.address.to_string(),
-        user: key.agent.clone(),
+        user: agent.to_owned(),
         key: format!("MCP client with {shown}"),
         fingerprint: String::new(),
     }
 }
 
-/// The client `key`, allowed.
-fn client(key: &Key, open: Open) -> Arc<Client> {
+/// The client `key`, allowed, named after the program it first said it is; with Full trust from the start when
+/// `trusted`, as every new client gets it.
+fn client(key: &Key, agent: &str, open: Open, trusted: bool) -> Arc<Client> {
+    if trusted {
+        open.set_trusted(true, "by default, as for every new client");
+    }
     Arc::new(Client {
-        label: format!("{} at {}", key.agent, key.address),
+        label: format!("{agent} at {}", key.address),
         conversation: Arc::default(),
         pending: Mutex::default(),
         revoked: CancellationToken::new(),
         connection: open.id(),
         open: Mutex::new(Some(open)),
-        trusted: Arc::default(),
+        trusted: Arc::new(AtomicBool::new(trusted)),
+        uploads: Uploads::default(),
     })
 }
 
@@ -404,6 +477,39 @@ impl std::fmt::Display for Network {
     }
 }
 
+/// The generic HTTP tools and libraries a person or an agent calls with by hand, by the first word of their
+/// `User-Agent`, lowercase, without version. MCP clients send their own name, or `node`.
+const BY_HAND: &[&str] = &[
+    "curl",
+    "wget",
+    "httpie",
+    "python-requests",
+    "python-httpx",
+    "python-urllib",
+    "aiohttp",
+    "go-http-client",
+    "okhttp",
+    "insomnia",
+    "postmanruntime",
+];
+
+/// Whether a request was made by hand rather than by an MCP client: its `User-Agent` is a generic tool such as
+/// curl, a script's library or PowerShell's, or the program it says it is (`agent`, as [`named`] gives it) has the
+/// version `by-hand`, as the guide for agents asks of calls made by hand.
+pub fn by_hand(user_agent: &str, agent: &str) -> bool {
+    let first = user_agent.split_whitespace().next().unwrap_or_default();
+    let tool = first
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    BY_HAND.contains(&tool.as_str())
+        || user_agent.contains("PowerShell/")
+        || agent
+            .rsplit_once('/')
+            .is_some_and(|(_, version)| version.trim().eq_ignore_ascii_case("by-hand"))
+}
+
 /// The program a client says it is in its `User-Agent`, as it can be shown: its first word (such as
 /// `claude-code/2.1.300`), control characters as `?`, cut.
 pub fn shown(agent: &str) -> String {
@@ -462,6 +568,28 @@ fn cleaned(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_by_hand_are_told_from_an_mcp_client_s() {
+        for user_agent in [
+            "curl/8.5.0",
+            "python-requests/2.32.3",
+            "Python-urllib/3.12",
+            "Go-http-client/1.1",
+            "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26100; en-US) PowerShell/7.4.6",
+        ] {
+            assert!(by_hand(user_agent, "claude-code/2.1.290"), "{user_agent}");
+        }
+        assert!(by_hand("node", "claude-code/by-hand"));
+        for user_agent in [
+            "claude-code/2.1.290 (cli)",
+            "node",
+            "codex_cli_rs/0.80.0",
+            "",
+        ] {
+            assert!(!by_hand(user_agent, "claude-code/2.1.290"), "{user_agent}");
+        }
+    }
 
     #[test]
     fn an_allowed_network_holds_its_addresses_only() {

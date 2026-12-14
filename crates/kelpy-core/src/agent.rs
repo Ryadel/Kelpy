@@ -302,7 +302,8 @@ impl Agent {
 
     /// Carries out, for the minion client `client`, the call of the tool `name` with `arguments` (JSON), in its
     /// conversation `session_id`: through the conversation's policy, as the model's own calls. Only the tools of
-    /// [`Agent::minion_tools`]; busy while an answer is written in that conversation. Should the action wait for
+    /// [`Agent::minion_tools`], and `upload_file`, which Minion mode offers in its own terms and calls with the file
+    /// it staged ([`kelpy_tools::Upload`]); busy while an answer is written in that conversation. Should the action wait for
     /// approval, it is sent to `waiting`: the client may be asked too, and [`Agent::decide`] given its answer.
     ///
     /// `trusted` is the client's Full trust, held by Minion mode and read as the call is decided: on, the call runs
@@ -317,7 +318,9 @@ impl Agent {
         waiting: tokio::sync::oneshot::Sender<Action>,
     ) -> Result<MinionResult, AgentError> {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !self.minion_tools().iter().any(|tool| tool.name == name) {
+        if name != kelpy_tools::UPLOAD_FILE
+            && !self.minion_tools().iter().any(|tool| tool.name == name)
+        {
             return Err(AgentError::Invalid(format!(
                 "{name} is not one of the tools this minion serves"
             )));
@@ -1786,6 +1789,42 @@ mod tests {
         assert!(!path.exists());
         let request = &chat_requests(&server)[0];
         assert!(request.contains("\"read_file\"") && !request.contains("\"write_file\""));
+    }
+
+    #[tokio::test]
+    async fn kelpys_own_model_is_never_offered_upload_file_and_cannot_call_it() {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let staging = folder.path().join(kelpy_tools::upload::STAGING);
+        fs::create_dir_all(&staging).unwrap();
+        let staged = staging.join("0123");
+        fs::write(&staged, b"\x00\xffbinary").unwrap();
+        let target = folder.path().join("placed.bin");
+        let server = model("I cannot.").await;
+        let upload = json!({
+            "reason": "To place it", "path": target, "staged": staged, "size": 8,
+            "sha256": "0".repeat(64),
+        });
+        server.respond_once(CHAT, "200 OK", calling("upload_file", &upload));
+        let agent = agent(&dir, format!("{}/v1", server.url));
+        let modes = Modes {
+            access: Access::Full,
+            approval: Approval::Auto,
+            ..Modes::default()
+        };
+        let session = agent.create_session(None, modes).await.unwrap();
+
+        let mut answer = agent
+            .send(session.id, "Place it", ())
+            .await
+            .unwrap()
+            .started();
+        let failed = until(&mut answer, ActionState::Failed).await;
+        let error = failed.error.unwrap();
+        assert!(error.contains("only for a minion's clients"), "{error}");
+        collect(answer).await;
+        assert!(!target.exists() && staged.exists());
+        let request = &chat_requests(&server)[0];
+        assert!(request.contains("\"write_file\"") && !request.contains("upload_file"));
     }
 
     #[tokio::test]

@@ -30,6 +30,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::clients::Client;
+use crate::uploads::{self, Staged};
 
 /// What the server tells clients about itself where nothing more can be read: when they connect, they are told
 /// this computer, how to work and Kelpy's memory index ([`Agent::minion_guide`]).
@@ -39,7 +40,9 @@ there in a conversation of this client, whose modes the person at this computer 
 approval, or yours when your client can ask you. Give each call a short reason: it is read before approving. Kelpy's \
 memory of this computer: read_memory with page MEMORY lists its pages (server is what Kelpy changed here); remember \
 adds a fact, signed with this client's name. A call not finished within about 20 seconds answers \"Not finished yet\" \
-with a ticket: call await_call with it until it gives the call's result, and never make the call again.";
+with a ticket: call await_call with it until it gives the call's result, and never make the call again. To put a \
+file of any kind here, binary included, PUT it to the minion's /upload, then place it with upload_file, as its \
+description says: never write a file's content in a call.";
 
 /// The tool a client gets the result of a call not finished yet with, by its ticket.
 const AWAIT_CALL: &str = "await_call";
@@ -160,6 +163,7 @@ impl ServerHandler for Handler {
                 Tool::new(tool.name, tool.description, Arc::new(schema))
             })
             .collect();
+        tools.push(uploads::tool());
         tools.push(await_call_tool());
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -187,20 +191,28 @@ impl ServerHandler for Handler {
                 .await_call(&client, request.arguments.as_ref(), &context)
                 .await);
         }
-        let arguments = request
-            .arguments
-            .map(|arguments| serde_json::Value::Object(arguments).to_string())
-            .unwrap_or_else(|| "{}".to_owned());
+        let name = request.name.to_string();
+        // An upload is named by its id: the minion gives the file it staged, its size and SHA-256.
+        let (arguments, upload) = if name == kelpy_tools::UPLOAD_FILE {
+            match uploads::arguments(&client, request.arguments.as_ref()) {
+                Ok((arguments, upload)) => (arguments, Some(upload)),
+                Err(problem) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(problem)]).into());
+                }
+            }
+        } else {
+            let arguments = request
+                .arguments
+                .map(|arguments| serde_json::Value::Object(arguments).to_string())
+                .unwrap_or_else(|| "{}".to_owned());
+            (arguments, None)
+        };
         // Dropped with this request, the guard stops the call: the client gave it up. Revoked, the client's calls
         // stop too.
         let stop = client.call_stop();
         let giving_up = stop.clone().drop_guard();
-        let (mut result, waited) = self.start(
-            Arc::clone(&client),
-            request.name.to_string(),
-            arguments,
-            stop.clone(),
-        );
+        let (mut result, waited) =
+            self.start(Arc::clone(&client), (name, arguments, upload), stop.clone());
         let returns_questions = context
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
@@ -258,12 +270,12 @@ impl Handler {
 
     /// Starts a call of `client` in its conversation, one at a time, made at its first call and again if it was
     /// deleted on the minion. It runs on whether or not the request waits for it: returns its result and, should it
-    /// wait for approval, its action.
+    /// wait for approval, its action. The `upload` an `upload_file` call places is used once the call is carried
+    /// out, placed or not, and given back to the client should it not be.
     fn start(
         &self,
         client: Arc<Client>,
-        name: String,
-        arguments: String,
+        (name, arguments, mut upload): (String, String, Option<(String, Staged)>),
         stop: CancellationToken,
     ) -> (Outcome, oneshot::Receiver<Action>) {
         let (give_result, result) = watch::channel(None);
@@ -278,6 +290,9 @@ impl Handler {
                 conversation = Arc::clone(&client.conversation).lock_owned() => Some(conversation),
             };
             let Some(mut conversation) = conversation.filter(|_| !stop.is_cancelled()) else {
+                if let Some((id, staged)) = upload {
+                    client.uploads.give_back(id, staged);
+                }
                 give_result.send_replace(Some(given_up()));
                 return;
             };
@@ -328,7 +343,15 @@ impl Handler {
                 let (called, ()) = tokio::join!(call, forward);
                 match called {
                     Ok(called) => {
-                        let content = vec![ContentBlock::text(called.text)];
+                        let mut text = called.text;
+                        // Used: placed, which removed it, or refused for good.
+                        if let Some((_, staged)) = upload.take()
+                            && tokio::fs::remove_file(&staged.path).await.is_ok()
+                            && called.is_error
+                        {
+                            text.push_str(&uploads::used(staged.size));
+                        }
+                        let content = vec![ContentBlock::text(text)];
                         ended = Some(if called.is_error {
                             CallToolResult::error(content)
                         } else {
@@ -349,6 +372,10 @@ impl Handler {
                 }
             }
             drop(conversation);
+            // Not carried out, as when the conversation was busy: the client may call again with it.
+            if let Some((id, staged)) = upload {
+                client.uploads.give_back(id, staged);
+            }
             give_result.send_replace(Some(ended.unwrap_or_else(not_carried_out)));
         });
         (result, waited)
