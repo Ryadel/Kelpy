@@ -777,34 +777,18 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
-    /// The access list of the file at `path`, as SDDL.
+    /// The access list of the security `descriptor`, as SDDL: well-known accounts by their short names, such as `LA`.
     #[cfg(windows)]
-    fn dacl(path: &Path) -> String {
-        use std::os::windows::ffi::OsStrExt;
-
+    fn sddl(descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> String {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-            SDDL_REVISION_1, SE_FILE_OBJECT,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
         };
-        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut text: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `wide` is NUL-terminated; what the system allocates is freed below.
+        // SAFETY: `descriptor` is valid; the text the system allocates is freed below.
         unsafe {
-            let status = GetNamedSecurityInfoW(
-                wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut descriptor,
-            );
-            assert_eq!(status, 0);
             assert_ne!(
                 ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     descriptor,
@@ -818,8 +802,37 @@ mod tests {
             let length = (0..).take_while(|&index| *text.add(index) != 0).count();
             let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
             LocalFree(text.cast());
-            LocalFree(descriptor);
             sddl
+        }
+    }
+
+    /// The access list of the file at `path`, as SDDL.
+    #[cfg(windows)]
+    fn dacl(path: &Path) -> String {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; the descriptor the system allocates is freed below.
+        unsafe {
+            let status = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(status, 0);
+            let text = sddl(descriptor);
+            LocalFree(descriptor);
+            text
         }
     }
 
@@ -867,8 +880,10 @@ mod tests {
             .await
             .unwrap();
         run(&prepared, backups.path()).await.unwrap();
-        let sid = crate::private::current_user_sid().unwrap();
-        assert_eq!(dacl(&env), format!("D:P(A;;FA;;;{sid})"));
+        // Kelpy's account alone, written as Windows writes it (the built-in Administrator is `LA`, for one).
+        let alone = crate::private::OwnerOnly::new(false).unwrap();
+        assert_eq!(dacl(&env), sddl(alone.as_ptr()));
+        assert!(dacl(&env).starts_with("D:P(A;;FA;;;"), "{}", dacl(&env));
     }
 
     #[tokio::test]
