@@ -3,7 +3,11 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
-## 0.7.4 (unreleased)
+## 0.7.4 (2026-12-14)
+
+Minion mode knows a client by its address and its access, whatever program it says it is, so an agent calling by
+hand is no longer a new client; a client can upload a file of any kind, binary included, and place it with
+`upload_file`; Minion mode starts in one click, and can give Full trust to every new client.
 
 - **A Minion client is its address and its access**: the same access from the same address is one client, with one
   conversation, one approval and one Full trust, whatever program it says it is. An agent that calls by hand with
