@@ -838,10 +838,28 @@ mod tests {
             .unwrap();
         run(&prepared, backups.path()).await.unwrap();
         assert_eq!(fs::read(&target).unwrap(), BINARY);
-        // The same entries; the list's own flags, such as "auto-inherited", grant nothing.
-        let entries = |sddl: &str| sddl[sddl.find('(').unwrap_or(sddl.len())..].to_owned();
-        assert_eq!(entries(&dacl(&target)), entries(&before));
-        assert!(!dacl(&target).contains("D:P"), "{}", dacl(&target));
+        // The same grants: who, and what. Whether an entry is inherited or was copied as one of the file's own
+        // (Windows may do either), and the list's own flags such as "auto-inherited", grant nothing more.
+        let grants = |sddl: &str| -> std::collections::BTreeSet<String> {
+            sddl.split('(')
+                .skip(1)
+                .map(|entry| {
+                    let fields: Vec<&str> = entry.trim_end_matches(')').split(';').collect();
+                    let flags = fields
+                        .get(1)
+                        .map_or_else(String::new, |flags| flags.replace("ID", ""));
+                    let mut fields: Vec<String> =
+                        fields.iter().map(|field| (*field).to_owned()).collect();
+                    if let Some(field) = fields.get_mut(1) {
+                        *field = flags;
+                    }
+                    fields.join(";")
+                })
+                .collect()
+        };
+        let after = dacl(&target);
+        assert_eq!(grants(&after), grants(&before), "{after} after {before}");
+        assert!(!after.contains("D:P"), "{after}");
 
         let env = dir.path().join(".env");
         let staged = stage(dir.path(), b"KEY=new\n");
