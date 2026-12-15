@@ -3,7 +3,7 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
-## 0.7.5 (unreleased)
+## 0.7.5 (2026-12-15)
 
 Minion mode's console is clearer: access tokens and pairing codes have cards of their own, the instructions for an
 AI agent come first, and the dialog that turns it on keeps its buttons in sight.
