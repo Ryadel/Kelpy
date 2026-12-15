@@ -24,8 +24,10 @@ const ACCESSES_FILE: &str = "minion-accesses.json";
 /// Where the token was kept before accesses had names: it becomes the access [`DEFAULT_NAME`].
 const OLD_TOKEN_FILE: &str = "minion-token";
 
-/// The name of the access made from the token of the versions before.
-pub const DEFAULT_NAME: &str = "Default";
+/// The name of the access made from the token of the versions before, or with a new token at the first start. Made
+/// by 0.7.3 and 0.7.4, it is called `Default`, and keeps that name: the names kept are never changed, since the
+/// first access may as well be one a user made and named so.
+pub const DEFAULT_NAME: &str = "Default token";
 
 /// The most accesses kept.
 pub const MAX_ACCESSES: usize = 64;
@@ -235,6 +237,20 @@ fn random<const N: usize>() -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_kept_are_never_changed() {
+        // The Default of 0.7.3 and 0.7.4 first, or one a user named so after removing it: both keep their name.
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = grant("Default").unwrap();
+        kept.confirm = true;
+        let other = grant("Laptop").unwrap();
+        save(dir.path(), &[kept.clone(), other.clone()]).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), vec![kept.clone(), other.clone()]);
+        let first = grant(DEFAULT_NAME).unwrap();
+        save(dir.path(), &[first.clone(), kept.clone()]).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), vec![first, kept]);
+    }
 
     #[test]
     fn the_token_of_the_versions_before_becomes_the_default_access() {

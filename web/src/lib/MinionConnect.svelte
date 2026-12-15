@@ -3,7 +3,11 @@
   import BotIcon from '@lucide/svelte/icons/bot';
   import CheckIcon from '@lucide/svelte/icons/check';
   import DownloadIcon from '@lucide/svelte/icons/download';
+  import PlusIcon from '@lucide/svelte/icons/plus';
+  import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+  import Trash2Icon from '@lucide/svelte/icons/trash-2';
   import { Button } from '$lib/components/ui/button';
+  import * as Dialog from '$lib/components/ui/dialog';
   import { Input } from '$lib/components/ui/input';
   import { Switch } from '$lib/components/ui/switch';
   import {
@@ -37,10 +41,11 @@
   /** The accesses whose token is shown, by id. */
   let shown = $state<Record<string, boolean>>({});
   let copied = $state<string | null>(null);
-  let client = $state<'claude' | 'codex'>('claude');
   let newName = $state('');
-  /** The access the client lines are for, by id: the first if none chosen. */
-  let chosen = $state<string | null>(null);
+  /** Whether the dialog that adds an access token is open. */
+  let adding = $state(false);
+  /** Whether the dialog that makes a pairing code is open. */
+  let pairingDialog = $state(false);
 
   const url = $derived(minion.address || minion.urls[0] || '');
   const others = $derived(minion.urls.filter((address) => address !== url));
@@ -67,11 +72,6 @@
   const tokenVariable = $derived(
     endpoint ? `KELPY_MINION_TOKEN_${endpoint.toUpperCase().replace(/-/g, '_')}` : 'KELPY_MINION_TOKEN',
   );
-  const access = $derived(minion.accesses.find((access) => access.id === chosen) ?? minion.accesses[0]);
-  const claudeCode = $derived(
-    `claude mcp add --scope user --transport http ${name} ${url} --header "Authorization: Bearer ${access?.token ?? '<token>'}"`,
-  );
-  const codex = $derived(`[mcp_servers.${name}]\nurl = "${url}"\nbearer_token_env_var = "${tokenVariable}"`);
   /** Where a pairing code is exchanged: the address clients use, at /pair. */
   const pairUrl = $derived.by(() => {
     try {
@@ -169,7 +169,7 @@
     act(async () => {
       const added = await addMinionAccess(newName);
       newName = '';
-      chosen = added.id;
+      adding = false;
       shown = { ...shown, [added.id]: true };
     });
 
@@ -185,7 +185,11 @@
 
   const setConfirm = (access: MinionAccess, on: boolean) => act(() => setMinionAccessConfirm(access.id, on));
 
-  const pair = () => act(() => newMinionPairing());
+  const pair = () =>
+    act(async () => {
+      await newMinionPairing();
+      pairingDialog = false;
+    });
   const voidPairing = () => act(() => cancelMinionPairing());
 
   function until(seconds: number): string {
@@ -208,48 +212,108 @@
   </Button>
 {/snippet}
 
-<div class="grid min-w-0 gap-3 text-sm">
-  <div class="grid min-w-0 gap-1">
-    <span class="minion-label">Address clients use</span>
-    <div class="flex min-w-0 items-center gap-1">
-      <code class="minion-code min-w-0 flex-1 truncate" title={url}>{url}</code>
-      {@render copyButton('address', url)}
+<section class="minion-card">
+  <h2 class="minion-heading">Connect</h2>
+  <div class="grid min-w-0 gap-3 text-sm">
+    <div class="grid min-w-0 gap-2">
+      <Button class="minion-button h-9 justify-self-center px-5" onclick={() => copy('instructions', instructions)}>
+        {#if copied === 'instructions'}<CheckIcon /> Copied{:else}<BotIcon /> Copy instructions for your agent{/if}
+      </Button>
+      <p class="minion-hint text-center">
+        Paste into an AI agent's conversation to set up a secure connection with this minion and explain how to work
+        with it (see
+        <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents" target="_blank" rel="noreferrer"
+          >guide for agents</a
+        >). Alternatively,
+        <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode#connecting-a-client" target="_blank" rel="noreferrer"
+          >set it up by hand</a
+        >.
+      </p>
     </div>
-    {#if others.length > 0}
-      <details class="minion-hint">
-        <summary class="cursor-pointer">Other addresses of this computer</summary>
-        {#each others as address (address)}
-          <div class="flex min-w-0 items-center gap-1">
-            <code class="minion-code min-w-0 flex-1 truncate" title={address}>{address}</code>
-            {@render copyButton(address, address)}
-          </div>
-        {/each}
-      </details>
-    {/if}
-    <p class="minion-hint">
-      Through an SSH tunnel, or by a public address, choose it when you turn Minion mode on (Advanced).
-    </p>
-  </div>
 
-  <div class="grid min-w-0 gap-1.5">
-    <span class="minion-label">Accesses</span>
+    <div class="grid min-w-0 gap-1">
+      <span class="minion-label">Minion URL</span>
+      <div class="flex min-w-0 items-center gap-1">
+        <code class="minion-code min-w-0 flex-1 truncate" title={url}>{url}</code>
+        {@render copyButton('address', url)}
+      </div>
+      {#if others.length > 0}
+        <details class="minion-hint">
+          <summary class="cursor-pointer">Other URLs of this computer</summary>
+          {#each others as address (address)}
+            <div class="flex min-w-0 items-center gap-1">
+              <code class="minion-code min-w-0 flex-1 truncate" title={address}>{address}</code>
+              {@render copyButton(address, address)}
+            </div>
+          {/each}
+        </details>
+      {/if}
+    </div>
+
+    <div class="flex min-w-0 items-center justify-between gap-2">
+      <span class="min-w-0" title={minion.local ? undefined : `SHA-256 ${minion.fingerprint}`}>
+        <span class="minion-label">Certificate</span>
+        <span class="minion-hint">· {minion.local ? 'none (SSH tunnel)' : minion.ca_pem ? 'self-signed' : 'your own'}</span>
+      </span>
+      {#if !minion.local && minion.ca_pem}
+        {@const pem = minion.ca_pem}
+        <div class="flex shrink-0 items-center gap-1">
+          <Button variant="outline" size="sm" title="Copy the minion's CA, as PEM" onclick={() => copy('certificate', pem)}>
+            {#if copied === 'certificate'}<CheckIcon /> Copied{:else}<CopyIcon /> Copy{/if}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            title="Download the minion's CA, as kelpy-minion-ca.pem"
+            onclick={() => download('kelpy-minion-ca.pem', pem, 'application/x-pem-file')}
+          >
+            <DownloadIcon /> Download
+          </Button>
+        </div>
+      {/if}
+    </div>
+  </div>
+</section>
+
+<section class="minion-card">
+  <div class="minion-heading items-center">
+    <h2>Access tokens <span class="minion-hint font-normal">· reusable</span></h2>
+    <Button variant="outline" size="sm" disabled={busy} onclick={() => ((newName = ''), (adding = true))}>
+      <PlusIcon /> Add new
+    </Button>
+  </div>
+  <div class="grid min-w-0 gap-1.5 text-sm">
     {#each minion.accesses as access (access.id)}
       <div class="grid min-w-0 gap-1 rounded-md border px-2 py-1.5">
         <div class="flex min-w-0 items-center gap-1">
-          <span class="min-w-0 flex-1 truncate font-medium" title={access.name}>{access.name}</span>
+          <span class="minion-label min-w-0 flex-1 truncate" title={access.name}>{access.name}</span>
           {#if access.temporary}
             <span class="minion-hint shrink-0" title="Given for a pairing code: gone when Minion mode stops">temporary</span>
           {/if}
-          <Button variant="ghost" size="sm" disabled={busy} title="A new token: its clients are dropped, and need it" onclick={() => renew(access)}>
-            New token
+          <Button
+            variant="outline"
+            size="icon-sm"
+            disabled={busy}
+            aria-label={`Renew the token of ${access.name}`}
+            title="Renew the token: its clients are dropped, and need the new one"
+            onclick={() => renew(access)}
+          >
+            <RefreshCwIcon />
           </Button>
-          <Button variant="ghost" size="sm" disabled={busy} title="Remove: its clients are dropped" onclick={() => remove(access)}>
-            Remove
+          <Button
+            variant="destructive"
+            size="icon-sm"
+            disabled={busy}
+            aria-label={`Remove ${access.name}`}
+            title="Remove: its clients are dropped"
+            onclick={() => remove(access)}
+          >
+            <Trash2Icon />
           </Button>
         </div>
         <div class="flex min-w-0 items-center gap-1">
           <code class="minion-code min-w-0 flex-1 truncate">{shown[access.id] ? access.token : '•'.repeat(32)}</code>
-          <Button variant="ghost" size="sm" onclick={() => (shown = { ...shown, [access.id]: !shown[access.id] })}>
+          <Button variant="outline" size="sm" class="w-14" onclick={() => (shown = { ...shown, [access.id]: !shown[access.id] })}>
             {shown[access.id] ? 'Hide' : 'Show'}
           </Button>
           {@render copyButton(`token of ${access.name}`, access.token)}
@@ -258,119 +322,104 @@
           <Switch
             checked={access.confirm}
             disabled={busy}
-            aria-label={`Confirm each new client of ${access.name}`}
+            aria-label={`Manually confirm each client of ${access.name}`}
             onCheckedChange={(on) => setConfirm(access, on)}
           />
-          Confirm each new client
+          Manually confirm each client
         </label>
       </div>
     {/each}
+  </div>
+</section>
+
+<section class="minion-card">
+  <div class="minion-heading items-center">
+    <h2>Pairing codes <span class="minion-hint font-normal">· single use</span></h2>
+    <Button variant="outline" size="sm" disabled={busy} onclick={() => (pairingDialog = true)}>
+      <PlusIcon /> Add new
+    </Button>
+  </div>
+  <div class="grid min-w-0 gap-1 text-sm">
+    {#if pairing}
+      <div class="rounded-md border px-2 py-1.5">
+        <div class="flex min-w-0 items-center gap-1">
+          <code class="minion-code min-w-0 flex-1 text-base font-semibold tracking-widest">{pairing.code}</code>
+          <span class="minion-hint shrink-0" title="Valid once; a few wrong tries void it">expires at {until(pairing.expires_at)}</span>
+          {@render copyButton('pairing code', pairing.code)}
+          <Button
+            variant="destructive"
+            size="icon-sm"
+            disabled={busy}
+            aria-label="Void the pairing code"
+            title="Void: it lets nobody in"
+            onclick={voidPairing}
+          >
+            <Trash2Icon />
+          </Button>
+        </div>
+      </div>
+    {:else}
+      <p class="minion-hint">None</p>
+    {/if}
+  </div>
+</section>
+
+<Dialog.Root bind:open={adding}>
+  <Dialog.Content class="sm:max-w-lg">
+    <Dialog.Header>
+      <Dialog.Title>New access token</Dialog.Title>
+      <Dialog.Description>
+        A token lets one computer or client connect to this minion. Make one for each: if one is lost or leaks, you
+        renew or remove it alone, and the others keep connecting.
+      </Dialog.Description>
+    </Dialog.Header>
     <form
-      class="flex min-w-0 items-center gap-1"
+      class="grid gap-3"
       onsubmit={(event) => {
         event.preventDefault();
         if (newName.trim()) void add();
       }}
     >
-      <Input class="h-8 min-w-0 flex-1" placeholder="New access, e.g. Office PC – Claude Code" maxlength={60} bind:value={newName} disabled={busy} />
-      <Button type="submit" variant="outline" size="sm" disabled={busy || !newName.trim()}>Add</Button>
+      <label class="grid gap-1 text-sm">
+        <span class="font-medium">Name</span>
+        <Input placeholder="e.g. Office PC – Claude Code" maxlength={60} bind:value={newName} disabled={busy} />
+        <span class="text-muted-foreground text-xs">Which computer, and which client: it shows on each client it lets in.</span>
+      </label>
+      <ul class="text-muted-foreground grid list-disc gap-1 pl-5 text-xs">
+        <li>Give the token to that client only. For an AI agent, set it yourself in its variable, such as
+          <code>{tokenVariable}</code>: never paste it in the agent's conversation.</li>
+        <li><RefreshCwIcon class="inline size-3.5 align-[-2px]" /> renews its token: the clients that came in with it are dropped and need the new one.
+          The bin removes it, with the same effect.</li>
+        <li>Kept across restarts, unlike the access a pairing code gives, which ends when Minion mode stops.</li>
+        <li>To be asked about each client that comes in with it, turn on <i>Manually confirm each client</i> on it.</li>
+      </ul>
+      <Dialog.Footer>
+        <Button type="button" variant="outline" onclick={() => (adding = false)}>Cancel</Button>
+        <Button type="submit" disabled={busy || !newName.trim()}>Add</Button>
+      </Dialog.Footer>
     </form>
-    <p class="minion-hint">
-      One for each computer and client: its token lets them in, and you remove or renew it alone. Kept at every start.
-    </p>
-  </div>
+  </Dialog.Content>
+</Dialog.Root>
 
-  <div class="grid min-w-0 gap-1">
-    <span class="minion-label">Pairing code</span>
-    {#if pairing}
-      <div class="flex min-w-0 items-center gap-1">
-        <code class="minion-code min-w-0 flex-1 text-base font-semibold tracking-widest">{pairing.code}</code>
-        {@render copyButton('pairing code', pairing.code)}
-        <Button variant="ghost" size="sm" disabled={busy} onclick={voidPairing}>Void</Button>
-      </div>
-      <p class="minion-hint">
-        Until {until(pairing.expires_at)}, once: tell it to the client's user. A few wrong tries void it.
-      </p>
-    {:else}
-      <div>
-        <Button variant="outline" size="sm" disabled={busy} onclick={pair}>New pairing code</Button>
-      </div>
-    {/if}
-    <p class="minion-hint">
-      For a client to connect now without an access of its own: it exchanges the code once for a temporary access,
-      listed above, gone when Minion mode stops.
-    </p>
-  </div>
-
-  <div class="grid min-w-0 gap-1">
-    <span class="minion-label">Certificate</span>
-    {#if minion.local}
-      <p class="minion-hint">
-        None: on this computer only, over plain HTTP, as started with --minion-local. Clients reach it through an SSH
-        tunnel, which encrypts the connection, such as <code>ssh -L {minion.port}:127.0.0.1:{minion.port}</code>.
-      </p>
-    {:else}
-      <p class="font-mono text-xs break-all">SHA-256 {minion.fingerprint}</p>
-      {#if minion.ca_pem}
-        <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onclick={() => download('kelpy-minion-ca.pem', minion.ca_pem ?? '', 'application/x-pem-file')}>
-            <DownloadIcon /> Download the minion's CA
-          </Button>
-          <span class="minion-hint">
-            Clients trust it once: <code>NODE_EXTRA_CA_CERTS</code> for Claude Code, <code>CODEX_CA_CERTIFICATE</code> for
-            Codex.
-          </span>
-        </div>
-      {:else}
-        <p class="minion-hint">Your own certificate, as given with --minion-cert.</p>
-      {/if}
-    {/if}
-  </div>
-
-  <div class="grid min-w-0 gap-1.5">
-    <div class="flex flex-wrap items-center gap-1" role="tablist" aria-label="Client">
-      <button type="button" role="tab" aria-selected={client === 'claude'} class="minion-tab" onclick={() => (client = 'claude')}>
-        Claude Code
-      </button>
-      <button type="button" role="tab" aria-selected={client === 'codex'} class="minion-tab" onclick={() => (client = 'codex')}>
-        Codex
-      </button>
-      {#if minion.accesses.length > 1}
-        <select class="minion-hint ml-auto rounded border bg-transparent px-1" aria-label="Access" bind:value={chosen}>
-          {#each minion.accesses as option (option.id)}
-            <option value={option.id}>{option.name}</option>
-          {/each}
-        </select>
-      {/if}
-    </div>
-    {#if client === 'claude'}
-      <div class="flex min-w-0 items-start gap-1">
-        <pre class="minion-code min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap">{access && shown[access.id]
-            ? claudeCode
-            : claudeCode.replace(access?.token ?? '<token>', '<token>')}</pre>
-        {@render copyButton('Claude Code command', claudeCode)}
-      </div>
-      <span class="minion-hint">With the token of {access?.name ?? 'an access'}: run it yourself, in a terminal.</span>
-    {:else}
-      <span class="minion-hint">In <code>~/.codex/config.toml</code>, with an access's token in <code>{tokenVariable}</code>:</span>
-      <div class="flex min-w-0 items-start gap-1">
-        <pre class="minion-code min-w-0 flex-1 overflow-x-auto">{codex}</pre>
-        {@render copyButton('Codex configuration', codex)}
-      </div>
-    {/if}
-  </div>
-  <div class="grid min-w-0 gap-1">
-    <div>
-      <Button variant="outline" size="sm" onclick={() => copy('instructions', instructions)}>
-        {#if copied === 'instructions'}<CheckIcon /> Copied{:else}<BotIcon /> Copy instructions for your agent{/if}
-      </Button>
-    </div>
-    <p class="minion-hint">
-      To paste into an AI agent's conversation: it sets up its computer for this minion, with the certificate and the
-      address, and learns how to work with it (the
-      <a class="underline underline-offset-2" href="https://github.com/Ryadel/Kelpy/wiki/Minion-mode-for-agents" target="_blank" rel="noreferrer"
-        >guide for agents</a
-      >). Never a token: you set it in the variable <code>{tokenVariable}</code> yourself, from an access.
-    </p>
-  </div>
-</div>
+<Dialog.Root bind:open={pairingDialog}>
+  <Dialog.Content class="sm:max-w-lg">
+    <Dialog.Header>
+      <Dialog.Title>New pairing code</Dialog.Title>
+      <Dialog.Description>
+        A code lets a client connect now, without an access token of its own: you tell it to the client's user, and the
+        client exchanges it once for a temporary access token.
+      </Dialog.Description>
+    </Dialog.Header>
+    <ul class="text-muted-foreground grid list-disc gap-1 pl-5 text-xs">
+      <li>Valid 10 minutes, once. A few wrong tries void it.</li>
+      <li>The access token it gives shows in <i>Access tokens</i>, marked temporary, and ends when Minion mode stops,
+        or when you remove it.</li>
+      <li>One code waits at a time: a new one replaces the one waiting{pairing ? ` (${pairing.code})` : ''}.</li>
+      <li>For a client that connects at every start, add an access token instead.</li>
+    </ul>
+    <Dialog.Footer>
+      <Button variant="outline" onclick={() => (pairingDialog = false)}>Cancel</Button>
+      <Button disabled={busy} onclick={pair}>Make the code</Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>

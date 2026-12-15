@@ -1481,7 +1481,7 @@ async fn minion_mode_turns_on_shows_how_to_connect_and_turns_off() {
     assert!(on["port"].as_u64().unwrap() > 0);
     let accesses = on["accesses"].as_array().unwrap();
     assert_eq!(accesses.len(), 1);
-    assert_eq!(accesses[0]["name"], "Default");
+    assert_eq!(accesses[0]["name"], "Default token");
     assert_eq!(accesses[0]["token"].as_str().unwrap().len(), 64);
     // The access of the versions before confirms each new client, as they did.
     assert_eq!(accesses[0]["confirm"], true);

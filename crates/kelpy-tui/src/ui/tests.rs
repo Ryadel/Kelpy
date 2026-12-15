@@ -806,14 +806,14 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
     shows(
         &wide,
         &[
-            "Address  https://web-01:7439/mcp",
+            "Minion URL  https://web-01:7439/mcp",
             "https://web-01.lan:7439/mcp",
-            " Accesses ",
-            "· Default (asks about each new client)",
+            " Access tokens ",
+            "· Default (manually confirm each client)",
             "9f2c",
             "· laptop codex",
             "7d417d417d417d417d417d417d417d417d417d",
-            "Ask about      Per access   f change",
+            "Confirm        Per token    f change",
             "Tab new clients",
         ],
     );
@@ -821,7 +821,7 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
     // Where to make new ones, under them, where the console has room.
     shows(
         &drawn(&app, (120, 40), DARK),
-        &["417d41  ", "New accesses: in the Web UI's console."],
+        &["417d41  ", "New access tokens: in the Web UI's console."],
     );
 
     assert_eq!(wide[(0, 0)].bg, DARK.minion_band());
@@ -865,14 +865,14 @@ fn a_minion_shows_its_console_in_place_of_the_conversations() {
     shows(
         &drawn(&app, (80, 40), DARK),
         &[
-            "Address  https://web-01:7439/mcp",
+            "Minion URL  https://web-01:7439/mcp",
             "https://web-01.lan:7439/mcp",
-            "· Default (asks about each new client)",
+            "· Default (manually confirm each client)",
             "  9f2c",
             "· laptop codex",
             "  7d417d41",
-            "New accesses: in the Web UI's console.",
-            "Ask about      Per access",
+            "New access tokens: in the Web UI's console.",
+            "Confirm        Per token",
         ],
     );
     app.connection_details = false;
@@ -924,15 +924,15 @@ fn the_minion_console_marks_the_access_chosen_and_shows_its_keys() {
         &wide,
         &[
             "› laptop codex",
-            "· Default (asks about each new client)",
-            "Tab clients · ↑↓ access · n new token · x remove · f ask about each client",
+            "· Default (manually confirm each client)",
+            "Tab clients · ↑↓ token · n renew · x remove · f confirm each client",
         ],
     );
     // Not the client's keys while the accesses have them.
     assert!(!text(&wide).contains("d disconnect"));
     shows(
         &drawn(&app, (80, 24), DARK),
-        &["n new token · x remove · f ask"],
+        &["n renew · x remove · f confirm"],
     );
     // From what new clients start with, `f` asks about every new client.
     app.console_focus = crate::app::ConsoleFocus::NewClients;
@@ -940,9 +940,9 @@ fn the_minion_console_marks_the_access_chosen_and_shows_its_keys() {
     shows(
         &drawn(&app, (120, 32), DARK),
         &[
-            "Tab accesses",
-            "Ask about      Every client f change",
-            "f ask about each client",
+            "Tab access tokens",
+            "Confirm        Every client f change",
+            "f confirm each client",
         ],
     );
 }
@@ -955,12 +955,12 @@ fn minion_modes_window_lists_each_access_with_its_token() {
         .map(|line| line.to_string() + "\n")
         .collect();
     for expected in [
-        "Address      https://web-01:7439/mcp",
-        "             https://web-01.lan:7439/mcp",
-        "Accesses     Default: 9f2c (asks about each new client)",
-        "             laptop codex: 7d417d41",
-        "Ask about    the new clients of the accesses that ask",
-        "n twice gives the access chosen a new token and drops its clients",
+        "Minion URL     https://web-01:7439/mcp",
+        "               https://web-01.lan:7439/mcp",
+        "Access tokens  Default: 9f2c (manually confirm each client)",
+        "               laptop codex: 7d417d41",
+        "Confirm        the clients of the access tokens that confirm",
+        "n twice renews the token chosen and drops its clients",
     ] {
         assert!(lines.contains(expected), "{expected}\n{lines}");
     }
@@ -970,10 +970,7 @@ fn minion_modes_window_lists_each_access_with_its_token() {
         .iter()
         .map(|line| line.to_string() + "\n")
         .collect();
-    assert!(
-        lines.contains("every new client, whatever its access"),
-        "{lines}"
-    );
+    assert!(lines.contains("each client, manually"), "{lines}");
 }
 
 /// Where `needle` starts on the screen, as its column and row.
@@ -1013,14 +1010,14 @@ fn the_minion_console_shows_the_pairing_code_the_temporary_accesses_and_full_tru
     app.clients[0].trusted = true;
     app.console_focus = crate::app::ConsoleFocus::Accesses;
     let wide = drawn(&app, (130, 40), DARK);
-    let pairing = format!("Pairing code ABCD-EFGH until {until}  O void");
+    let pairing = format!("Pairing code ABCD-EFGH expires at {until}, single use  O void");
     shows(
         &wide,
         &[
             pairing.as_str(),
             "· Paired client (temporary)",
-            "o makes a pairing code for one client.",
-            "f ask about each client · o pairing code · O void code",
+            "o makes a pairing code, single use.",
+            "f confirm each client · o pairing code · O void code",
             "FULL TRUST · Full · Auto",
         ],
     );
@@ -1039,7 +1036,7 @@ fn the_minion_console_shows_the_pairing_code_the_temporary_accesses_and_full_tru
             "Pairing code ABCD-EFGH",
             "· Paired client (temporary)",
             "FULL TRUST",
-            "f ask · o pairing · O void",
+            "f confirm · o pairing · O void",
         ],
     );
     app.connection_details = false;
@@ -1090,10 +1087,10 @@ fn minion_modes_window_shows_the_pairing_code_and_the_temporary_accesses() {
         .map(|line| line.to_string() + "\n")
         .collect();
     for expected in [
-        "Pairing code ABCD-EFGH until ",
-        ", for one client",
+        "Pairing code   ABCD-EFGH expires at ",
+        ", single use",
         "laptop codex (temporary): 7d41",
-        "o makes a pairing code that one client exchanges for a temporary access",
+        "one client exchanges for a temporary access token",
     ] {
         assert!(lines.contains(expected), "{expected}\n{lines}");
     }

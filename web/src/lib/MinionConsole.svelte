@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import * as Alert from '$lib/components/ui/alert';
   import ActionCard from './ActionCard.svelte';
+  import FlagIcon from '@lucide/svelte/icons/flag';
   import { Button } from '$lib/components/ui/button';
   import * as Dialog from '$lib/components/ui/dialog';
   import { Switch } from '$lib/components/ui/switch';
@@ -337,10 +338,7 @@
     {/if}
     <div class="grid gap-4 p-4 lg:min-h-0 lg:flex-1 lg:grid-cols-[24rem_1fr] lg:grid-rows-[minmax(0,1fr)]">
       <div class="grid content-start gap-4 lg:min-h-0 lg:overflow-y-auto">
-        <section class="minion-card">
-          <h2 class="minion-heading">Connect</h2>
-          <MinionConnect {minion} {onChanged} onError={(failure) => (error = failure)} />
-        </section>
+        <MinionConnect {minion} {onChanged} onError={(failure) => (error = failure)} />
         <section class="minion-card">
           <h2 class="minion-heading">New clients start with</h2>
           <MinionModes
@@ -350,17 +348,14 @@
             disabled={busy}
             onChange={changeNew}
           />
-          <p class="minion-hint mt-2.5">
-            Restrictive by default. At start: <code>--minion-access</code>, <code>--minion-approval</code>.
-          </p>
           <label class="minion-hint mt-2.5 flex items-center gap-2">
             <Switch
               checked={minion.confirm}
               disabled={busy}
-              aria-label="Confirm each new client, whatever its access"
+              aria-label="Manually confirm each client"
               onCheckedChange={changeConfirm}
             />
-            Confirm each new client, whatever its access
+            Manually confirm each client
           </label>
           <label class="minion-hint mt-2.5 flex items-center gap-2">
             <Switch
@@ -371,19 +366,11 @@
             />
             Full trust for every new client
           </label>
-          {#if minion.trust_new}
-            <p class="minion-hint mt-1 text-amber-600 dark:text-amber-400">
-              Each client that comes in gets Full trust: its calls run without asking, the floor included. Take it back on
-              its row.
+          {#if minion.allowed.length > 0}
+            <p class="minion-hint mt-1">
+              Clients from {minion.allowed.join(', ')} are let in without asking, with an access's token.
             </p>
           {/if}
-          <p class="minion-hint mt-1">
-            Asked about once, as a new SSH host; an access can ask on its own too. At start:
-            <code>--minion-confirm-clients</code>.
-            {#if minion.allowed.length > 0}
-              Clients from {minion.allowed.join(', ')} are let in without asking, with an access's token.
-            {/if}
-          </p>
         </section>
       </div>
 
@@ -459,30 +446,38 @@
                       client, with one conversation. To keep them apart, give each an access of its own.
                     </p>
                   {/if}
-                  <label class="minion-hint mt-1 flex items-center gap-2" title="Its calls run without asking, the floor included">
-                    <Switch
-                      checked={connection.trusted ?? false}
-                      disabled={busy}
-                      aria-label={`Full trust for ${connection.user}`}
-                      onCheckedChange={(on) => trust(connection, on)}
-                    />
-                    Full trust
-                  </label>
                 </div>
-                {#if session}
-                  <MinionModes
-                    label={connection.user}
-                    access={session.access}
-                    approval={session.approval}
+                <!-- Its permissions: the modes, then Full trust, the strongest step, amber when on. -->
+                <div class="flex flex-wrap items-center gap-2">
+                  {#if session}
+                    <MinionModes
+                      label={connection.user}
+                      access={session.access}
+                      approval={session.approval}
+                      disabled={busy}
+                      onChange={(access, approval) => changeClient(session, access, approval)}
+                    />
+                  {:else}
+                    <p class="minion-hint" title="Its conversation is made at its first call">
+                      Starts with {minion.access === 'full' ? 'Full' : 'Read-only'} · {minion.approval === 'auto' ? 'Auto' : 'Ask'} at its
+                      first call
+                    </p>
+                  {/if}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    class={connection.trusted ? 'minion-trust-on' : 'text-muted-foreground'}
                     disabled={busy}
-                    onChange={(access, approval) => changeClient(session, access, approval)}
-                  />
-                {:else}
-                  <p class="minion-hint" title="Its conversation is made at its first call">
-                    Starts with {minion.access === 'full' ? 'Full' : 'Read-only'} · {minion.approval === 'auto' ? 'Auto' : 'Ask'} at its
-                    first call
-                  </p>
-                {/if}
+                    aria-pressed={connection.trusted ?? false}
+                    aria-label={`Full trust for ${connection.user}`}
+                    title={connection.trusted
+                      ? 'Full trust: its calls run without asking, the floor included. Click to take it back'
+                      : 'Give Full trust: its calls would run without asking, the floor included'}
+                    onclick={() => trust(connection, !connection.trusted)}
+                  >
+                    <FlagIcon /> Full trust
+                  </Button>
+                </div>
                 <p class="minion-hint whitespace-nowrap">
                   {made.length} {made.length === 1 ? 'call' : 'calls'}{made[0] ? ` · last ${time(made[0].action.created_at).slice(0, 5)}` : ''}
                 </p>
@@ -570,8 +565,8 @@
     <Dialog.Header>
       <Dialog.Title>Full trust for {warning?.who}?</Dialog.Title>
       <Dialog.Description>
-        Every call runs without asking you, the actions that always ask included: SSH, the firewall, the network, boot
-        files, reboots, removing packages, deleting files, files that may hold secrets. Risky commands are recognised by
+        Every command it issues runs without asking, including: SSH, the firewall, the network, boot files, reboots,
+        removing packages, deleting files, files that may hold secrets, etc. Risky commands are recognised by
         their text, which is no guarantee. Its conversation's System access and Approval mode stay as they are, and
         apply again as soon as you turn this off. It ends when the client disconnects or Minion mode stops.
       </Dialog.Description>
@@ -615,23 +610,6 @@
     font-weight: 500;
   }
 
-  .minion-card {
-    border: 1px solid var(--minion-border);
-    border-radius: 0.75rem;
-    background: var(--minion-card);
-    padding: 0.875rem 1rem;
-  }
-
-  .minion-heading {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.75rem;
-    margin-bottom: 0.75rem;
-    font-size: 0.875rem;
-    font-weight: 600;
-  }
-
   .minion-row {
     display: grid;
     grid-template-columns: minmax(10rem, 1fr) auto auto auto;
@@ -656,6 +634,16 @@
     letter-spacing: 0.05em;
     vertical-align: middle;
     opacity: 0.75;
+  }
+
+  :global(.minion-trust-on) {
+    border-color: var(--color-amber-500, #f59e0b);
+    background: color-mix(in srgb, var(--color-amber-500, #f59e0b) 15%, transparent);
+    color: var(--color-amber-700, #b45309);
+  }
+
+  :global(.dark .minion-trust-on) {
+    color: var(--color-amber-400, #fbbf24);
   }
 
   .minion-full-trust {

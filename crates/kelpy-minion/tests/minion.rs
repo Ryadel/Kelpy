@@ -1384,7 +1384,7 @@ async fn an_access_lets_its_clients_in_and_its_removal_drops_them_alone() {
         .into_iter()
         .map(|access| access.name)
         .collect();
-    assert_eq!(names, ["Default", "Laptop"]);
+    assert_eq!(names, ["Default token", "Laptop"]);
     assert!(again.stop(Duration::from_secs(5)).await);
 }
 
@@ -1460,7 +1460,7 @@ async fn an_access_or_the_minion_that_confirms_asks_about_each_new_client() {
     let (key, default) = tokio::time::timeout(Duration::from_secs(10), asked(token(&minion)))
         .await
         .expect("asked");
-    assert_eq!(key, "MCP client with the access Default");
+    assert_eq!(key, "MCP client with the access Default token");
     let _ = default.cancel().await;
 
     // So does an access asked to, and every access while the minion confirms.

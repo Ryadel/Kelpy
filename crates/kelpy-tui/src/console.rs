@@ -192,7 +192,7 @@ fn two_columns(frame: &mut Frame, app: &App, minion: &Minion, theme: Theme, body
     boxed(
         frame,
         theme,
-        (" Accesses ", None),
+        (" Access tokens ", None),
         accesses,
         app.console_focus == ConsoleFocus::Accesses,
         Rect {
@@ -354,7 +354,7 @@ fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
     let (text, dim) = (Style::new().fg(theme.text()), Style::new().fg(theme.dim()));
     let field = |name: &str, value: String| {
         Line::from(vec![
-            Span::styled(format!("{name:<9}"), dim),
+            Span::styled(format!("{name:<12}"), dim),
             Span::styled(value, text),
         ])
     };
@@ -370,7 +370,7 @@ fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
                 .filter(|url| Some(*url) != address),
         )
         .enumerate()
-        .map(|(index, url)| field(if index == 0 { "Address" } else { "" }, url.to_owned()))
+        .map(|(index, url)| field(if index == 0 { "Minion URL" } else { "" }, url.to_owned()))
         .collect();
     if minion.local {
         lines.push(field(
@@ -387,15 +387,15 @@ fn connect_lines(minion: &Minion, theme: Theme) -> Vec<Line<'static>> {
         lines.push(field("SHA-256", format!("{} (yours)", minion.fingerprint)));
     }
     lines.push(Line::styled(
-        "A client that sends an access's token as Authorization: Bearer <token> is let in. The Web UI's console \
-         has the lines for Claude Code and Codex, ready to copy.",
+        "A client that sends an access token as Authorization: Bearer <token> is let in. The Web UI's console \
+         has the instructions for an AI agent, ready to copy.",
         dim,
     ));
     lines
 }
 
 /// What a client of an access that asks is told of.
-pub(crate) const ASKS: &str = "(asks about each new client)";
+pub(crate) const ASKS: &str = "(manually confirm each client)";
 
 /// The pairing code waiting, if any; the accesses, each with its token, the one chosen marked while they have the
 /// keys; where to make new ones.
@@ -410,7 +410,10 @@ fn access_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'static>> 
             Span::styled("Pairing code ", accent),
             Span::styled(pairing.code.clone(), accent.bold()),
             Span::styled(
-                format!(" until {}", clock(pairing.expires_at, "%H:%M")),
+                format!(
+                    " expires at {}, single use",
+                    clock(pairing.expires_at, "%H:%M")
+                ),
                 accent,
             ),
             Span::styled("  O void", dim),
@@ -446,10 +449,10 @@ fn access_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'static>> 
         ]));
     }
     if minion.accesses.is_empty() && pairing.is_none() {
-        lines.push(Line::styled("No access: no client can connect.", dim));
+        lines.push(Line::styled("No access token: no client can connect.", dim));
     }
     lines.push(Line::styled(
-        "New accesses: in the Web UI's console. o makes a pairing code for one client.",
+        "New access tokens: in the Web UI's console. o makes a pairing code, single use.",
         dim,
     ));
     lines
@@ -471,7 +474,7 @@ fn new_client_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'stati
             Span::styled("p change", dim),
         ]),
         Line::from(vec![
-            Span::styled("Ask about      ", dim),
+            Span::styled("Confirm        ", dim),
             Span::styled(format!("{:<13}", confirm_name(minion.confirm)), text.bold()),
             Span::styled("f change", dim),
         ]),
@@ -494,10 +497,6 @@ fn new_client_lines(app: &App, minion: &Minion, theme: Theme) -> Vec<Line<'stati
             Span::styled(minion.allowed.join(", "), text),
         ]));
     }
-    lines.push(Line::styled(
-        "At start: --minion-access, --minion-approval",
-        dim,
-    ));
     lines
 }
 
@@ -598,7 +597,7 @@ fn client_lines(app: &App, theme: Theme, width: usize) -> Vec<Line<'static>> {
     if lines.is_empty() {
         lines.push(Line::styled(
             cut(
-                "No client yet: connect one with the address and an access's token.",
+                "No client yet: connect one with the Minion URL and an access token.",
                 width,
             ),
             dim,
@@ -789,7 +788,7 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
         .map_or("", |access| access.name.as_str());
     let warning = match &app.armed {
         Some(Effect::RenewMinionAccess(_)) => Some(format!(
-            " n again: a new token for {name}, its clients dropped · any other key: no"
+            " n again: renew the token of {name}, its clients dropped · any other key: no"
         )),
         Some(Effect::RemoveMinionAccess(_)) => Some(format!(
             " x again: remove {name}, its clients dropped · any other key: no"
@@ -819,7 +818,7 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
     let narrow = width < usize::from(TWO_COLUMNS);
     let mut keys = vec![match focus {
         ConsoleFocus::Clients => "Tab new clients",
-        ConsoleFocus::NewClients => "Tab accesses",
+        ConsoleFocus::NewClients => "Tab access tokens",
         ConsoleFocus::Accesses => "Tab clients",
     }];
     let accesses = app
@@ -828,18 +827,18 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
         .map_or(0, |minion| minion.accesses.len());
     match focus {
         ConsoleFocus::Clients if app.clients.len() > 1 => keys.push("↑↓ client"),
-        ConsoleFocus::Accesses if accesses > 1 => keys.push("↑↓ access"),
+        ConsoleFocus::Accesses if accesses > 1 => keys.push("↑↓ token"),
         _ => {}
     }
     // The access chosen's keys first: they are why the accesses have the keys.
     if focus == ConsoleFocus::Accesses && accesses > 0 {
         keys.extend([
-            "n new token",
+            "n renew",
             "x remove",
             if narrow {
-                "f ask"
+                "f confirm"
             } else {
-                "f ask about each client"
+                "f confirm each client"
             },
         ]);
     }
@@ -872,9 +871,9 @@ fn keys(app: &App, theme: Theme, width: usize) -> Line<'static> {
     }
     if focus == ConsoleFocus::NewClients {
         keys.push(if narrow {
-            "f ask"
+            "f confirm"
         } else {
-            "f ask about each client"
+            "f confirm each client"
         });
         keys.push(if narrow { "u trust" } else { "u full trust" });
     }

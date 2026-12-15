@@ -337,9 +337,9 @@ async fn f7_turns_minion_mode_on_and_shows_how_to_connect() {
     for expected in [
         " MINION ",
         "each client's own model decides what to do.",
-        "Address",
+        "Minion URL",
         "https://localhost:",
-        "Default (asks about each new client)",
+        "Default token (manually confirm each client)",
         "New clients start with",
         "No client yet",
         "t turn off",

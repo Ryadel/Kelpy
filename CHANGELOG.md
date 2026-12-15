@@ -3,6 +3,30 @@
 Each release is on the [releases page](https://github.com/Ryadel/Kelpy/releases), with one executable per platform,
 the install scripts and the signed checksums. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.5 (unreleased)
+
+Minion mode's console is clearer: access tokens and pairing codes have cards of their own, the instructions for an
+AI agent come first, and the dialog that turns it on keeps its buttons in sight.
+
+- **Minion console, Connect**: *Copy instructions for your agent* comes first, larger; then the *Minion URL* and the
+  certificate, with *Copy* and *Download* (its fingerprint shows under the pointer). The lines for Claude Code and
+  Codex are gone: the instructions set up either client, and the wiki has them for a setup by hand.
+- **Access tokens** (reusable) and **Pairing codes** (single use) are cards of their own, each with *Add new*, which
+  opens a window that says what it makes and how to use it. A token is renewed or removed with a button on its row;
+  *Show*, *Hide* and the others look like buttons. A pairing code shows when it expires; with none waiting, *None*.
+- **Default token**: the access made on its own at the first start is now called *Default token*. One made by 0.7.3
+  or 0.7.4 keeps its name, *Default*: the names already kept are never changed.
+- **Manually confirm each client**, in place of *Confirm each new client*, in the Web UI, the terminal UI and the wiki.
+- **Full trust on a client's row**: a *⚑ Full trust* button beside its System access and Approval mode, amber when on,
+  in place of a switch on a line of its own.
+- **The dialog that turns Minion mode on** is never taller than the window: its title, the firewall note and its
+  buttons stay in sight while the rest scrolls. *Advanced* is in three parts, *Connection*, *Who gets in* and
+  *Closing*, and the firewall note says when Minion mode closes.
+- **Full trust's text**, shorter: every command issued by each client runs without asking, including SSH, the
+  firewall, the network, boot files, reboots, removing packages, deleting files and files that may hold secrets.
+- **Terminal UI**: the same names (*Access tokens*, *Minion URL*, *Manually confirm each client*), `n` renews a token,
+  and a pairing code shows when it expires.
+
 ## 0.7.4 (2026-12-14)
 
 Minion mode knows a client by its address and its access, whatever program it says it is, so an agent calling by
